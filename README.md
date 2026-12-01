@@ -149,6 +149,7 @@ How the messages reach the screens:
 - **Diagnostics** → the DIAGNOSTICS rows; the rate label shows the arrival Hz.
 - No Diagnostics for 2 s → every row turns red and blinks.
 - **XYTwist** goes out continuously once the MCB is found.
+- **A MIB that reboots** comes back with the same RTPS GUID (espp derives it from the MAC), and the HMI can then drop everything it sends while still listing it as matched. After 8 s of that (16, 32, then 60 s on later tries; one MibStatus resets it) the HMI restarts itself and keeps RTPS down until 15 s after boot, so the MIB forgets it too and both rediscover from scratch: back about 25 s after the MIB went quiet. Not while the stick is off centre or a jog is held (in the last second), not while this HMI's e-stop is engaged, and not during a WiFi scan or join. A MIB that is really gone drops out of the match, so a HMI with no MIB never restarts. The rule is `main/link_watch.hpp`; the log says `RTPS rebuild #n`, and Internet Settings shows "Online, reconnecting to the MCB" until MibStatus is back.
 
 ### Adding a seat axis or a diagnostics item
 
@@ -180,6 +181,7 @@ One row in `messages/joystick_message.hpp` (rammp-rtps); the HMI screens and the
 | `python scripts/rtps_adc_plot.py` | live joystick plot (needs matplotlib) |
 | `python scripts/hmi_ui.py shot out.png` | the board's screen, and taps / keys / `walk`, over TCP; needs `CONFIG_HMI_REMOTE_UI` in your local `sdkconfig` (never in `sdkconfig.defaults`) |
 | `CONFIG_HMI_TOUCH_STICK` | on-screen joystick keys for a board without one (menuconfig → RAMMP HMI; local `sdkconfig` only). They drive the chair like the stick |
+| `cmake -S test/link_watch -B build/link_watch && cmake --build build/link_watch && ctest --test-dir build/link_watch` | host test of the RTPS rebuild rule (`main/link_watch.hpp`); no IDF needed |
 | `cd sim; python run.py` | the old screens on a PC, parked since spec V2 ([sim/README.md](sim/README.md)) |
 
 <img src="docs/screenshots/McbSimGui.png" alt="MCB simulator" width="480">

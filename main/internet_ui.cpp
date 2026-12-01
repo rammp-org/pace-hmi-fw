@@ -99,7 +99,7 @@ const char *state_text(RtpsLinkState state, NetLink link) {
   case RtpsLinkState::NO_IP:
     return "Connected, waiting for an address";
   case RtpsLinkState::NO_PEER:
-    return "Online, no MCB";
+    return rtps_comms_reconnecting() ? "Online, reconnecting to the MCB" : "Online, no MCB";
   case RtpsLinkState::CONNECTED:
     return "Online, MCB connected";
   }

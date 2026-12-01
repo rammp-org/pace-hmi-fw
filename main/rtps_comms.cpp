@@ -17,6 +17,7 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_eth.h"
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_netif_glue.h"
@@ -33,6 +34,7 @@
 #include "ping/ping_sock.h"
 
 #include "hmi_estop.hpp"
+#include "link_watch.hpp"
 #include "logger.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
@@ -64,6 +66,7 @@ constexpr char kWifiFile[] = "wifi.txt";  // "ssid=...\npassword=...\n", beside 
 constexpr char kHostname[] = "rammp-hmi"; // what the access point's client list shows
 
 constexpr auto kHeartbeatPeriod = 2s; // bench counter on rammp::kHmiCounter
+constexpr auto kWatchPeriod = 250ms;  // the rebuild backstop's step, on the same task
 constexpr int64_t kMibStatusTimeoutUs =
     std::chrono::duration_cast<std::chrono::microseconds>(rammp::kMibStatusTimeout).count();
 constexpr int64_t kDiagRateWindowUs = 4'000'000;
@@ -84,6 +87,28 @@ std::atomic<uint32_t> lease_ip{0};      // the DHCP lease, IPv4 in network order
 std::atomic<uint32_t> lease_gw{0};
 std::atomic<uint32_t> lease_mask{0};
 std::atomic<uint32_t> participant_ip{0}; // the address RTPS is bound to; 0 = none
+std::atomic<uint32_t> mib_status_rx{0};  // MibStatus samples since boot
+std::atomic<int64_t> last_motion_us{0};  // last non-centred stick or jog sent; 0 = none
+
+// The rebuild backstop (link_watch.hpp): a MIB that rebooted with the same GUID stays
+// matched and silent; the HMI restarts, holds RTPS down, and both sides start fresh.
+// The restart keeps the backoff and the count in .noinit, which survives esp_restart()
+// (not a power cycle or a panic: those start from scratch, with no hold).
+struct RebuildRecord {
+  uint32_t magic;
+  uint32_t wait_ms;
+  uint32_t rebuilds;
+  uint32_t check;
+};
+constexpr uint32_t kRebuildMagic = 0x52424C44; // "RBLD"
+constexpr uint32_t rebuild_check(const RebuildRecord &r) {
+  return r.magic ^ r.wait_ms ^ (r.rebuilds * 2654435761u) ^ 0xA5A5A5A5u;
+}
+__NOINIT_ATTR RebuildRecord rebuild_record;
+linkwatch::Watch link_watch;            // made in rtps_comms_start; then the rtps_pub task's
+std::atomic<bool> rebuild_boot{false};  // this boot is a rebuild's restart: hold RTPS down
+std::atomic<uint32_t> rebuild_count{0}; // rebuilds since power-on
+const std::string kMibStatusTopic = rammp::kMibStatus.name; // matched_writers() takes a string
 
 // The WiFi network to join, and the radio's other jobs (Internet Settings: scan, join test).
 std::mutex wifi_network_mutex; // wifi_ssid / wifi_password
@@ -212,6 +237,7 @@ void note_mcb_status(int64_t now_us, uint8_t seq) {
 void on_mib_status(const rammp::MibStatus &s) {
   const int64_t now = esp_timer_get_time();
   last_status_us = now; // liveness, stamped before a slow handler can age it
+  mib_status_rx++;
   note_mcb_status(now, s.seq);
   // It repeats every kMibStatusPeriod: log only what changed. The seat is deliberately
   // not in here - it moves while a button is held, and would bury everything else.
@@ -639,12 +665,77 @@ bool start_participant() {
   return true;
 }
 
-// The bench heartbeat (a counter on rammp::kHmiCounter every kHeartbeatPeriod), and the
-// watch on the lease. RTPS binds to one address, so a lease that comes back different
-// (an access point or DHCP server that forgot the last one, or another WiFi network
-// joined from the Internet screen) restarts the HMI, which binds to the new one; see
-// `participant` for why not a rebind. The link was already lost, so the MIB's deadman
-// has stopped the chair by then. Here, not in the IP event handler, which must not block.
+// The rebuild backstop's step (link_watch.hpp). On REBUILD the HMI restarts, the same
+// way a changed lease does (heartbeat_tick), and rtps_comms_start holds RTPS down for
+// the rest of Policy::down_ms. The MIB does not stop the chair on a silent stick, so
+// Watch only lets RTPS go quiet after a second of centred stick and no jog, and never
+// while this HMI's e-stop is engaged.
+void watch_link() {
+  const int64_t now_us = esp_timer_get_time();
+  const auto now_ms = static_cast<uint32_t>(now_us / 1000);
+  const int64_t motion_us = last_motion_us.load();
+  const auto still_ms =
+      motion_us == 0
+          ? UINT32_MAX
+          : static_cast<uint32_t>(std::min<int64_t>((now_us - motion_us) / 1000, UINT32_MAX));
+  const uint32_t silent_ms = link_watch.silence_ms(now_ms);
+  const bool up = participant && participant->is_started();
+  const linkwatch::Decision decision = link_watch.step({
+      .now_ms = now_ms,
+      .rx = mib_status_rx.load(),
+      .up = up,
+      .matched = up && participant->matched_writers(kMibStatusTopic) > 0,
+      .still_ms = still_ms,
+      .estop_engaged = hmi_estop.status().engaged,
+      .busy = wifi_hold.load(),
+  });
+  static linkwatch::Decision last = linkwatch::Decision::WAIT;
+  if (decision != last) {
+    last = decision;
+    switch (decision) {
+    case linkwatch::Decision::HELD_ESTOP:
+      logger.warn("MIB matched, no MibStatus for {:.1f} s: RTPS rebuild waits for this HMI's "
+                  "e-stop to clear",
+                  silent_ms / 1000.0f);
+      break;
+    case linkwatch::Decision::HELD_MOTION:
+      logger.warn("MIB matched, no MibStatus for {:.1f} s: RTPS rebuild waits for the stick to "
+                  "centre and any jog to end",
+                  silent_ms / 1000.0f);
+      break;
+    case linkwatch::Decision::HELD_BUSY:
+      logger.warn("MIB matched, no MibStatus for {:.1f} s: RTPS rebuild waits for the WiFi "
+                  "scan or join",
+                  silent_ms / 1000.0f);
+      break;
+    case linkwatch::Decision::WAIT:
+    case linkwatch::Decision::REBUILD:
+      break;
+    }
+  }
+  if (decision != linkwatch::Decision::REBUILD) {
+    return;
+  }
+  const linkwatch::Carry carry = link_watch.carry();
+  rebuild_record.wait_ms = carry.wait_ms;
+  rebuild_record.rebuilds = carry.rebuilds;
+  rebuild_record.magic = kRebuildMagic;
+  rebuild_record.check = rebuild_check(rebuild_record);
+  logger.warn("MIB matched, no MibStatus for {:.1f} s: RTPS rebuild #{}, restarting; RTPS stays "
+              "down {} s (next wait {} s)",
+              silent_ms / 1000.0f, carry.rebuilds, link_watch.policy().down_ms / 1000,
+              carry.wait_ms / 1000);
+  std::this_thread::sleep_for(500ms); // let the log out
+  esp_restart();
+}
+
+// The bench heartbeat (a counter on rammp::kHmiCounter every kHeartbeatPeriod), the
+// rebuild backstop (watch_link, every kWatchPeriod), and the watch on the lease. RTPS
+// binds to one address, so a lease that comes back different (an access point or DHCP
+// server that forgot the last one, or another WiFi network joined from the Internet
+// screen) restarts the HMI, which binds to the new one; see `participant` for why not
+// a rebind. The link was already lost, so the MIB's deadman has stopped the chair by
+// then. Here, not in the IP event handler, which must not block.
 bool heartbeat_tick(std::mutex &m, std::condition_variable &cv) {
   const uint32_t bound = participant_ip;
   // Not while a scan or a join holds the radio: a join saves its network once it is in,
@@ -655,12 +746,15 @@ bool heartbeat_tick(std::mutex &m, std::condition_variable &cv) {
     std::this_thread::sleep_for(500ms); // let the log out
     esp_restart();
   }
+  watch_link();
+  static uint32_t ticks = 0;
   static uint32_t counter = 0;
-  if (publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
+  if (ticks++ % (kHeartbeatPeriod / kWatchPeriod) == 0 &&
+      publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
     logger.info("Heartbeat {}", counter);
   }
   std::unique_lock<std::mutex> lock(m);
-  cv.wait_for(lock, kHeartbeatPeriod);
+  cv.wait_for(lock, kWatchPeriod);
   return false; // keep running
 }
 
@@ -691,6 +785,16 @@ void rtps_comms_on_selftest_pong(std::function<void(uint16_t, int)> handler) {
   selftest_pong_handler = std::move(handler);
 }
 
+namespace {
+// What the MIB was last told to move: watch_link lets RTPS go quiet only after a while
+// of nothing. Every caller, sent or not: a sample that did not go out is no worse.
+void note_motion(bool moving) {
+  if (moving) {
+    last_motion_us = esp_timer_get_time();
+  }
+}
+} // namespace
+
 // Called only from the stick's task, which is why the edge latch can be a plain static.
 bool rtps_comms_publish_adc(float x, float y, float twist, rammp::Buttons buttons) {
   const bool stopped = hmi_estop.is_active();
@@ -705,6 +809,7 @@ bool rtps_comms_publish_adc(float x, float y, float twist, rammp::Buttons button
   if (stopped) {
     x = y = twist = 0.0f;
   }
+  note_motion(x != 0.0f || y != 0.0f || twist != 0.0f);
   return publish(joystick_pub, rammp::XYTwist{x, y, twist, buttons});
 }
 
@@ -713,6 +818,7 @@ bool rtps_comms_publish_seat_stick(SeatStick target, float x, float y, float twi
   if (hmi_estop.is_active()) {
     return false;
   }
+  note_motion(target != SeatStick::NONE && (x != 0.0f || y != 0.0f || twist != 0.0f));
   switch (target) {
   case SeatStick::SEAT:
     return publish(seat_stick_pub, rammp::XYTwist{x, y, twist, buttons});
@@ -745,6 +851,7 @@ bool rtps_comms_publish_motor_jog(uint8_t axis_id, int8_t direction) {
   if (hmi_estop.is_active()) {
     return false;
   }
+  note_motion(direction != 0);
   return publish(motor_jog_pub, rammp::MotorJog{axis_id, direction});
 }
 
@@ -752,6 +859,7 @@ bool rtps_comms_publish_actuator_jog(const std::vector<uint8_t> &ids, int8_t dir
   if (hmi_estop.is_active()) {
     return false;
   }
+  note_motion(direction != 0 && !ids.empty());
   return publish(actuator_jog_pub, rammp::ActuatorJog{ids, direction});
 }
 
@@ -993,6 +1101,11 @@ std::string rtps_comms_link_state_meaning(RtpsLinkState state) {
   case RtpsLinkState::NO_IP:
     return "link up, but no DHCP lease";
   case RtpsLinkState::NO_PEER:
+    if (rtps_comms_reconnecting()) {
+      return fmt::format("reconnecting: RTPS rebuilt (#{}) because the MIB was matched but "
+                         "silent; RTPS is held down {} s after the restart",
+                         rebuild_count.load(), link_watch.policy().down_ms / 1000);
+    }
     return fmt::format("MIB not answering: no MibStatus in {} ms",
                        rammp::kMibStatusTimeout.count());
   case RtpsLinkState::CONNECTED:
@@ -1001,7 +1114,26 @@ std::string rtps_comms_link_state_meaning(RtpsLinkState state) {
   return "?";
 }
 
+uint32_t rtps_comms_rebuilds() { return rebuild_count; }
+
+bool rtps_comms_reconnecting() { return rebuild_boot && mib_status_rx == 0; }
+
 bool rtps_comms_start(NetLink wanted) {
+  // A rebuild's restart (watch_link): keep its backoff and count, and hold RTPS down.
+  // Any other start, a restart for a new lease included, begins again with no hold.
+  linkwatch::Carry carry{};
+  if (esp_reset_reason() == ESP_RST_SW && rebuild_record.magic == kRebuildMagic &&
+      rebuild_record.check == rebuild_check(rebuild_record)) {
+    carry = {rebuild_record.wait_ms, rebuild_record.rebuilds};
+    rebuild_boot = true;
+  }
+  rebuild_record.magic = 0;
+  link_watch = linkwatch::Watch({}, carry);
+  rebuild_count = link_watch.rebuilds();
+  if (rebuild_boot) {
+    logger.warn("Restarted for RTPS rebuild #{}: RTPS starts {} s after boot", carry.rebuilds,
+                link_watch.policy().down_ms / 1000);
+  }
   wifi_load();
   const bool wifi = wanted == NetLink::WIFI && rtps_comms_wifi_configured();
   if (wanted == NetLink::WIFI && !wifi) {
@@ -1036,14 +1168,29 @@ bool rtps_comms_start(NetLink wanted) {
           cv.wait_for(lock, 500ms);
           return false; // keep waiting
         }
-        ip_addr_t gateway{};
-        ipaddr_aton(ip_string(lease_gw).c_str(), &gateway);
-        if (!run_ping(gateway, "gateway")) {
-          logger.warn("Gateway unreachable: discovery with LAN peers will likely fail");
+        static bool pinged = false;
+        if (!pinged) {
+          pinged = true;
+          ip_addr_t gateway{};
+          ipaddr_aton(ip_string(lease_gw).c_str(), &gateway);
+          if (!run_ping(gateway, "gateway")) {
+            logger.warn("Gateway unreachable: discovery with LAN peers will likely fail");
+          }
+          ip_addr_t internet{};
+          ipaddr_aton("8.8.8.8", &internet);
+          run_ping(internet, "internet");
         }
-        ip_addr_t internet{};
-        ipaddr_aton("8.8.8.8", &internet);
-        run_ping(internet, "internet");
+        // After a rebuild: down for the rest of the hold, so the MIB has forgotten
+        // this HMI (same GUID) by the time it is announced again.
+        if (rebuild_boot) {
+          const uint32_t left = linkwatch::hold_remaining_ms(
+              link_watch.policy(), static_cast<uint32_t>(esp_timer_get_time() / 1000));
+          if (left > 0) {
+            std::unique_lock<std::mutex> lock(m);
+            cv.wait_for(lock, std::chrono::milliseconds(std::min<uint32_t>(left, 500)));
+            return false; // keep waiting
+          }
+        }
         if (!start_participant()) {
           logger.error("RTPS participant failed to start");
           return true; // the pools are sized at build time: a retry fails the same way

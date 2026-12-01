@@ -66,6 +66,13 @@ RtpsLinkState rtps_comms_link_state();                          ///< any task
 const char *rtps_comms_link_state_name(RtpsLinkState state);    ///< "NO_PEER"
 std::string rtps_comms_link_state_meaning(RtpsLinkState state); ///< the likely cause
 
+/// RTPS rebuilds since power-on: the HMI restarts itself when the MIB stays matched but
+/// sends no MibStatus (a MIB that rebooted with the same GUID; main/link_watch.hpp), and
+/// keeps RTPS down for 15 s after. Any task.
+uint32_t rtps_comms_rebuilds();
+/// This boot is such a restart and no MibStatus has arrived yet. Any task.
+bool rtps_comms_reconnecting();
+
 // Handlers: register before rtps_comms_start(). They run on the RTPS receive task,
 // so they reach the UI only through subjects, under lvgl_mutex.
 void rtps_comms_on_brightness(std::function<void(float percent)> handler);
