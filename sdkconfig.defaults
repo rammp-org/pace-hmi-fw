@@ -354,6 +354,17 @@ CONFIG_RTPS_THREAD_POOL_READER_PRIO=20
 # rtps_protocol's headroom.
 CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
 
+# The lease the HMI announces for itself: a peer that hears no announcement for this long
+# drops the HMI and every match with it, then rediscovers it from nothing. The profile's
+# 5 s is two and a half announcements (2 s apart), and the announcements go out through
+# the same workers that run the reader callbacks, so a few seconds of those being busy
+# was enough. 20 s is ten announcements. The cost is the other way round: a peer keeps a
+# vanished HMI's proxies for 20 s rather than 5. Nothing reads the HMI's liveliness as a
+# stop: the MIB (chair branch, 3dbcd34) has no hook on a match or a lease, and the
+# e-stop has its own heartbeat. The same number is the lease assumed for a peer that
+# announces none; ROS 2 peers and espp peers all announce theirs.
+CONFIG_RTPS_SPDP_DEFAULT_REMOTE_LEASE_DURATION_S=20
+
 # A hung task restarts the board. The task watchdog (5 s) only printed a warning, so a
 # hang lasted until someone cycled the power; with PANIC it prints the backtrace and
 # restarts, and health_boot() counts the reset. Watched: both idle tasks (as before),
