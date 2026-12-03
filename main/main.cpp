@@ -6372,6 +6372,9 @@ extern "C" void app_main(void) {
          // wait_until on a wall clock that steps back sleeps out the whole step
          // - the screen froze for as long as the clock went back.
          auto start_time = std::chrono::steady_clock::now();
+         // A UI that stops for 5 s is hung, usually with lvgl_mutex held and the RTPS
+         // handlers queued behind it: restart rather than stay that way.
+         health_watchdog_feed();
          {
            std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
            if (kFpsStress) {
@@ -6638,6 +6641,9 @@ extern "C" void app_main(void) {
   static constexpr int kTwistOversample = 8;
   static espp::SimpleLowpassFilter twist_lowpass({.time_constant = 0.08f});
   auto adc_task_fn = [&adc, &channels](std::mutex &m, std::condition_variable &cv) {
+    // The MIB holds the last stick sample it got while driving, with no timeout: a
+    // stick task that stops must restart the board, so the MIB gets fresh samples again.
+    health_watchdog_feed();
     // see the AXIS WIRING note at the calibrations: CH1 is horizontal, CH0 is
     // vertical
     auto vert_mv = adc.get_mv(channels[0]);  // ADC1_CH0 (GPIO16)

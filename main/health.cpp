@@ -6,6 +6,8 @@
 #include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
+#include "sdkconfig.h"
 
 #include "logger.hpp"
 
@@ -123,4 +125,13 @@ uint32_t health_boot_count() { return boot_record.boots; }
 
 uint32_t health_boot_count(int reset_reason) {
   return boot_record.by_reason[reason_index(reset_reason)];
+}
+
+void health_watchdog_feed() {
+#if CONFIG_ESP_TASK_WDT_INIT
+  if (esp_task_wdt_status(nullptr) == ESP_ERR_NOT_FOUND) {
+    esp_task_wdt_add(nullptr);
+  }
+  esp_task_wdt_reset();
+#endif
 }

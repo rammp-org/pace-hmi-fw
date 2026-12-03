@@ -310,3 +310,10 @@ CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
 # default 5, a screen build at 20 held the e-stop heartbeat back past the MIB's
 # 300 ms deadman, and the robot stopped for nothing (estop-core README, step 4).
 CONFIG_RTPS_THREAD_POOL_READER_PRIO=20
+
+# A hung task restarts the board. The task watchdog (5 s) only printed a warning, so a
+# hang lasted until someone cycled the power; with PANIC it prints the backtrace and
+# restarts, and health_boot() counts the reset. Watched: both idle tasks (as before),
+# and lv_task, the stick task and rtps_pub, which call health_watchdog_feed() once per
+# loop (8 ms, 33 ms, 2 s).
+CONFIG_ESP_TASK_WDT_PANIC=y

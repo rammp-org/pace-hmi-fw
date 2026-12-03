@@ -26,6 +26,7 @@
 #include "lwip/ip_addr.h"
 #include "ping/ping_sock.h"
 
+#include "health.hpp"
 #include "hmi_estop.hpp"
 #include "logger.hpp"
 #include "rtps_participant.hpp"
@@ -415,6 +416,7 @@ bool start_participant() {
   heartbeat_task = std::make_unique<espp::Task>(espp::Task::Config{
       .callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
         static uint32_t counter = 0;
+        health_watchdog_feed(); // a publish that never returns is a dead link
         if (publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
           logger.info("Heartbeat {}", counter);
         }
