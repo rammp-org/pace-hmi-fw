@@ -444,6 +444,10 @@ bool start_participant() {
       .on_publisher_matched = [] { peer_matched = true; },
       .on_subscriber_matched = [] { peer_matched = true; },
       .log_level = espp::Logger::Verbosity::INFO, // DEBUG traces discovery
+      // Every received datagram, every reader callback and every send (the e-stop
+      // heartbeat and the stick too) runs on these workers. With espp's default of
+      // two, two callbacks that block stop all RTPS traffic; four leaves two free.
+      .tasks = {.receive_workers = 4},
   });
   if (!participant->start()) {
     logger.error("Failed to start RTPS participant");
