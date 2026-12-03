@@ -345,6 +345,15 @@ CONFIG_LWIP_MAX_UDP_PCBS=20
 # 300 ms deadman, and the robot stopped for nothing (estop-core README, step 4).
 CONFIG_RTPS_THREAD_POOL_READER_PRIO=20
 
+# rtps_protocol's stack, 4096 on the embedded profile. It sends the announcements and
+# sweeps the leases, and its deepest path is the one a peer's disappearance starts:
+# remove the participant, re-match, ACKNACK, send, and a log line on top, about 3 KB of
+# frames measured on the MIB's ELF before interrupts. Both chair wheels' core dumps
+# show it overflowing (pace-racer-fw f7893af, which went to 6144). 8192 is the audit's
+# value for the HMI and the MIB. The health record's "HEALTH stack" line carries
+# rtps_protocol's headroom.
+CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
+
 # A hung task restarts the board. The task watchdog (5 s) only printed a warning, so a
 # hang lasted until someone cycled the power; with PANIC it prints the backtrace and
 # restarts, and health_boot() counts the reset. Watched: both idle tasks (as before),
