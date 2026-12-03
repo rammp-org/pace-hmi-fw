@@ -47,6 +47,9 @@ idf_build_set_property(COMPILE_DEFINITIONS "LV_USE_STDLIB_MALLOC=LV_STDLIB_CUSTO
 
 project(rammp-hmi-p4)
 
+# espp/rtps without its off-subnet peer fallback; see the file.
+include(cmake/espp_rtps_on_subnet_only.cmake)
+
 set(CMAKE_CXX_STANDARD 20)
 
 # picolibc's pthread.h uses `__noreturn` in trailing position (`void f(void)

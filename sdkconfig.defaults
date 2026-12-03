@@ -292,6 +292,19 @@ CONFIG_RTPS_LIMIT_NUM_STATELESS_WRITERS=10
 CONFIG_RTPS_LIMIT_NUM_WRITERS_PER_PARTICIPANT=12
 CONFIG_RTPS_LIMIT_NUM_STATELESS_READERS=7
 CONFIG_RTPS_LIMIT_MAX_NUM_READER_CALLBACKS=7
+# Discovery pools, at the MIB's values (RAMMP-mib-fw#77). Every DDS process on the
+# robot's LAN is a participant, and the embedded profile tracks 10 of them. The four
+# SEDP endpoints hold one proxy per participant in pools of 6, so only 6 of those 10
+# slots were usable: with more peers than that, espp/rtps keeps the ones the HMI's
+# endpoints match and cycles the rest through what is left. Above 24 participants the
+# proxy pools run out first, so raise the three together.
+CONFIG_RTPS_LIMIT_SPDP_MAX_NUMBER_FOUND_PARTICIPANTS=24
+CONFIG_RTPS_LIMIT_NUM_READER_PROXIES_PER_WRITER=24
+CONFIG_RTPS_LIMIT_NUM_WRITER_PROXIES_PER_READER=24
+# ROS 2 type names run past the profile's 64 bytes. espp/rtps cannot hold such an
+# announcement and drops it with a warning each time it is resent.
+CONFIG_RTPS_LIMIT_MAX_TOPICNAME_LENGTH=128
+CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
 
 # espp's RTPS tasks (rtps_worker_*, rtps_reactor) at lv_task's priority. At the
 # default 5, a screen build at 20 held the e-stop heartbeat back past the MIB's
