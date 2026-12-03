@@ -5454,7 +5454,7 @@ extern "C" void app_main(void) {
   logger.info("Initializing IO expanders...");
   if (!tab5.initialize_io_expanders()) {
     logger.error("Failed to initialize IO expanders!");
-    return;
+    health_init_failed("IO expanders");
   }
 
   // EXT5V_EN (0x43 P2) is asserted by the expander's default output mask; read it
@@ -5466,7 +5466,7 @@ extern "C" void app_main(void) {
   // initialize the LCD
   if (!tab5.initialize_lcd()) {
     logger.error("Failed to initialize LCD!");
-    return;
+    health_init_failed("LCD");
   }
 
   // Query LCD controller
@@ -5479,7 +5479,7 @@ extern "C" void app_main(void) {
   auto pixel_buffer_size = tab5.display_width() * tab5.display_height();
   if (!tab5.initialize_display(pixel_buffer_size)) {
     logger.error("Failed to initialize display!");
-    return;
+    health_init_failed("display");
   }
 
   // Switch LVGL to DIRECT render mode over the panel's own frame buffers. The
@@ -5580,8 +5580,8 @@ extern "C" void app_main(void) {
   logger.info("Initializing IMU...");
   // initialize the IMU
   if (!tab5.initialize_imu(kalman_filter_fn)) {
-    logger.error("Failed to initialize IMU!");
-    return;
+    // Not worth the board: only the self test reads the IMU, and it reports a missing one.
+    logger.error("Failed to initialize IMU! Carrying on without it");
   }
 
   // initialize the uSD card
@@ -5601,21 +5601,19 @@ extern "C" void app_main(void) {
 
   logger.info("Initializing RTC...");
   // initialize the RTC
+  // Not worth the board either: without the RTC the clock shows --:-- until the MCB sends
+  // the time, as it does with one that lost power.
   if (!tab5.initialize_rtc()) {
-    logger.error("Failed to initialize RTC!");
-    return;
-  }
-
-  auto current_time = std::tm{};
-  if (!tab5.get_rtc_time(current_time)) {
-    logger.error("Failed to get RTC time");
-    return;
+    logger.error("Failed to initialize RTC! Carrying on without it");
   }
 
   // The RTC holds the MCB's local time (see "TopBar clock"). One that lost
   // power reads a date long gone; the clock then shows --:-- until the MCB
   // sends the time.
-  if (clock_plausible(current_time)) {
+  auto current_time = std::tm{};
+  if (!tab5.get_rtc_time(current_time)) {
+    logger.error("Failed to get RTC time; the clock waits for the MCB");
+  } else if (clock_plausible(current_time)) {
     clock_set(current_time);
     logger.info("RTC time {:%Y-%m-%d %H:%M:%S}", current_time);
   } else {
@@ -5625,8 +5623,8 @@ extern "C" void app_main(void) {
   logger.info("Initializing battery management...");
   // initialize battery monitoring
   if (!tab5.initialize_battery_monitoring()) {
-    logger.error("Failed to initialize battery monitoring!");
-    return;
+    // The Tab5's own battery, which only the self test reads.
+    logger.error("Failed to initialize battery monitoring! Carrying on without it");
   }
 
   // enable charging
@@ -5636,7 +5634,7 @@ extern "C" void app_main(void) {
   // initialize the sound
   if (!tab5.initialize_audio()) {
     logger.error("Failed to initialize sound!");
-    return;
+    health_init_failed("sound"); // the warning and error sounds are not optional
   }
 
   // Brightness control with button
@@ -6429,7 +6427,7 @@ extern "C" void app_main(void) {
   logger.info("Initializing touch...");
   if (!tab5.initialize_touch(touch_callback)) {
     logger.error("Failed to initialize touch!");
-    return;
+    health_init_failed("touch");
   }
   if (auto touchpad = tab5.touchpad_input()) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
@@ -6497,7 +6495,7 @@ extern "C" void app_main(void) {
        }});
   if (!lv_task.start()) {
     logger.error("Failed to start LVGL task!");
-    return;
+    health_init_failed("LVGL task");
   }
 
   // load the audio file (wav file bundled in memory)
@@ -6505,7 +6503,7 @@ extern "C" void app_main(void) {
   size_t wav_sample_rate = 0;
   if (!load_audio(wav_size, wav_sample_rate)) {
     logger.error("Failed to load audio file!");
-    return;
+    health_init_failed("audio file");
   }
   logger.info("Loaded {} bytes of audio", wav_size);
 
@@ -6835,6 +6833,7 @@ extern "C" void app_main(void) {
   rtps_comms_on_mib_status(mib_status_receive);
   rtps_comms_on_diagnostics(diagnostics_receive);
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
+  health_init_done();                   // every part app_main cannot go on without is up
   if (!rtps_comms_start()) {
     logger.warn("RTPS comms not started (Ethernet bring-up failed)");
   }

@@ -67,6 +67,17 @@ bool is_fault(esp_reset_reason_t reason) {
   }
 }
 
+// Failed starts in a row (health_init_failed), kept the same way.
+constexpr uint32_t kInitMagic = 0x494E4954; // "INIT"
+struct InitRecord {
+  uint32_t magic;
+  uint32_t failed_starts;
+  uint32_t check;
+};
+RTC_NOINIT_ATTR InitRecord init_record;
+
+uint32_t init_check(const InitRecord &r) { return ~(r.magic ^ (r.failed_starts * 2654435761u)); }
+
 ///////////////////////////////////////////////////////////////////////////////
 // The record
 
@@ -241,6 +252,24 @@ void health_boot() {
     logger.info("BOOT {} reset={} boots={} (since power-on)", version, health_reset_word(reason),
                 boot_record.boots);
   }
+}
+
+[[noreturn]] void health_init_failed(const char *what) {
+  if (init_record.magic != kInitMagic || init_record.check != init_check(init_record)) {
+    init_record = InitRecord{kInitMagic, 0, 0};
+  }
+  init_record.failed_starts++;
+  init_record.check = init_check(init_record);
+  const int wait_s = init_record.failed_starts > 3 ? 60 : 5;
+  logger.error("INIT FAILED {}: failed start {} in a row, restarting in {} s", what,
+               init_record.failed_starts, wait_s);
+  vTaskDelay(pdMS_TO_TICKS(wait_s * 1000));
+  esp_restart();
+}
+
+void health_init_done() {
+  init_record = InitRecord{kInitMagic, 0, 0};
+  init_record.check = init_check(init_record);
 }
 
 uint32_t health_boot_count() { return boot_record.boots; }

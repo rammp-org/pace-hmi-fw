@@ -26,6 +26,16 @@ uint32_t health_boot_count(int reset_reason);
 /// The reset reason as one word: "POWERON", "PANIC", "TASK_WDT", ...
 const char *health_reset_word(int reset_reason);
 
+/// A part the HMI cannot work without did not come up: logs it, waits and restarts, in
+/// case the next start goes better (a stuck I2C bus often does). The wait is 5 s, and
+/// 60 s from the fourth failed start in a row, so a board that cannot start is not
+/// resetting every few seconds. Only for app_main's start-up, before rtps_comms_start():
+/// until then this boot has sent the MIB nothing, so a restart takes nothing away.
+[[noreturn]] void health_init_failed(const char *what);
+
+/// Start-up got through: the next failed start counts from one again.
+void health_init_done();
+
 /// Feeds the task watchdog for the calling task, and subscribes the task the first time.
 /// Call it once per loop from a task that must keep running: with
 /// CONFIG_ESP_TASK_WDT_PANIC a subscribed task that goes CONFIG_ESP_TASK_WDT_TIMEOUT_S
