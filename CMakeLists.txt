@@ -49,6 +49,8 @@ project(rammp-hmi-p4)
 
 # espp/rtps without its off-subnet peer fallback; see the file.
 include(cmake/espp_rtps_on_subnet_only.cmake)
+# espp/rtps with a one-frame receive buffer instead of 8 KB per datagram; see the file.
+include(cmake/espp_rtps_receive_buffer.cmake)
 
 set(CMAKE_CXX_STANDARD 20)
 
