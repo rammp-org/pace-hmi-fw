@@ -5324,6 +5324,98 @@ static void test_da7280_functional(espp::Logger &logger, espp::I2c &i2c) {
   logger.info("DA7280 functional test complete");
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// RTPS -> UI hand-off
+//
+// MibStatus, Diagnostics and the brightness command arrive on espp's RTPS workers,
+// and what they change is LVGL subjects, whose observers touch widgets. A worker
+// leaves the sample here, under a lock held only for the copy, and rtps_apply_cb
+// applies it on the LVGL task. An RTPS worker must never wait on lvgl_mutex (see
+// motors_receive): the same workers carry every send, the e-stop heartbeat and the
+// stick included, so workers queued behind a slow frame stop all of it.
+/////////////////////////////////////////////////////////////////////////////
+
+static constexpr uint32_t kRtpsApplyMs = 10; // lv_task's loop runs every 8 ms
+// MibStatus is kept sample by sample, in order: the observers act on each state. Eight
+// is 4 s of them, and a UI that has not run for that long is restarted by the watchdog.
+static constexpr size_t kMibRxMax = 8;
+static std::mutex rtps_rx_mutex;
+static std::vector<rammp::MibStatus> mib_rx;
+static std::optional<rammp::Diagnostics> diag_rx; // the latest: readings only
+static std::optional<int> brightness_rx;          // the latest, percent
+
+static void mib_status_receive(const rammp::MibStatus &status) { // RTPS task
+  clock_note_mcb_time(status); // no LVGL: sets the system clock and the RTC
+  // At once, and so before the state subject, whose observers may ask the MIB to drive:
+  // by then a MIB that has left AUTONOMOUS no longer gets the stick.
+  stick_takes_over.store(status.system_state == rammp::MibSystemState::AUTONOMOUS);
+  push_assist.store(status.system_state == rammp::MibSystemState::PUSH_ASSIST);
+  std::lock_guard<std::mutex> lock(rtps_rx_mutex);
+  if (mib_rx.size() >= kMibRxMax) {
+    mib_rx.erase(mib_rx.begin()); // the UI is not running: keep the newest
+  }
+  mib_rx.push_back(status);
+}
+
+static void diagnostics_receive(const rammp::Diagnostics &diag) { // RTPS task
+  std::lock_guard<std::mutex> lock(rtps_rx_mutex);
+  diag_rx = diag;
+}
+
+static void brightness_receive(float percent) { // RTPS task
+  std::lock_guard<std::mutex> lock(rtps_rx_mutex);
+  brightness_rx = static_cast<int>(std::lround(percent));
+}
+
+// One MibStatus into the subjects. LVGL task.
+static void mib_status_apply(const rammp::MibStatus &status) {
+  lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
+  // What the MIB is actually driving with: the three profile buttons highlight from
+  // this, so they follow the chair even when something else changed it.
+  lv_subject_set_int(&drive_profile_subject, static_cast<int32_t>(status.active_profile));
+  // m/s on the wire, mph on the dial: the shared spec carries the real
+  // quantity and the unit on the label is ours to pick.
+  lv_subject_set_int(&speed_tenths_subject, speed_display_tenths(status.speed));
+  // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
+  // stays empty: the MIB sends one wording, and the state label is where it belongs.
+  lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
+  // The message's default, "No error", is the MIB not saying why: the banners take
+  // an empty error_message as that and fall back to their own wording.
+  static const std::string kNoError = rammp::MibStatus{}.error_message;
+  lv_subject_copy_string(&error_text_subject,
+                         status.error_message == kNoError ? "" : status.error_message.c_str());
+  lv_subject_copy_string(&error_footer_subject, status.error_footer.c_str());
+  seat_apply_state(status.current_seat_state);
+}
+
+// LVGL task: what the RTPS workers left since the last tick.
+static void rtps_apply_cb(lv_timer_t *) {
+  static std::vector<rammp::MibStatus> statuses; // kept, so the swap reuses its storage
+  std::optional<rammp::Diagnostics> diag;
+  std::optional<int> brightness;
+  statuses.clear();
+  {
+    std::lock_guard<std::mutex> lock(rtps_rx_mutex);
+    statuses.swap(mib_rx);
+    diag.swap(diag_rx);
+    brightness.swap(brightness_rx);
+  }
+  for (const rammp::MibStatus &status : statuses) {
+    mib_status_apply(status);
+  }
+  if (diag) {
+    for (size_t i = 0; i < std::min<size_t>(diag->items.size(), rammp::kDiagCount); i++) {
+      const auto &values = diag->items[i].values;
+      for (size_t f = 0; f < std::min<size_t>(values.size(), rammp::kDiagFields); f++) {
+        lv_subject_set_int(&diag_value[i][f], values[f]);
+      }
+    }
+  }
+  if (brightness) {
+    brightness_set(*brightness);
+  }
+}
+
 extern "C" void app_main(void) {
   // First, so the LogScreen has everything printed from here on - including
   // what the tasks started below print.
@@ -5868,6 +5960,7 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&diag_stale_subject, 1);
   lv_subject_init_int(&diag_rate_subject, 0);
   lv_timer_create(rtps_poll_cb, kRtpsPollMs, nullptr);
+  lv_timer_create(rtps_apply_cb, kRtpsApplyMs, nullptr);
 
   // Calibration on the JoystickScreen: holding Calibrate or the stick button
   // starts a run (calibrate_gesture), so the button is not handed to
@@ -6372,8 +6465,12 @@ extern "C" void app_main(void) {
          // wait_until on a wall clock that steps back sleeps out the whole step
          // - the screen froze for as long as the clock went back.
          auto start_time = std::chrono::steady_clock::now();
-         // A UI that stops for 5 s is hung, usually with lvgl_mutex held and the RTPS
-         // handlers queued behind it: restart rather than stay that way.
+         // A UI that stops for 5 s is hung: restart rather than stay that way. The RTPS
+         // handlers no longer wait on lvgl_mutex (rtps_apply_cb), so a hung UI by itself
+         // does not stop the stick or the e-stop any more, and this restart does, for
+         // the 14 s of a boot, with the MIB holding the last stick sample meanwhile.
+         // Kept all the same: a frozen screen cannot leave Drive, lock the chair or show
+         // a warning. Taking this line out leaves a hung UI hung and the stick running.
          health_watchdog_feed();
          {
            std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
@@ -6855,50 +6952,13 @@ extern "C" void app_main(void) {
   // bring up W5500 Ethernet + RTPS last so a missing cable / module can't
   // delay the HMI; on failure the UI keeps running without comms
   logger.info("Starting RTPS comms...");
-  // remote LCD brightness (rtps_brightness.py on the PC); floor at 5% so a
-  // remote command can't turn the screen fully off. brightness() drives the
-  // backlight directly (no LVGL), so it's safe from the RTPS receive task.
-  rtps_comms_on_brightness(
-      [](float percent) { brightness_set(static_cast<int>(std::lround(percent))); });
-  // MCB status -> the two DriveBand labels. Runs on the RTPS receive task,
-  // so it only writes subjects — and takes the LVGL lock to do it, because
-  // lv_subject_set_int runs the observers synchronously on this task and they
-  // touch widgets.
-  // RTPS handlers run on the RTPS task: subjects only, under the LVGL lock.
-  rtps_comms_on_mib_status([](const rammp::MibStatus &status) {
-    clock_note_mcb_time(status); // no LVGL: sets the system clock and the RTC
-    // Before the state subject, whose observers may ask the MIB to drive: by then a
-    // MIB that has left AUTONOMOUS no longer gets the stick.
-    stick_takes_over.store(status.system_state == rammp::MibSystemState::AUTONOMOUS);
-    push_assist.store(status.system_state == rammp::MibSystemState::PUSH_ASSIST);
-    std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
-    // What the MIB is actually driving with: the three profile buttons highlight from
-    // this, so they follow the chair even when something else changed it.
-    lv_subject_set_int(&drive_profile_subject, static_cast<int32_t>(status.active_profile));
-    // m/s on the wire, mph on the dial: the shared spec carries the real
-    // quantity and the unit on the label is ours to pick.
-    lv_subject_set_int(&speed_tenths_subject, speed_display_tenths(status.speed));
-    // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
-    // stays empty: the MIB sends one wording, and the state label is where it belongs.
-    lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
-    // The message's default, "No error", is the MIB not saying why: the banners take
-    // an empty error_message as that and fall back to their own wording.
-    static const std::string kNoError = rammp::MibStatus{}.error_message;
-    lv_subject_copy_string(&error_text_subject,
-                           status.error_message == kNoError ? "" : status.error_message.c_str());
-    lv_subject_copy_string(&error_footer_subject, status.error_footer.c_str());
-    seat_apply_state(status.current_seat_state);
-  });
-  rtps_comms_on_diagnostics([](const rammp::Diagnostics &diag) {
-    std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    for (size_t i = 0; i < std::min<size_t>(diag.items.size(), rammp::kDiagCount); i++) {
-      const auto &values = diag.items[i].values;
-      for (size_t f = 0; f < std::min<size_t>(values.size(), rammp::kDiagFields); f++) {
-        lv_subject_set_int(&diag_value[i][f], values[f]);
-      }
-    }
-  });
+  // The RTPS handlers run on espp's workers and only leave their sample for the LVGL
+  // task (rtps_apply_cb): none of them waits on lvgl_mutex. Brightness is the
+  // rtps_brightness.py command; brightness_set floors it so a remote command can't turn
+  // the screen fully off.
+  rtps_comms_on_brightness(brightness_receive);
+  rtps_comms_on_mib_status(mib_status_receive);
+  rtps_comms_on_diagnostics(diagnostics_receive);
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start()) {
     logger.warn("RTPS comms not started (Ethernet bring-up failed)");

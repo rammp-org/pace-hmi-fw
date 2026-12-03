@@ -22,8 +22,9 @@ RtpsLinkState rtps_comms_link_state();                          ///< any task
 const char *rtps_comms_link_state_name(RtpsLinkState state);    ///< "NO_PEER"
 std::string rtps_comms_link_state_meaning(RtpsLinkState state); ///< the likely cause
 
-// Handlers: register before rtps_comms_start(). They run on the RTPS receive task,
-// so they reach the UI only through subjects, under lvgl_mutex.
+// Handlers: register before rtps_comms_start(). They run on an RTPS worker, which also
+// carries every send: a handler must return at once and never wait on lvgl_mutex. It
+// leaves its sample for the LVGL task to apply (main.cpp, "RTPS -> UI hand-off").
 void rtps_comms_on_brightness(std::function<void(float percent)> handler);
 /// The MIB's whole state: what the chair is doing, where the seat is, the clock.
 void rtps_comms_on_mib_status(std::function<void(const rammp::MibStatus &)> handler);
