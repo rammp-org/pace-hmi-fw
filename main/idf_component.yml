@@ -22,7 +22,13 @@ dependencies:
   # read sequence comes with a change to the m5stack-tab5 BSP, which is vendored in
   # components/m5stack-tab5 at its older state, and nothing here needs #916's draw
   # buffer alignment. Move the three together with the vendored BSP, on a bench.
-  espp/task: '==1.4.9'
+  #
+  # 1.5.0 for the five RTPS runs on (rtps, socket, thread_pool, task, cdr): #970 takes
+  # the heap allocation out of every received datagram and adds
+  # CONFIG_RTPS_RECEIVE_BUFFER_SIZE (sdkconfig.defaults). Of the components left at
+  # 1.4.9 only ina226 has a source change in 1.5.0; the rest are the same files under a
+  # new number and can follow whenever the set is next moved.
+  espp/task: '==1.5.0'
   # espp/m5stack-tab5 is vendored into components/m5stack-tab5 so the DPI panel
   # config (num_fbs) and the LVGL draw-buffer allocation can be modified for
   # performance. Removed from the manifest so the component manager does not
@@ -59,12 +65,12 @@ dependencies:
   espp/st7123touch: '==1.4.3'
   # RTPS comms — these components first shipped in espp 1.1.6 (espp/rtps pulls
   # in espp/socket transitively; cdr is used directly for sample serialization)
-  espp/rtps: '==1.4.9'
-  espp/cdr: '==1.4.9'
+  espp/rtps: '==1.5.0'
+  espp/cdr: '==1.5.0'
   # Every espp component moves together (dependencies.lock records the exact set).
   espp/reflect_cpp: '==1.4.9'
-  espp/socket: '==1.4.9'
-  espp/thread_pool: '==1.4.9'
+  espp/socket: '==1.5.0'
+  espp/thread_pool: '==1.5.0'
   # The robot-wide e-stop (estop::Node). v0.3.0 needs espp 1.3.10 for
   # CONFIG_RTPS_THREAD_POOL_READER_PRIO (sdkconfig.defaults). espp 1.4.0 is the
   # floor for every espp component above, for its rtps fixes against a Cyclone DDS

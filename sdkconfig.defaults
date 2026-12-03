@@ -333,7 +333,7 @@ CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
 #
 # IPv4 reassembly stays off, unlike the MIB. With it on a datagram is no longer bounded
 # by one frame (Cyclone DDS's default packs up to 14,720 bytes, Fast DDS up to 64 KB), so the
-# receive buffer in cmake/espp_rtps_receive_buffer.cmake could not be one frame, and
+# receive buffer (CONFIG_RTPS_RECEIVE_BUFFER_SIZE below) could not be one frame, and
 # lwIP would hold fragments for seconds in a pool nobody has sized for this LAN. The
 # stress run did not turn it on either. Whether anything sends the HMI fragments is one
 # capture away: tcpdump on the Jetson, 'dst host <hmi> and ip[6:2] & 0x3fff != 0'.
@@ -353,6 +353,16 @@ CONFIG_RTPS_THREAD_POOL_READER_PRIO=20
 # value for the HMI and the MIB. The health record's "HEALTH stack" line carries
 # rtps_protocol's headroom.
 CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
+
+# The most of one datagram espp/rtps reads (espp 1.5.0, esp-cpp/espp#970): each receive
+# worker keeps one buffer of this size and reuses it, where 1.4.9 allocated and zeroed
+# 8 KB for every datagram. 1472 is the largest datagram the HMI can be handed: one
+# Ethernet frame's UDP payload (1500 MTU - 20 IPv4 - 8 UDP), since lwIP here reassembles
+# nothing (CONFIG_LWIP_IP4_REASSEMBLY off, above) and RTPS fragmentation is off. It is
+# also what espp picks by itself at 0 in this configuration; written out so the number
+# is in one place. A longer datagram is dropped and counted, with a warning. Turn IPv4
+# reassembly on and this has to go up with it (14,720 for Cyclone DDS's default).
+CONFIG_RTPS_RECEIVE_BUFFER_SIZE=1472
 
 # The lease the HMI announces for itself: a peer that hears no announcement for this long
 # drops the HMI and every match with it, then rediscovers it from nothing. The profile's
