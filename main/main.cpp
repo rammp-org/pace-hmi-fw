@@ -49,6 +49,7 @@
 
 #include "actions_spec.h"
 #include "boot_logo.h"
+#include "health.hpp"
 #include "hmi_estop.hpp"
 #include "hmi_service_link.hpp"
 #include "internet_ui.hpp"
@@ -5365,6 +5366,7 @@ extern "C" void app_main(void) {
   // First, so the LogScreen has everything printed from here on - including
   // what the tasks started below print.
   log_capture_start();
+  health_boot(); // why the chip reset, and the boot count
   espp::Logger logger({.tag = "M5Stack Tab5 Example", .level = espp::Logger::Verbosity::INFO});
   logger.info("Starting example!");
 
