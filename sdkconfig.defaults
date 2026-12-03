@@ -317,3 +317,8 @@ CONFIG_RTPS_THREAD_POOL_READER_PRIO=20
 # and lv_task, the stick task and rtps_pub, which call health_watchdog_feed() once per
 # loop (8 ms, 33 ms, 2 s).
 CONFIG_ESP_TASK_WDT_PANIC=y
+
+# The last panic's core dump goes to the coredump partition (partitions.csv): every
+# task's registers and stack, read back with `idf.py coredump-info` over USB. A panic's
+# text otherwise exists only on a serial port that somebody happened to be watching.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
