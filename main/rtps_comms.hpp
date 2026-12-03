@@ -22,6 +22,14 @@ RtpsLinkState rtps_comms_link_state();                          ///< any task
 const char *rtps_comms_link_state_name(RtpsLinkState state);    ///< "NO_PEER"
 std::string rtps_comms_link_state_meaning(RtpsLinkState state); ///< the likely cause
 
+/// The participant and every endpoint are up (a peer may not have matched yet). Any task.
+bool rtps_comms_up();
+/// This board's address, "" without a DHCP lease. Any task.
+std::string rtps_comms_ip();
+/// The MIB is reporting, and says the chair is being driven: by the stick (ENABLED,
+/// SHARED), by another node (AUTONOMOUS) or from the push handle (PUSH_ASSIST). Any task.
+bool rtps_comms_chair_driving();
+
 // Handlers: register before rtps_comms_start(). They run on the RTPS receive task,
 // so they reach the UI only through subjects, under lvgl_mutex.
 void rtps_comms_on_brightness(std::function<void(float percent)> handler);

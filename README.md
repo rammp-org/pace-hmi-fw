@@ -16,6 +16,20 @@ Firmware for the RAMMP wheelchair HMI: an M5Stack Tab5 (ESP32-P4) on the [RAMMP 
 - Without a toolchain: download the programmer from **Actions → Build and Package Main → Artifacts** and run it.
 - Or put the [release](https://github.com/rammp-org/pace-hmi-fw/releases) images in `precompiled/` and run `.\flash_precompiled.ps1` (needs esptool v5+).
 
+### Updates over Ethernet
+
+Once a board runs this firmware it no longer needs its USB port for updates. It serves the same service link as the MIB and the PACE RACERs (`components/service_link`: espp's `OtaService` on tcp :5555, `PACE?` discovery on udp :5556), so the same tools reach all three.
+
+```
+python scripts/ota_push.py find                          # boards on the LAN: address, firmware, slot
+python scripts/ota_push.py flash build/rammp-hmi-p4.bin  # write the other slot, restart, confirm
+python scripts/ota_push.py rollback                      # back to the previous image
+```
+
+- **Once, over USB:** a board on the old single-app partition table needs `idf.py flash` (or the programmer) one last time, for the two-slot table and the rollback bootloader. Its calibration and settings are copied to the new storage partition at the first boot.
+- **Not while driving:** the board refuses an update while the MIB reports the chair being driven.
+- **Rollback:** a new image confirms itself after 20 s with RTPS up (`ota_push.py` confirms it sooner). One that never gets that far loses to the previous image at the next reset.
+
 ## Screens
 
 The UI follows RAMMP UI spec V2. Every screen has the same frame: the status bar, the **DRIVE / STATE** band, the screen's own content, and the **burger key** at the bottom, which opens the menu. [docs/ui-architecture.md](docs/ui-architecture.md) explains how it all works: where the screens come from, how the menu is built, how touch and the joystick move around, and how the chair's state reaches the screen.
@@ -153,6 +167,7 @@ One row in `messages/joystick_message.hpp` (rammp-rtps); the HMI screens and the
 | `python scripts/rtps_selftest.py` | runs the self test over RTPS (exit 0 = pass) |
 | `python scripts/rtps_mcb_sim.py` | CLI version of the GUI (`--cycle` walks every state) |
 | `python scripts/rtps_adc_plot.py` | live joystick plot (needs matplotlib) |
+| `python scripts/ota_push.py find` | boards answering on the LAN; `flash <image>` updates one over Ethernet (see Build and flash) |
 | `python scripts/hmi_ui.py shot out.png` | the board's screen, and taps / keys / `walk`, over TCP; needs `CONFIG_HMI_REMOTE_UI` in your local `sdkconfig` (never in `sdkconfig.defaults`) |
 | `cd sim; python run.py` | the old screens on a PC, parked since spec V2 ([sim/README.md](sim/README.md)) |
 

@@ -51,6 +51,7 @@
 #include "actions_spec.h"
 #include "boot_logo.h"
 #include "hmi_estop.hpp"
+#include "hmi_service_link.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
 #include "log_view.hpp"
@@ -58,6 +59,7 @@
 #include "rtps_comms.hpp"
 #include "selftest.hpp"
 #include "settings.hpp"
+#include "storage.hpp"
 
 #include "driver/ppa.h"
 #include "esp_cache.h"
@@ -5707,6 +5709,7 @@ extern "C" void app_main(void) {
   // (the boot overdraw pass further down runs after it, as it must: a theme
   // switch re-adds the fills that pass removes). The backlight is applied as
   // its observer is added.
+  storage_migrate_legacy(); // before the first read: a board updated from the old layout
   settings_load();
   if (const uint8_t theme = settings_theme();
       theme != ui_theme_idx && (theme == UI_THEME_DEFAULT || theme == UI_THEME_DAY)) {
@@ -6894,6 +6897,8 @@ extern "C" void app_main(void) {
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start()) {
     logger.warn("RTPS comms not started (Ethernet bring-up failed)");
+  } else {
+    hmi_service_link_start(); // firmware updates over the Ethernet RTPS just brought up
   }
 
   // The remote UI debug channel (CONFIG_HMI_REMOTE_UI, off by default). Last,
