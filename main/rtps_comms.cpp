@@ -29,6 +29,7 @@
 #include "health.hpp"
 #include "hmi_estop.hpp"
 #include "logger.hpp"
+#include "rtps/utils/Diagnostics.hpp"
 #include "rtps_participant.hpp"
 #include "rtps_pubsub.hpp"
 #include "task.hpp"
@@ -50,6 +51,8 @@ constexpr int kSpiClockMhz = 20;   // W5500 max is 33; 20 tolerates jumper wires
 constexpr int kRxPollPeriodMs = 0; // 0 = RX on the INT line; N = poll every N ms (rules out INT)
 
 constexpr auto kHeartbeatPeriod = 2s; // bench counter on rammp::kHmiCounter
+constexpr uint32_t kHealthEveryBeats = 5; // the health record, every 10 s
+constexpr auto kHealthLineGap = 20ms;     // lets the 115200 baud console drain a line
 constexpr int64_t kMibStatusTimeoutUs =
     std::chrono::duration_cast<std::chrono::microseconds>(rammp::kMibStatusTimeout).count();
 constexpr int64_t kDiagRateWindowUs = 4'000'000;
@@ -80,6 +83,16 @@ Publisher<rammp::MotorJog> motor_jog_pub;
 Publisher<rammp::SelfTestReport> report_pub;
 Publisher<rammp::XYTwist> seat_stick_pub;   // SeatControlScreen, Seat; may be null
 Publisher<rammp::XYTwist> swivel_stick_pub; // SeatControlScreen, Swivel; may be null
+
+// The health record (health.hpp) for a soak: one line of text per sample, on a topic of
+// its own that nothing on the robot reads. std_msgs/String, so
+// `ros2 topic echo /hardening_test/hmi_health std_msgs/msg/String` prints it.
+struct HealthLine {
+  std::string data;
+};
+constexpr rammp::Topic<HealthLine> kHealth{"rt/hardening_test/hmi_health",
+                                           "std_msgs::msg::dds_::String_"};
+Publisher<HealthLine> health_pub; // may be null
 
 std::function<void(float)> brightness_handler;
 std::function<void(const rammp::MibStatus &)> mib_status_handler;
@@ -216,6 +229,67 @@ void on_motors(const rammp::Motors &m) {
   }
   if (motors_handler) {
     motors_handler(m);
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Health record
+
+// The record's RTPS lines: the link, espp/rtps's two live counters, and how many peers
+// each endpoint has matched (the proxy pools' occupancy, as far as the facade shows it).
+void add_rtps_health(std::vector<std::string> &lines) {
+  const uint32_t n = health_record_number();
+  const RtpsMcbStats mib = rtps_comms_mcb_stats();
+  const int64_t mib_age_ms = mib.last_us ? (esp_timer_get_time() - mib.last_us) / 1000 : -1;
+  lines.push_back(fmt::format(
+      "HEALTH rtps n={} link={} ip={}.{}.{}.{} mib_rx={} mib_lost={} mib_gap_ms={} mib_age_ms={} "
+      "sfr_unexpected_sn={} history_overwrite_drops={}",
+      n, rtps_comms_link_state_name(rtps_comms_link_state()), IP2STR(&ip_info.ip), mib.samples,
+      mib.lost, mib.max_gap_us / 1000, mib_age_ms,
+      rtps::Diagnostics::StatefulReader::sfr_unexpected_sn.load(),
+      rtps::Diagnostics::Writer::history_overwrite_drops.load()));
+
+  struct Endpoint {
+    const char *label;
+    const char *topic;
+  };
+  static constexpr Endpoint kWriters[] = {
+      {"stick", rammp::kJoystickXYTwist.name},
+      {"drive", rammp::kDriveCommand.name},
+      {"seat", rammp::kJoystickSeatCommand.name},
+      {"jog", rammp::kJoystickMotorJog.name},
+      {"seat_stick", rammp::kJoystickSeatXYTwist.name},
+      {"swivel_stick", rammp::kJoystickSwivelXYTwist.name},
+      {"counter", rammp::kHmiCounter.name},
+      {"report", rammp::kSelfTestReport.name},
+      {"estop", rammp::kEStop.name},
+      {"health", kHealth.name},
+  };
+  static constexpr Endpoint kReaders[] = {
+      {"mib_status", rammp::kMibStatus.name},     {"diagnostics", rammp::kMcbDiagnostics.name},
+      {"motors", rammp::kMibMotors.name},         {"command", rammp::kHmiCommand.name},
+      {"brightness", rammp::kHmiBrightness.name}, {"estop", rammp::kEStop.name},
+  };
+  std::string readers_of = fmt::format("HEALTH readers_of n={}", n);
+  for (const auto &writer : kWriters) {
+    readers_of += fmt::format(" {}={}", writer.label, participant->matched_readers(writer.topic));
+  }
+  lines.push_back(std::move(readers_of));
+  std::string writers_of = fmt::format("HEALTH writers_of n={}", n);
+  for (const auto &reader : kReaders) {
+    writers_of += fmt::format(" {}={}", reader.label, participant->matched_writers(reader.topic));
+  }
+  lines.push_back(std::move(writers_of));
+}
+
+// Builds the record, prints it and publishes it, a line at a time. On rtps_pub.
+void health_tick() {
+  std::vector<std::string> lines = health_record();
+  add_rtps_health(lines);
+  for (const auto &line : lines) {
+    health_print(line);
+    publish(health_pub, HealthLine{line});
+    std::this_thread::sleep_for(kHealthLineGap); // one writer, one sample in flight
   }
 }
 
@@ -389,7 +463,7 @@ bool start_participant() {
     return false;
   }
 
-  // 9 writers + 6 readers, plus SPDP's pair: the budget set in sdkconfig.defaults
+  // 10 writers + 6 readers, plus SPDP's pair: the budget set in sdkconfig.defaults
   counter_pub = make_publisher(rammp::kHmiCounter);
   joystick_pub = make_publisher(rammp::kJoystickXYTwist);
   seat_pub = make_publisher(rammp::kJoystickSeatCommand);
@@ -409,6 +483,7 @@ bool start_participant() {
   // pool, logged by make_publisher) only SeatControlScreen goes quiet.
   seat_stick_pub = make_publisher(rammp::kJoystickSeatXYTwist);
   swivel_stick_pub = make_publisher(rammp::kJoystickSwivelXYTwist);
+  health_pub = make_publisher(kHealth); // last: a short pool costs only this one
   endpoints_ready = true;
   logger.info("RTPS up on {}", ip_address);
 
@@ -416,15 +491,22 @@ bool start_participant() {
   heartbeat_task = std::make_unique<espp::Task>(espp::Task::Config{
       .callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
         static uint32_t counter = 0;
+        const auto beat_start = std::chrono::steady_clock::now();
         health_watchdog_feed(); // a publish that never returns is a dead link
         if (publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
           logger.info("Heartbeat {}", counter);
         }
+        // The record every kHealthEveryBeats, linked or not: the console gets it either
+        // way. It takes a few hundred ms, taken off the wait so the counter keeps its period.
+        if (counter % kHealthEveryBeats == 0) {
+          health_tick();
+        }
         std::unique_lock<std::mutex> lock(m);
-        cv.wait_for(lock, kHeartbeatPeriod);
+        cv.wait_until(lock, beat_start + kHeartbeatPeriod);
         return false; // keep running
       },
-      .task_config = {.name = "rtps_pub", .stack_size_bytes = 6 * 1024, .priority = 5}});
+      // 8 KB: the record's fmt::format calls and the core dump summary run here
+      .task_config = {.name = "rtps_pub", .stack_size_bytes = 8 * 1024, .priority = 5}});
   return heartbeat_task->start();
 }
 
@@ -612,6 +694,13 @@ bool rtps_comms_start() {
   static auto startup_task = std::make_unique<espp::Task>(espp::Task::Config{
       .callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
         if (!got_ip) {
+          // No link yet, so no rtps_pub: the health record still goes to the console.
+          static uint32_t waits = 0;
+          if (++waits % (kHealthEveryBeats * kHeartbeatPeriod / 500ms) == 0) {
+            for (const auto &line : health_record()) {
+              health_print(line);
+            }
+          }
           std::unique_lock<std::mutex> lock(m);
           cv.wait_for(lock, 500ms);
           return false; // keep waiting

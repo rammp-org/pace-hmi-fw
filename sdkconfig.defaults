@@ -284,12 +284,12 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
 # espp/rtps endpoint pools. SPDP takes 1 best-effort writer + 1 reader; the HMI
-# adds 9 writers (counter, stick, seat, drive, motor jog, self-test report, e-stop,
-# seat stick, swivel stick) and 6 readers (command, brightness, MibStatus,
-# diagnostics, Motors, e-stop). With SEDP's two of each that is 12 writers and 9
-# readers per participant: the writer cap goes from the embedded profile's 10 to 12.
-CONFIG_RTPS_LIMIT_NUM_STATELESS_WRITERS=10
-CONFIG_RTPS_LIMIT_NUM_WRITERS_PER_PARTICIPANT=12
+# adds 10 writers (counter, stick, seat, drive, motor jog, self-test report, e-stop,
+# seat stick, swivel stick, health record) and 6 readers (command, brightness, MibStatus,
+# diagnostics, Motors, e-stop). With SEDP's two of each that is 13 writers and 9
+# readers per participant: the writer cap goes from the embedded profile's 10 to 13.
+CONFIG_RTPS_LIMIT_NUM_STATELESS_WRITERS=11
+CONFIG_RTPS_LIMIT_NUM_WRITERS_PER_PARTICIPANT=13
 CONFIG_RTPS_LIMIT_NUM_STATELESS_READERS=7
 CONFIG_RTPS_LIMIT_MAX_NUM_READER_CALLBACKS=7
 # Discovery pools, at the MIB's values (RAMMP-mib-fw#77). Every DDS process on the
@@ -322,3 +322,7 @@ CONFIG_ESP_TASK_WDT_PANIC=y
 # task's registers and stack, read back with `idf.py coredump-info` over USB. A panic's
 # text otherwise exists only on a serial port that somebody happened to be watching.
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# uxTaskGetSystemState(), which the health record (main/health.cpp) lists the tasks
+# with to report every stack's headroom. Costs two words per task control block.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y

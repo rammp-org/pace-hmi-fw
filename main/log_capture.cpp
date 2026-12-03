@@ -48,6 +48,15 @@ void put(char c) {
 }
 
 void commit() {
+  // The health record (health.hpp) is a dozen lines every 10 s: on the console, but not
+  // in here, where it would push out everything else within minutes.
+  static constexpr char kConsoleOnly[] = "HEALTH ";
+  if (partial.len >= sizeof(kConsoleOnly) - 1 &&
+      std::memcmp(partial.text, kConsoleOnly, sizeof(kConsoleOnly) - 1) == 0) {
+    partial = Line{};
+    truncated = false;
+    return;
+  }
   if (truncated) {
     std::memcpy(partial.text + kLogCaptureLineLen - 3, "...", 3);
   }

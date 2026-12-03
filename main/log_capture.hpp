@@ -9,7 +9,8 @@
  * kLogCaptureLines lines, in PSRAM. printf, fmt::print (every espp Logger) and
  * ESP_LOGx all write to stdout, so all of them are caught. Not caught: the
  * bootloader and anything printed before app_main, and panic dumps, which go
- * straight to the UART through esp_rom_printf.
+ * straight to the UART through esp_rom_printf. Not kept: lines that start with
+ * "HEALTH " (the health record, health.hpp), which go to the console only.
  *
  * Nothing may print from inside the capture path: it holds the ring's lock.
  */
