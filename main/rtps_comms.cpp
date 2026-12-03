@@ -64,6 +64,8 @@ constexpr char kWifiFile[] = "wifi.txt";  // "ssid=...\npassword=...\n", beside 
 constexpr char kHostname[] = "rammp-hmi"; // what the access point's client list shows
 
 constexpr auto kHeartbeatPeriod = 2s; // bench counter on rammp::kHmiCounter
+// A lease restart waits until nothing that moves the chair has gone out for this long.
+constexpr int64_t kRestartStillUs = 1'000'000;
 constexpr int64_t kMibStatusTimeoutUs =
     std::chrono::duration_cast<std::chrono::microseconds>(rammp::kMibStatusTimeout).count();
 constexpr int64_t kDiagRateWindowUs = 4'000'000;
@@ -84,6 +86,9 @@ std::atomic<uint32_t> lease_ip{0};      // the DHCP lease, IPv4 in network order
 std::atomic<uint32_t> lease_gw{0};
 std::atomic<uint32_t> lease_mask{0};
 std::atomic<uint32_t> participant_ip{0}; // the address RTPS is bound to; 0 = none
+// Last off-centre stick, seat or swivel stick, seat target or motor move asked for,
+// esp_timer time; 0 = never. Stamped whether or not it went out.
+std::atomic<int64_t> last_motion_us{0};
 
 // The WiFi network to join, and the radio's other jobs (Internet Settings: scan, join test).
 std::mutex wifi_network_mutex; // wifi_ssid / wifi_password
@@ -624,21 +629,43 @@ bool start_participant() {
   return true;
 }
 
+void note_motion(bool moving) {
+  if (moving) {
+    last_motion_us = esp_timer_get_time();
+  }
+}
+
 // The bench heartbeat (a counter on rammp::kHmiCounter every kHeartbeatPeriod), and the
 // watch on the lease. RTPS binds to one address, so a lease that comes back different
-// (an access point or DHCP server that forgot the last one, or another WiFi network
-// joined from the Internet screen) restarts the HMI, which binds to the new one; see
-// `participant` for why not a rebind. The link was already lost, so the MIB's deadman
-// has stopped the chair by then. Here, not in the IP event handler, which must not block.
+// (the MIB's DHCP server forgot the last one when it restarted, an access point did, or
+// another WiFi network was joined from the Internet screen) restarts the HMI, which binds
+// to the new one; see `participant` for why not a rebind. Here, not in the IP event
+// handler, which must not block.
+//
+// The MIB stops the chair on a silent HMI (stick timeout, e-stop deadman). As a second
+// line, the restart also waits for kRestartStillUs with nothing that moves the chair sent,
+// so a MIB that still hears the HMI last heard a centred stick. That cannot wait for long:
+// with no MibStatus the drive screen locks within kMibStatusTimeout and centres the stick.
+// It does not wait on this HMI's e-stop: the restart announces the pressed button again
+// on an address the MIB can reach.
 bool heartbeat_tick(std::mutex &m, std::condition_variable &cv) {
   const uint32_t bound = participant_ip;
   // Not while a scan or a join holds the radio: a join saves its network once it is in,
   // and the restart must find it saved.
   if (got_ip && bound != 0 && lease_ip != bound && !wifi_hold) {
-    logger.warn("IP changed from {} to {}: restarting to bind RTPS to it", ip_string(bound),
-                ip_string(lease_ip));
-    std::this_thread::sleep_for(500ms); // let the log out
-    esp_restart();
+    static bool deferred_logged = false;
+    if (esp_timer_get_time() - last_motion_us.load() < kRestartStillUs) {
+      if (!deferred_logged) {
+        logger.warn("IP changed from {} to {}: restart waits for the stick to be centred",
+                    ip_string(bound), ip_string(lease_ip));
+        deferred_logged = true;
+      }
+    } else {
+      logger.warn("IP changed from {} to {}: restarting to bind RTPS to it", ip_string(bound),
+                  ip_string(lease_ip));
+      std::this_thread::sleep_for(500ms); // let the log out
+      esp_restart();
+    }
   }
   static uint32_t counter = 0;
   if (publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
@@ -687,11 +714,13 @@ bool rtps_comms_publish_adc(float x, float y, float twist, rammp::Buttons button
   if (stopped) {
     x = y = twist = 0.0f;
   }
+  note_motion(x != 0.0f || y != 0.0f || twist != 0.0f);
   return publish(joystick_pub, rammp::XYTwist{x, y, twist, buttons});
 }
 
 bool rtps_comms_publish_seat_stick(SeatStick target, float x, float y, float twist,
                                    rammp::Buttons buttons) {
+  note_motion(x != 0.0f || y != 0.0f || twist != 0.0f);
   if (hmi_estop.is_active()) {
     return false;
   }
@@ -717,6 +746,7 @@ bool rtps_comms_publish_drive(rammp::DriveRequest request, rammp::DriveProfile p
 }
 
 bool rtps_comms_publish_seat(rammp::SeatAxis axis, float target) {
+  note_motion(true); // a target starts a move
   if (hmi_estop.is_active()) {
     return false;
   }
@@ -724,6 +754,7 @@ bool rtps_comms_publish_seat(rammp::SeatAxis axis, float target) {
 }
 
 bool rtps_comms_publish_motor_jog(uint8_t axis_id, int8_t direction) {
+  note_motion(direction != 0);
   if (hmi_estop.is_active()) {
     return false;
   }
