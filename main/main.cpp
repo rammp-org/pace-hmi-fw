@@ -29,7 +29,6 @@
 #include "drv2605.hpp"
 
 #include "kalman_filter.hpp"
-#include "madgwick_filter.hpp"
 #include "simple_lowpass_filter.hpp"
 
 #include "ui.h"
@@ -5559,8 +5558,6 @@ extern "C" void app_main(void) {
   static espp::KalmanFilter<2> kf;
   kf.set_process_noise(rate_noise);
   kf.set_measurement_noise(angle_noise);
-  static constexpr float beta = 0.5f; // higher = more accelerometer, lower = more gyro
-  static espp::MadgwickFilter f(beta);
 
   using Imu = espp::M5StackTab5::Imu;
   auto kalman_filter_fn = [](float dt, const Imu::Value &accel,
@@ -5577,21 +5574,6 @@ extern "C" void app_main(void) {
     orientation.roll = roll;
     orientation.pitch = pitch;
     orientation.yaw = 0.0f;
-    return orientation;
-  };
-
-  auto madgwick_filter_fn = [](float dt, const Imu::Value &accel,
-                               const Imu::Value &gyro) -> Imu::Value {
-    // Apply Madgwick filter
-    f.update(dt, accel.x, accel.y, accel.z, espp::deg_to_rad(gyro.x), espp::deg_to_rad(gyro.y),
-             espp::deg_to_rad(gyro.z));
-    float roll, pitch, yaw;
-    f.get_euler(roll, pitch, yaw);
-    // return the computed orientation
-    Imu::Value orientation{};
-    orientation.roll = espp::deg_to_rad(roll);
-    orientation.pitch = espp::deg_to_rad(pitch);
-    orientation.yaw = espp::deg_to_rad(yaw);
     return orientation;
   };
 
@@ -6287,7 +6269,7 @@ extern "C" void app_main(void) {
   selftest_init({
       .lvgl_mutex = &lvgl_mutex,
       .imu_accel_mg = []() -> std::optional<int32_t> {
-        // the cached reading the data display task keeps fresh, so no bus traffic
+        // the cached reading the sensor refresh task keeps fresh, so no bus traffic
         auto imu = espp::M5StackTab5::get().imu();
         if (!imu) {
           return std::nullopt;
@@ -6536,151 +6518,38 @@ extern "C" void app_main(void) {
 
   // (brightness is the saved setting, applied when brightness_subject is bound)
 
-  // make a task to read out various data such as IMU, battery monitoring, etc.
-  // and print it to screen
-  logger.info("Starting data display task...");
-  espp::Task imu_task(
-      {.callback = [&](std::mutex &m, std::condition_variable &cv) -> bool {
-         // sleep first in case we don't get IMU data and need to exit early
-         {
-           std::unique_lock<std::mutex> lock(m);
-           cv.wait_for(lock, 20ms);
-         }
-         static auto &tab5 = espp::M5StackTab5::get();
-         static auto imu = tab5.imu();
-
-         //////////////////////////////////////////////////////////////////////////
-         // Update the Date/Time from the RTC
-         //////////////////////////////////////////////////////////////////////////
-         std::tm rtc_time;
-         std::string rtc_text = "";
-         if (tab5.get_rtc_time(rtc_time)) {
-           rtc_text = fmt::format("\n{:%Y-%m-%d %H:%M:%S}\n", rtc_time);
-         }
-
-         //////////////////////////////////////////////////////////////////////////
-         // Update the battery status
-         //////////////////////////////////////////////////////////////////////////
-         auto battery_status = tab5.read_battery_status();
-         std::string battery_text =
-             fmt::format("\nBattery: {:0.2f} V, {:0.1f} mA, {:0.1f} %, Charging: {}\n",
-                         battery_status.voltage_v, battery_status.current_ma,
-                         battery_status.charge_percent, battery_status.is_charging ? "Yes" : "No");
-
-         auto now = esp_timer_get_time(); // time in microseconds
-         static auto t0 = now;
-         auto t1 = now;
-         float dt = (t1 - t0) / 1'000'000.0f; // convert us to s
-         t0 = t1;
-
-         //////////////////////////////////////////////////////////////////////////
-         // Update the IMU data
-         //////////////////////////////////////////////////////////////////////////
-         std::error_code ec;
-         // update the imu data
-         if (!imu->update(dt, ec)) {
-           return false;
-         }
-         // get accel
-         auto accel = imu->get_accelerometer();
-         auto gyro = imu->get_gyroscope();
-         auto temp = imu->get_temperature();
-         auto orientation = imu->get_orientation();
-         auto gravity_vector = imu->get_gravity_vector();
-         // invert the axes
-         gravity_vector.y = -gravity_vector.y;
-         gravity_vector.x = -gravity_vector.x;
-
-         // now update the gravity vector line to show the direction of "down"
-         // taking into account the configured rotation of the display
-         auto rotation = lv_display_get_rotation(lv_display_get_default());
-         if (rotation == LV_DISPLAY_ROTATION_90) {
-           std::swap(gravity_vector.x, gravity_vector.y);
-           gravity_vector.x = -gravity_vector.x;
-         } else if (rotation == LV_DISPLAY_ROTATION_180) {
-           gravity_vector.x = -gravity_vector.x;
-           gravity_vector.y = -gravity_vector.y;
-         } else if (rotation == LV_DISPLAY_ROTATION_270) {
-           std::swap(gravity_vector.x, gravity_vector.y);
-           gravity_vector.y = -gravity_vector.y;
-         }
-
-         // separator for imu
-         std::string imu_text = "\nIMU Data:\n";
-         imu_text += fmt::format("Accel: {:02.2f} {:02.2f} {:02.2f}\n", accel.x, accel.y, accel.z);
-         imu_text += fmt::format("Gyro: {:03.2f} {:03.2f} {:03.2f}\n", espp::deg_to_rad(gyro.x),
-                                 espp::deg_to_rad(gyro.y), espp::deg_to_rad(gyro.z));
-         imu_text += fmt::format("Angle: {:03.2f} {:03.2f}\n", espp::rad_to_deg(orientation.roll),
-                                 espp::rad_to_deg(orientation.pitch));
-         imu_text += fmt::format("Temp: {:02.1f} C\n", temp);
-
-         // use the pitch to to draw a line on the screen indiating the
-         // direction from the center of the screen to "down"
-         int x0 = tab5.rotated_display_width() / 2;
-         int y0 = tab5.rotated_display_height() / 2;
-
-         int x1 = x0 + 50 * gravity_vector.x;
-         int y1 = y0 + 50 * gravity_vector.y;
-
-         static lv_point_precise_t line_points0[2] = {};
-         line_points0[0].x = x0;
-         line_points0[0].y = y0;
-         line_points0[1].x = x1;
-         line_points0[1].y = y1;
-
-         // Now show the madgwick filter
-         auto madgwick_orientation = madgwick_filter_fn(dt, accel, gyro);
-         float roll = madgwick_orientation.roll;
-         float pitch = madgwick_orientation.pitch;
-         [[maybe_unused]] float yaw = madgwick_orientation.yaw;
-         float vx = sin(pitch);
-         float vy = -cos(pitch) * sin(roll);
-         [[maybe_unused]] float vz = -cos(pitch) * cos(roll);
-
-         // invert the axes
-         vx = -vx;
-         vy = -vy;
-
-         // now update the line to show the direction of "down" based on the
-         // configured rotation of the display
-         if (rotation == LV_DISPLAY_ROTATION_90) {
-           std::swap(vx, vy);
-           vx = -vx;
-         } else if (rotation == LV_DISPLAY_ROTATION_180) {
-           vx = -vx;
-           vy = -vy;
-         } else if (rotation == LV_DISPLAY_ROTATION_270) {
-           std::swap(vx, vy);
-           vy = -vy;
-         }
-
-         x1 = x0 + 50 * vx;
-         y1 = y0 + 50 * vy;
-
-         static lv_point_precise_t line_points1[2] = {};
-         line_points1[0].x = x0;
-         line_points1[0].y = y0;
-         line_points1[1].x = x1;
-         line_points1[1].y = y1;
-
-         std::string text = fmt::format("{}\n\n\n\n\n", label_text);
-         text += battery_text;
-         text += rtc_text;
-         text += imu_text;
-
-         std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-         lv_label_set_text(label, text.c_str());
-         lv_line_set_points(line0, line_points0, 2);
-         lv_line_set_points(line1, line_points1, 2);
-
-         return false;
-       },
-       .task_config = {
-           .name = "Data Display Task",
-           .stack_size_bytes = 6 * 1024,
-           .priority = 10,
-           .core_id = 1,
-       }});
+  // The self test reads the accelerometer and the battery monitor from the BSP's cached
+  // values (selftest_init: imu_accel_mg, battery_mv), and this task is what refreshes
+  // them, once a second. Nothing else reads either. It is what is left of the Tab5
+  // example's "data display" task, which every 20 ms also read the RTC, formatted seven
+  // strings and, under lvgl_mutex, wrote them to the demo label on the default screen
+  // that ui_init() replaces and nothing loads again. The name stays: tools know it.
+  logger.info("Starting sensor refresh task...");
+  espp::Task imu_task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
+                         {
+                           std::unique_lock<std::mutex> lock(m);
+                           cv.wait_for(lock, 1s);
+                         }
+                         static auto &tab5 = espp::M5StackTab5::get();
+                         tab5.read_battery_status();
+                         static auto imu = tab5.imu();
+                         if (!imu) {
+                           return false;
+                         }
+                         const int64_t now = esp_timer_get_time();
+                         static int64_t before = now;
+                         const float dt = static_cast<float>(now - before) / 1'000'000.0f;
+                         before = now;
+                         std::error_code ec;
+                         imu->update(dt, ec);
+                         return false;
+                       },
+                       .task_config = {
+                           .name = "Data Display Task",
+                           .stack_size_bytes = 6 * 1024,
+                           .priority = 10,
+                           .core_id = 1,
+                       }});
   imu_task.start();
 
   // guards the joystick range-mapping math (center/range deadbands, circular
