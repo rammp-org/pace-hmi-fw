@@ -6944,9 +6944,15 @@ extern "C" void app_main(void) {
     // don't want to stop the task
     return false;
   };
-  auto adc_task = espp::Task({.callback = adc_task_fn,
-                              .task_config = {.name = "Read ADC"},
-                              .log_level = espp::Logger::Verbosity::INFO});
+  // Stack: this task runs the stick maths, the bars' LVGL observers, espp's serialise
+  // and publish, and now and then a log line (fmt's frames are over 500 B each), which
+  // is a lot for espp::Task's default 4096 B. Priority: 5 is what it has always run at.
+  // espp::Task's default 0 reaches pthread_create as "not set", which means
+  // CONFIG_PTHREAD_TASK_PRIO_DEFAULT (5); written out so that nobody reads it as 0.
+  auto adc_task =
+      espp::Task({.callback = adc_task_fn,
+                  .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 5},
+                  .log_level = espp::Logger::Verbosity::INFO});
   adc_task.start();
 
   // bring up W5500 Ethernet + RTPS last so a missing cable / module can't
