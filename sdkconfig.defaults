@@ -251,6 +251,22 @@ CONFIG_LV_PERF_MONITOR_ALIGN_TOP_RIGHT=y
 # boot loop above.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+# lwIP's own allocations (pbufs, sockets, the per-socket receive queues) try PSRAM first,
+# whatever their size. Most are under the 512 bytes above, so they have been coming out
+# of internal RAM, the pool the SPI bounce buffers share: every W5500 read takes one,
+# and when that allocation fails spi_master copies from a null pointer on its way out
+# (IDF v6.0.1 spi_master.c, setup_priv_desc -> uninstall_priv_desc), which is the boot
+# loop above again, at any uptime. What waits in lwIP grows when a peer restarts and
+# every participant answers at once (espp/rtps README, "Internal RAM on a busy domain",
+# which recommends this option with the reserve above).
+#
+# The cost: a frame the HMI sends is now always in PSRAM, so the SPI driver copies it
+# through a bounce buffer too. A failed bounce buffer on a write is an error return and
+# one frame not sent, not a fault: a write has no receive buffer to copy back.
+#
+# Not measured on a board. The health record's dma_min and int_min ("HEALTH heap",
+# main/health.cpp) are the numbers to compare before and after.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # --- Rendering performance (step 3: measured Phase 1 sweep) ---
 # Numbers below are a full-screen 1280x720 invalidate forced every 10 ms, so
