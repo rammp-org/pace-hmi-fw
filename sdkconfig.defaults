@@ -322,6 +322,24 @@ CONFIG_RTPS_LIMIT_NUM_WRITER_PROXIES_PER_READER=24
 CONFIG_RTPS_LIMIT_MAX_TOPICNAME_LENGTH=128
 CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
 
+# lwIP's UDP limits, at the MIB's values (RAMMP-mib-fw sdkconfig.defaults) and the ones this
+# repo's own stress run used (dev_ai_rtps_stress, stress/sdkconfig.tuned). RECVMBOX is
+# how many datagrams wait per socket for a receive worker: at the default 6 the rest of a
+# longer burst is dropped, and when the HMI joins or a peer restarts, the twenty or so
+# participants on this LAN answer at once. A waiting datagram under 512 bytes is in
+# internal RAM (SPIRAM_MALLOC_ALWAYSINTERNAL above), so the worst case this adds is ten
+# more of those on each of four sockets, about 20 KB. MAX_UDP_PCBS is a ceiling, not an
+# allocation.
+#
+# IPv4 reassembly stays off, unlike the MIB. With it on a datagram is no longer bounded
+# by one frame (Cyclone DDS's default packs up to 14,720 bytes, Fast DDS up to 64 KB), so the
+# receive buffer in cmake/espp_rtps_receive_buffer.cmake could not be one frame, and
+# lwIP would hold fragments for seconds in a pool nobody has sized for this LAN. The
+# stress run did not turn it on either. Whether anything sends the HMI fragments is one
+# capture away: tcpdump on the Jetson, 'dst host <hmi> and ip[6:2] & 0x3fff != 0'.
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
+CONFIG_LWIP_MAX_UDP_PCBS=20
+
 # espp's RTPS tasks (rtps_worker_*, rtps_reactor) at lv_task's priority. At the
 # default 5, a screen build at 20 held the e-stop heartbeat back past the MIB's
 # 300 ms deadman, and the robot stopped for nothing (estop-core README, step 4).
