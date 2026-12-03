@@ -22,6 +22,7 @@
 #include "esp_heap_caps.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "lwip/ip_addr.h"
 #include "ping/ping_sock.h"
@@ -68,8 +69,24 @@ std::atomic<bool> endpoints_ready{false}; // every publisher below exists
 std::atomic<rammp::DriveProfile> last_profile{
     rammp::DriveProfile::NORMAL};       // for the e-stop DISABLE
 std::atomic<int64_t> last_status_us{0}; // last MibStatus, esp_timer time; 0 = never
+// The address RTPS starts on. The IP event handler writes them until the participant
+// exists (participant_ip != 0) and never after, so past that point they say what RTPS is
+// bound to; lease_mutex covers the hand-over.
+std::mutex lease_mutex;
 std::string ip_address;
 esp_netif_ip_info_t ip_info{};
+esp_netif_ip_info_t latest_lease{};      // what DHCP gave last, whole; under lease_mutex
+std::atomic<uint32_t> participant_ip{0}; // IPv4, network order; 0 = no participant yet
+std::atomic<uint32_t> lease_ip{0};       // latest_lease's address
+
+// What restart_on_new_lease() needs to know the chair is not being driven from here.
+std::atomic<int64_t> stick_moved_us{0}; // last off-centre stick sample sent; 0 = never
+// When the HMI last asked for more than IDLE (ENABLE, AUTONOMOUS, SHARED, push assist);
+// 0 = it has not, or the ask is over: a DISABLE went out since, or the MIB has reported
+// IDLE with kDriveAnswerUs to act on the ask behind it (it refused, or stopped by itself).
+std::atomic<int64_t> drive_asked_us{0};
+constexpr int64_t kDriveAnswerUs = 2'000'000;
+std::atomic<bool> mib_idle{true}; // the last MibStatus said IDLE, or none has come
 
 std::unique_ptr<Rtps> participant;
 std::unique_ptr<espp::Task> heartbeat_task;
@@ -187,6 +204,10 @@ void note_mcb_status(int64_t now_us, uint8_t seq) {
 void on_mib_status(const rammp::MibStatus &s) {
   const int64_t now = esp_timer_get_time();
   last_status_us = now; // liveness, stamped before a slow handler can age it
+  mib_idle = s.system_state == rammp::MibSystemState::IDLE;
+  if (int64_t asked = drive_asked_us; mib_idle && asked != 0 && now - asked > kDriveAnswerUs) {
+    drive_asked_us.compare_exchange_strong(asked, 0); // not if a new ask just went out
+  }
   note_mcb_status(now, s.seq);
   // It repeats every kMibStatusPeriod: log only what changed. The seat is deliberately
   // not in here - it moves while a button is held, and would bury everything else.
@@ -308,9 +329,17 @@ void eth_event_handler(void *, esp_event_base_t, int32_t event_id, void *) {
 }
 
 void got_ip_event_handler(void *, esp_event_base_t, int32_t, void *event_data) {
-  ip_info = static_cast<ip_event_got_ip_t *>(event_data)->ip_info;
-  ip_address = fmt::format("{}.{}.{}.{}", IP2STR(&ip_info.ip));
-  logger.info("Got IP {} (gateway {}.{}.{}.{})", ip_address, IP2STR(&ip_info.gw));
+  const esp_netif_ip_info_t lease = static_cast<ip_event_got_ip_t *>(event_data)->ip_info;
+  {
+    std::lock_guard<std::mutex> lock(lease_mutex);
+    latest_lease = lease;
+    lease_ip = lease.ip.addr;
+    if (participant_ip == 0) {
+      ip_info = lease;
+      ip_address = fmt::format("{}.{}.{}.{}", IP2STR(&lease.ip));
+    }
+  }
+  logger.info("Got IP {}.{}.{}.{} (gateway {}.{}.{}.{})", IP2STR(&lease.ip), IP2STR(&lease.gw));
   got_ip = true;
 }
 
@@ -433,9 +462,65 @@ bool initialize_ethernet() {
 ///////////////////////////////////////////////////////////////////////////////
 // RTPS
 
+// RTPS announces the address it started on for as long as the participant lives (espp
+// builds the locators once), so after a lease that comes back different every peer keeps
+// sending to an address the HMI no longer has: the HMI still sends, and hears nothing.
+// The MIB's DHCP server forgets its leases when the MIB restarts, so this happens. Only a
+// new participant fixes it, and the e-stop node keeps a pointer to this one, so the HMI
+// restarts (as the Wi-Fi branch does, 320efdb).
+//
+// Not at any moment, though. While the HMI is down its stick and its e-stop are gone, and
+// the MIB holds the last stick command it had with no timeout. So the restart waits until
+// the chair is not being driven from here, as far as the HMI can tell:
+// - no stop is in force as the HMI's e-stop node sees it (a restart takes the node's
+//   state with it, an engage() from the screen included);
+// - the last MibStatus said IDLE, or none has arrived this boot;
+// - the HMI has no ask for more than IDLE outstanding (drive_asked_us);
+// - no stick sample off centre, to the drive, the seat or the swivel, for kStickRest.
+// Until then it stays up on the old address and says so every few beats. On the new
+// address the HMI hears no MibStatus, so the second condition is the last one it heard:
+// if that was not IDLE (the lease changed while the chair was being driven and the MIB
+// never came back into view), nothing here clears it, and the HMI stays as it was
+// before this function existed, deaf until its power is cycled.
+constexpr int64_t kStickRestUs = 3'000'000;
+void restart_on_new_lease() {
+  const uint32_t bound = participant_ip;
+  const uint32_t lease = lease_ip;
+  if (!got_ip || bound == 0 || lease == 0 || lease == bound) {
+    return;
+  }
+  const auto quiet = [] {
+    const int64_t moved = stick_moved_us;
+    return !hmi_estop.is_active() && mib_idle && drive_asked_us == 0 &&
+           (moved == 0 || esp_timer_get_time() - moved > kStickRestUs);
+  };
+  const esp_ip4_addr_t from{.addr = bound};
+  const esp_ip4_addr_t to{.addr = lease};
+  if (!quiet()) {
+    static uint32_t beats = 0;
+    if (beats++ % 5 == 0) {
+      logger.warn("IP changed from {}.{}.{}.{} to {}.{}.{}.{}: RTPS is still on the old one. "
+                  "Restarting once the chair is idle and the stick has been centred for {} s",
+                  IP2STR(&from), IP2STR(&to), kStickRestUs / 1'000'000);
+    }
+    return;
+  }
+  logger.warn("IP changed from {}.{}.{}.{} to {}.{}.{}.{}: restarting to bind RTPS to it",
+              IP2STR(&from), IP2STR(&to));
+  std::this_thread::sleep_for(500ms); // let the log out
+  if (quiet()) {
+    esp_restart();
+  }
+}
+
 bool start_participant() {
   // the W5500's per-frame SPI bounce buffer comes from this pool, unchecked
   logger.info("DMA-capable heap: {} free", heap_caps_get_free_size(MALLOC_CAP_DMA));
+  {
+    // from here the lease RTPS starts on is fixed (got_ip_event_handler)
+    std::lock_guard<std::mutex> lock(lease_mutex);
+    participant_ip = ip_info.ip.addr;
+  }
   participant = std::make_unique<Rtps>(Rtps::Config{
       .interface_address = ip_address,
       // espp 1.4.0: which of a peer's unicast locators is on our network. The
@@ -452,6 +537,13 @@ bool start_participant() {
   if (!participant->start()) {
     logger.error("Failed to start RTPS participant");
     participant.reset();
+    // Nothing is left of it: rtps_start tries again, on the lease as it is by then.
+    std::lock_guard<std::mutex> lock(lease_mutex);
+    participant_ip = 0;
+    if (latest_lease.ip.addr != 0) {
+      ip_info = latest_lease;
+      ip_address = fmt::format("{}.{}.{}.{}", IP2STR(&ip_info.ip));
+    }
     return false;
   }
 
@@ -497,6 +589,7 @@ bool start_participant() {
         static uint32_t counter = 0;
         const auto beat_start = std::chrono::steady_clock::now();
         health_watchdog_feed(); // a publish that never returns is a dead link
+        restart_on_new_lease();
         if (publish(counter_pub, rammp::UInt32{++counter}) && counter % 10 == 1) {
           logger.info("Heartbeat {}", counter);
         }
@@ -547,10 +640,14 @@ bool rtps_comms_publish_adc(float x, float y, float twist, rammp::Buttons button
     // tick. A MIB that knows the e-stop stops anyway; one that does not still obeys this.
     publish(drive_pub,
             rammp::DriveCommand{rammp::DriveRequest::DISABLE, last_profile.load(), false});
+    drive_asked_us = 0;
   }
   was_stopped = stopped;
   if (stopped) {
     x = y = twist = 0.0f;
+  }
+  if (x != 0.0f || y != 0.0f || twist != 0.0f) {
+    stick_moved_us = esp_timer_get_time();
   }
   return publish(joystick_pub, rammp::XYTwist{x, y, twist, buttons});
 }
@@ -559,6 +656,9 @@ bool rtps_comms_publish_seat_stick(SeatStick target, float x, float y, float twi
                                    rammp::Buttons buttons) {
   if (hmi_estop.is_active()) {
     return false;
+  }
+  if (target != SeatStick::NONE && (x != 0.0f || y != 0.0f || twist != 0.0f)) {
+    stick_moved_us = esp_timer_get_time();
   }
   switch (target) {
   case SeatStick::SEAT:
@@ -578,6 +678,8 @@ bool rtps_comms_publish_drive(rammp::DriveRequest request, rammp::DriveProfile p
     request = rammp::DriveRequest::DISABLE;
     push_assist = false;
   }
+  drive_asked_us =
+      request != rammp::DriveRequest::DISABLE || push_assist ? esp_timer_get_time() : 0;
   return publish(drive_pub, rammp::DriveCommand{request, profile, push_assist});
 }
 
@@ -709,18 +811,32 @@ bool rtps_comms_start() {
           cv.wait_for(lock, 500ms);
           return false; // keep waiting
         }
-        ip_addr_t gateway{};
-        ipaddr_aton(fmt::format("{}.{}.{}.{}", IP2STR(&ip_info.gw)).c_str(), &gateway);
-        if (!run_ping(gateway, "gateway")) {
-          logger.warn("Gateway unreachable: discovery with LAN peers will likely fail");
+        static bool pinged = false;
+        if (!pinged) {
+          pinged = true;
+          ip_addr_t gateway{};
+          ipaddr_aton(fmt::format("{}.{}.{}.{}", IP2STR(&ip_info.gw)).c_str(), &gateway);
+          if (!run_ping(gateway, "gateway")) {
+            logger.warn("Gateway unreachable: discovery with LAN peers will likely fail");
+          }
+          ip_addr_t internet{};
+          ipaddr_aton("8.8.8.8", &internet);
+          run_ping(internet, "internet");
         }
-        ip_addr_t internet{};
-        ipaddr_aton("8.8.8.8", &internet);
-        run_ping(internet, "internet");
         if (!start_participant()) {
+          if (!participant) {
+            // start() itself failed and nothing was left behind, so it can be tried
+            // again. A participant that started and then ran short of endpoints stays
+            // as it is: the e-stop node holds a pointer to it, and a short pool is the
+            // same next time.
+            logger.error("RTPS participant failed to start; trying again in 5 s");
+            std::unique_lock<std::mutex> lock(m);
+            cv.wait_for(lock, 5s);
+            return false;
+          }
           logger.error("RTPS participant failed to start");
         }
-        return true; // one-shot
+        return true; // done
       },
       .task_config = {.name = "rtps_start", .stack_size_bytes = 8 * 1024, .priority = 5}});
   return startup_task->start();
