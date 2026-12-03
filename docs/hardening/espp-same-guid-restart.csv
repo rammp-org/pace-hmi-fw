@@ -1,0 +1,5 @@
+espp_version,samples_sent_after_restart,reliable_delivered,best_effort_delivered,result
+1.4.0,50,0,50,stuck
+1.4.3,50,0,0,stuck
+1.4.9,50,50,50,rediscovered
+1.5.0,50,50,50,rediscovered
