@@ -1,7 +1,16 @@
 # Partition table for 16MB flash
-# Name,     Type, SubType, Offset,  Size,  Flags
-nvs,        data, nvs,     0x9000,  0x6000,
-phy_init,   data, phy,     0xf000,  0x1000,
-factory,    app,  factory, 0x10000, 8M,
-# LittleFS, mounted at /storage by espp::FileSystem (joystick calibration)
-storage,    data, littlefs, ,       4M,
+# Two 6 MB app slots for firmware updates over the service link (components/service_link),
+# with rollback: a new image that is never confirmed loses to the old one at the next reset.
+# The offsets are spelled out because ota_0 has to stay where `factory` was, and storage
+# moved: storage_migrate_legacy() (main/storage.cpp) reads the old one at 0x810000.
+# Name,     Type, SubType,  Offset,   Size,     Flags
+nvs,        data, nvs,      0x9000,   0x6000,
+phy_init,   data, phy,      0xf000,   0x1000,
+ota_0,      app,  ota_0,    0x10000,  6M,
+ota_1,      app,  ota_1,    0x610000, 6M,
+otadata,    data, ota,      0xc10000, 0x2000,
+# LittleFS, mounted at /storage by espp::FileSystem (joystick calibration, settings, WiFi)
+storage,    data, littlefs, 0xc20000, 0x2e0000,
+# The last panic's core dump, once CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH is set (#37). The
+# row is here from the first two-slot flash so turning it on needs no second layout change.
+coredump,   data, coredump, 0xf00000, 1M,

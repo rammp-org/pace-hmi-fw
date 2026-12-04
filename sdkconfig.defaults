@@ -15,10 +15,17 @@ CONFIG_ESP32P4_REV_MIN_100=y
 # fails the esp_clk_init assert at boot.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
 
-# 16MB flash with a custom partition table (8M app + 4M storage)
+# 16MB flash with a custom partition table (two 6M app slots + 3.9M storage)
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# Firmware updates over the service link (components/service_link): the bootloader boots
+# a new image once, and goes back to the previous one at the next reset unless it was
+# confirmed (hmi_service_link.cpp confirms it after 20 s with RTPS up).
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# The service link's TCP port (a listener and one client) and its discovery responder,
+# beside the RTPS sockets; the MIB and the PACE RACER raised the same limit for theirs.
+CONFIG_LWIP_MAX_SOCKETS=16
 # espp::FileSystem (LittleFS) mounts the partition with this label, at
 # /storage. First boot formats it. Holds the joystick calibration.
 CONFIG_ESPP_FILE_SYSTEM_PARTITION_LABEL="storage"

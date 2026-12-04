@@ -115,6 +115,28 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.5.0
+  espp/dispatcher:
+    component_hash: de85353ef270b5e996be1ff660cf99af93c18c5a04a4a8fed0d16489a37e554b
+    dependencies:
+    - name: espp/base_component
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: espp/stream_frame
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: espp/task
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.5.0
   espp/display:
     component_hash: 8e83c4d7e2c28211aaeaa137b8cbfaab8506c89e157c8483bbc1364e0fdc1e1d
     dependencies:
@@ -371,6 +393,28 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.5.0
+  espp/ota:
+    component_hash: 8be382ea1c23e9579465661abdb006a3260d22f56117036ecbb03b66cd329aa0
+    dependencies:
+    - name: espp/base_component
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: espp/dispatcher
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: espp/stream_frame
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=1.0'
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.5.0
   espp/pi4ioe5v:
     component_hash: a3c7a5d088e03a6f558d69c55f90cfa0af199d6e169993f918051b304e1bb699
     dependencies:
@@ -494,6 +538,16 @@ dependencies:
       registry_url: https://components.espressif.com
       require: private
       version: '>=1.0'
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.5.0
+  espp/stream_frame:
+    component_hash: eaf53ba6b518523de958e7e4f0355de4f21d49b947320df5c8e23fde3f8e8d73
+    dependencies:
     - name: idf
       require: private
       version: '>=5.0'
@@ -932,6 +986,6 @@ direct_dependencies:
 - idf
 - lvgl/lvgl
 - rammp_rtps_messages
-manifest_hash: 254f0a2702a0fef72af0dd02dd134712e9042cc1fdca52bfcb388680b39092ce
+manifest_hash: af277c0e34faf7e4966d25a021ac383ca4d56977929722fe31fa74f245d25ffb
 target: esp32p4
 version: 3.0.0

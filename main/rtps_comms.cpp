@@ -82,7 +82,8 @@ std::atomic<bool> endpoints_ready{false}; // every publisher below exists
 std::atomic<rammp::DriveProfile> last_profile{
     rammp::DriveProfile::NORMAL};       // for the e-stop DISABLE
 std::atomic<int64_t> last_status_us{0}; // last MibStatus, esp_timer time; 0 = never
-std::atomic<uint32_t> lease_ip{0};      // the DHCP lease, IPv4 in network order
+std::atomic<rammp::MibSystemState> last_mib_state{rammp::MibSystemState::INITIALIZING};
+std::atomic<uint32_t> lease_ip{0}; // the DHCP lease, IPv4 in network order
 std::atomic<uint32_t> lease_gw{0};
 std::atomic<uint32_t> lease_mask{0};
 std::atomic<uint32_t> participant_ip{0}; // the address RTPS is bound to; 0 = none
@@ -215,6 +216,7 @@ void note_mcb_status(int64_t now_us, uint8_t seq) {
 void on_mib_status(const rammp::MibStatus &s) {
   const int64_t now = esp_timer_get_time();
   last_status_us = now; // liveness, stamped before a slow handler can age it
+  last_mib_state = s.system_state;
   note_mcb_status(now, s.seq);
   // It repeats every kMibStatusPeriod: log only what changed. The seat is deliberately
   // not in here - it moves while a button is held, and would bury everything else.
@@ -968,6 +970,23 @@ RtpsLinkState rtps_comms_link_state() {
   const int64_t last = last_status_us.load();
   const bool fresh = last != 0 && esp_timer_get_time() - last < kMibStatusTimeoutUs;
   return fresh ? RtpsLinkState::CONNECTED : RtpsLinkState::NO_PEER;
+}
+
+bool rtps_comms_up() { return endpoints_ready; }
+
+bool rtps_comms_chair_driving() {
+  if (rtps_comms_link_state() != RtpsLinkState::CONNECTED) {
+    return false;
+  }
+  switch (last_mib_state.load()) {
+  case rammp::MibSystemState::ENABLED:
+  case rammp::MibSystemState::SHARED:
+  case rammp::MibSystemState::AUTONOMOUS:
+  case rammp::MibSystemState::PUSH_ASSIST:
+    return true;
+  default:
+    return false;
+  }
 }
 
 const char *rtps_comms_link_state_name(RtpsLinkState state) {
