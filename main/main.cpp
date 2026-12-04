@@ -43,7 +43,6 @@
 #include "sample_ui_home.h"
 
 #include "button.hpp"
-#include "continuous_adc.hpp"
 #include "joystick.hpp"
 #include "keypad_input.hpp"
 #include "oneshot_adc.hpp"
@@ -6642,26 +6641,22 @@ extern "C" void app_main(void) {
   // aborts loudly on a regression; compiles to nothing under NDEBUG.
   espp::joystick_selftest();
 
-  logger.info("Starting continuous adc...");
-
   // X/Y: ADC1_CH0/CH1 = GPIO16/GPIO17 on the M5-Bus header.
   // Twist: ADC2_CH3 = GPIO52 on the M5-Bus (the W5500 INT moved to GPIO4 to
   // free it — analog inputs can't be re-routed through the GPIO matrix).
-  // The twist channel is sampled oneshot rather than through the continuous
-  // driver: mixing both units via ADC_CONV_BOTH_UNIT produced a stream of
-  // invalid DMA frames on the P4 (log spam that starved LVGL's first frame).
-  std::vector<espp::AdcConfig> channels{
-      {.unit = ADC_UNIT_1, .channel = ADC_CHANNEL_0, .attenuation = ADC_ATTEN_DB_12},
-      {.unit = ADC_UNIT_1, .channel = ADC_CHANNEL_1, .attenuation = ADC_ATTEN_DB_12}};
+  // Every axis is read oneshot, by the stick task itself, each cycle (issue #40).
+  // X/Y used to come from espp's ContinuousAdc: a background task at priority 5
+  // fills a cache that get_mv() returns with no age check, so a starved or
+  // stalled task left the stick publishing its last value (centred) for good.
+  // A oneshot read is fresh or fails; a failed read publishes nothing, and the
+  // MIB stops the chair on a silent stick.
+  static const espp::AdcConfig vert_channel{
+      .unit = ADC_UNIT_1, .channel = ADC_CHANNEL_0, .attenuation = ADC_ATTEN_DB_12};
+  static const espp::AdcConfig horiz_channel{
+      .unit = ADC_UNIT_1, .channel = ADC_CHANNEL_1, .attenuation = ADC_ATTEN_DB_12};
   static const espp::AdcConfig twist_channel{
       .unit = ADC_UNIT_2, .channel = ADC_CHANNEL_3, .attenuation = ADC_ATTEN_DB_12};
-  // this initailizes the DMA and filter task for the continuous adc
-  espp::ContinuousAdc adc({.sample_rate_hz = 1 * 1000,
-                           .channels = channels,
-                           .convert_mode = ADC_CONV_SINGLE_UNIT_1,
-                           .window_size_bytes = 1024,
-                           .log_level = espp::Logger::Verbosity::WARN});
-  adc.start();
+  static espp::OneshotAdc xy_adc({.unit = ADC_UNIT_1, .channels = {vert_channel, horiz_channel}});
   static espp::OneshotAdc twist_adc({.unit = ADC_UNIT_2, .channels = {twist_channel}});
 
   // Joystick calibration: where each axis rests and the two ends of its travel,
@@ -6690,28 +6685,34 @@ extern "C" void app_main(void) {
   // lag, then lowpasses the result to iron out what is left. 80 ms is short
   // enough that the chair does not feel late to turn.
   static constexpr int kTwistOversample = 8;
+  // X/Y averaged over 4 oneshot reads move ~10 mV peak to peak at rest (16 mV
+  // worst, bench 2026-12-04), well inside the centre deadzone (~150 mV), and
+  // add no lag. The 16 reads of a cycle take ~4 ms (p95 6 ms) of its 33 ms.
+  static constexpr int kXyOversample = 4;
   static espp::SimpleLowpassFilter twist_lowpass({.time_constant = 0.08f});
-  auto adc_task_fn = [&adc, &channels](std::mutex &m, std::condition_variable &cv) {
-    // see the AXIS WIRING note at the calibrations: CH1 is horizontal, CH0 is
-    // vertical
-    auto vert_mv = adc.get_mv(channels[0]);  // ADC1_CH0 (GPIO16)
-    auto horiz_mv = adc.get_mv(channels[1]); // ADC1_CH1 (GPIO17)
-    // twist pot on ADC2 (GPIO52), sampled oneshot — see comment at the
-    // channel definitions above — and averaged (kTwistOversample)
-    std::optional<float> twist_mv;
-    {
-      float sum = 0.0f;
-      int reads = 0;
-      for (int i = 0; i < kTwistOversample; ++i) {
-        if (auto mv = twist_adc.read_mv(twist_channel)) {
-          sum += *mv;
-          ++reads;
-        }
-      }
-      if (reads > 0) {
-        twist_mv = sum / static_cast<float>(reads);
+  // The mean of `count` fresh reads of one channel; empty if every read failed.
+  auto read_mean_mv = [](espp::OneshotAdc &reader, const espp::AdcConfig &channel,
+                         int count) -> std::optional<float> {
+    float sum = 0.0f;
+    int reads = 0;
+    for (int i = 0; i < count; ++i) {
+      if (auto mv = reader.read_mv(channel)) {
+        sum += static_cast<float>(*mv);
+        ++reads;
       }
     }
+    if (reads == 0) {
+      return {};
+    }
+    return sum / static_cast<float>(reads);
+  };
+  auto adc_task_fn = [read_mean_mv](std::mutex &m, std::condition_variable &cv) {
+    // see the AXIS WIRING note at the calibrations: CH1 is horizontal, CH0 is
+    // vertical
+    auto vert_mv = read_mean_mv(xy_adc, vert_channel, kXyOversample);   // ADC1_CH0 (GPIO16)
+    auto horiz_mv = read_mean_mv(xy_adc, horiz_channel, kXyOversample); // ADC1_CH1 (GPIO17)
+    // twist pot on ADC2 (GPIO52), averaged (kTwistOversample) then lowpassed
+    auto twist_mv = read_mean_mv(twist_adc, twist_channel, kTwistOversample);
 
     bool adc_published = false;
     if (vert_mv && horiz_mv && twist_mv) {
