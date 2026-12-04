@@ -2931,8 +2931,11 @@ static lv_timer_t *actuator_reject_timer = nullptr;
 static void seat_apply_state(const rammp::SeatState &seat) {
   for (uint8_t i = 0; i < seat_axis_count; i++) {
     const rammp::SeatAxisSpec &spec = rammp::kSeatAxes[i];
+    // The MIB sends NaN for an axis it cannot measure (legs offline). Converting that
+    // to an integer is undefined; on the P4 it gave INT32_MAX ("21474836.47 deg").
+    const float value = rammp::seat_field(seat, spec.id);
     lv_subject_set_int(&seat_axis_value[i],
-                       rammp::seat_raw(spec, rammp::seat_field(seat, spec.id)));
+                       std::isfinite(value) ? rammp::seat_raw(spec, value) : kValueUnknown);
   }
 }
 

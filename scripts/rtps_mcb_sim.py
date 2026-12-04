@@ -313,7 +313,8 @@ class SystemStatePublisher(rtps_host.RtpsHostHarness):
         # (SEDP announcement, target discovery) already loops over these lists.
         # No seat writer any more: the seat rides MibStatus, which the harness's own
         # periodic publish sends.
-        for topic, type_name in ((spec.TOPIC_JOYSTICK_SEAT_COMMAND, spec.TYPE_SEAT_COMMAND),
+        for topic, type_name in ((spec.ROS_TOPIC_SEAT_COMMAND, spec.ROS_TYPE_SEAT_COMMAND),
+                                 (spec.TOPIC_JOYSTICK_SEAT_COMMAND, spec.TYPE_SEAT_COMMAND),
                                  (spec.ROS_TOPIC_DRIVE_COMMAND, spec.ROS_TYPE_DRIVE_COMMAND),
                                  (spec.TOPIC_JOYSTICK_SEAT_XY_TWIST, spec.ROS_TYPE_XY_TWIST),
                                  (spec.TOPIC_JOYSTICK_SWIVEL_XY_TWIST, spec.ROS_TYPE_XY_TWIST)):
@@ -666,7 +667,7 @@ class SystemStatePublisher(rtps_host.RtpsHostHarness):
                 result = spec.unpack_selftest_report(payload)
                 if result is not None:
                     self._note_selftest_result(result)
-            elif topic == spec.TOPIC_JOYSTICK_SEAT_COMMAND:
+            elif topic in (spec.ROS_TOPIC_SEAT_COMMAND, spec.TOPIC_JOYSTICK_SEAT_COMMAND):
                 command = spec.unpack_seat_command(payload)
                 if command is None:
                     continue

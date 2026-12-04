@@ -122,7 +122,7 @@ The serial log says which link came up (`Network: WiFi`), the C6's firmware, the
 | `rt/rammp/joystick/xy_twist` | `XYTwist` | HMI → MIB and ROS 2, ~30 Hz | calibrated X / Y / twist (-1..+1), buttons |
 | `rt/estop` | `EStop` | HMI and MIB → everyone, 10 Hz | the robot-wide e-stop: each node's state, source and reason; the MIB's clear ([docs/plans/estop.md](docs/plans/estop.md)) |
 | `rt/rammp/drive_command` | `DriveCommand` | HMI (and the Jetson) → MIB, per request | the drive state asked for (disable, enable, push assist; the Jetson asks for autonomy), and the drive profile |
-| `rammp/joystick/seat_command` | `SeatCommand` | HMI → MIB, per press | put seat axis N at an absolute target |
+| `rt/rammp/seat_command` | `SeatCommand` | HMI (and the Jetson) → MIB, per press | put seat axis N at an absolute target |
 | `rammp/hmi/counter`, `command`, `brightness` | `std_msgs/UInt32` | bench PC | heartbeat, self-test run / ping, backlight % |
 | `rammp/selftest/report` | `SelfTestReport` | HMI → PC | one per self-test check |
 
