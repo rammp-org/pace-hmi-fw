@@ -125,7 +125,7 @@ def main():
         f"version:    {project['project_version']}",
         f"commit:     {git_output(['rev-parse', 'HEAD'], repo_root) or 'unknown'}",
         f"branch:     {git_output(['rev-parse', '--abbrev-ref', 'HEAD'], repo_root) or 'unknown'}",
-        f"dirty:      {'yes' if git_output(['status', '--porcelain'], repo_root) else 'no'}",
+        f"dirty:      {'yes' if git_output(['status', '--porcelain', '--untracked-files=no'], repo_root) else 'no'}",
         f"built:      {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
         f"target:     {project['target']}",
         f"esp-idf:    {project.get('git_revision', 'unknown')}",
