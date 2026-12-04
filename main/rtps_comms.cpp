@@ -653,8 +653,8 @@ bool heartbeat_tick(std::mutex &m, std::condition_variable &cv) {
   // Not while a scan or a join holds the radio: a join saves its network once it is in,
   // and the restart must find it saved.
   if (got_ip && bound != 0 && lease_ip != bound && !wifi_hold) {
-    static bool deferred_logged = false;
     if (esp_timer_get_time() - last_motion_us.load() < kRestartStillUs) {
+      static bool deferred_logged = false;
       if (!deferred_logged) {
         logger.warn("IP changed from {} to {}: restart waits for the stick to be centred",
                     ip_string(bound), ip_string(lease_ip));
