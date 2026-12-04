@@ -385,3 +385,16 @@ CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
 # CONFIG_ESP_HOSTED_USE_MEMPOOL is not set
 # A C6 that stops answering must cost the HMI its WiFi, not a reboot.
 # CONFIG_ESP_HOSTED_TRANSPORT_RESTART_ON_FAILURE is not set
+
+# rtps_protocol's stack, 4096 on the embedded profile. It sends the announcements and
+# sweeps the leases, and its deepest path is the one a peer's disappearance starts:
+# remove the participant, re-match, ACKNACK, send, and a log line on top, about 3 KB of
+# frames measured on the MIB's ELF before interrupts. Both chair wheels' core dumps
+# show it overflowing (pace-racer-fw f7893af, which went to 6144). 8192 is the audit's
+# value for the HMI and the MIB.
+CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
+
+# The last panic's core dump goes to the coredump partition (partitions.csv): every
+# task's registers and stack, read back with `idf.py coredump-info` over USB. A panic's
+# text otherwise exists only on a serial port that somebody happened to be watching.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
