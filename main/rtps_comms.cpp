@@ -609,7 +609,7 @@ bool start_participant() {
   // 9 writers + 6 readers, plus SPDP's pair: the budget set in sdkconfig.defaults
   counter_pub = make_publisher(rammp::kHmiCounter);
   joystick_pub = make_publisher(rammp::kJoystickXYTwist);
-  seat_pub = make_publisher(rammp::kJoystickSeatCommand);
+  seat_pub = make_publisher(rammp::kSeatCommand); // ROS 2 names (rammp-rtps#31); the MIB takes both
   drive_pub = make_publisher(rammp::kDriveCommand);
   report_pub = make_publisher(rammp::kSelfTestReport);
   motor_jog_pub = make_publisher(rammp::kJoystickMotorJog);
