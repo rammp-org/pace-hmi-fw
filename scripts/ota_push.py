@@ -3,7 +3,7 @@
 
     python scripts/ota_push.py find                              # HMIs (and RACERs) on the LAN
     python scripts/ota_push.py info  --host 192.168.4.2          # what is running, and where
-    python scripts/ota_push.py flash build/rammp-hmi-p4.bin      # write, restart, confirm
+    python scripts/ota_push.py flash build/rammp-hmi-p4.bin      # write, restart, board confirms
     python scripts/ota_push.py rollback --host 192.168.4.2       # back to the previous image
 
 Without --host, `info`, `flash` and `rollback` use the one HMI that answers `find`.
@@ -146,7 +146,7 @@ def image_names(image):
     return cstr(80, 112), cstr(48, 80)
 
 
-def flash(host, path, force):
+def flash(host, path, force, mark_valid=False, confirm_timeout=120):
     with open(path, "rb") as f:
         image = f.read()
     if not image or image[0] != 0xE9:
@@ -183,10 +183,37 @@ def flash(host, path, force):
     print(f"running: {describe({**after, 'ip': host})}")
     if after.get("partition") == before.get("partition"):
         raise SystemExit("still in the same slot: the new image was not booted")
-    if after.get("pending_verify"):
+    if after.get("pending_verify") and mark_valid:
         link.ota(MARK_VALID)
-        print("  marked valid")
+        print("  marked valid (--mark-valid: the board's own check was skipped)")
     link.close()
+    if after.get("pending_verify") and not mark_valid:
+        wait_for_board_confirm(host, confirm_timeout)
+
+
+def wait_for_board_confirm(host, timeout):
+    """Leave the verdict to the board: it confirms a new image once its own health check
+    has held (hmi_service_link.cpp: RTPS up for 20 s). Until then it is on probation, and
+    the bootloader returns to the previous image at the next reset."""
+    print(f"  waiting for the board to confirm it (up to {timeout} s)", end="", flush=True)
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        time.sleep(2)
+        try:
+            link = Link(host)
+            board = link.info()
+            link.close()
+        except (OSError, SystemExit):
+            print("?", end="", flush=True)  # a moment without an answer: keep asking
+            continue
+        if not board.get("pending_verify"):
+            print(f"\n  confirmed by the board {time.monotonic() - start:.0f} s later, "
+                  f"up {board.get('uptime_s', '?')} s")
+            return
+        print(".", end="", flush=True)
+    raise SystemExit(f"\n  not confirmed within {timeout} s: the image is still on probation, "
+                     "and the board returns to the previous one at its next reset "
+                     "(--mark-valid accepts it without the board's check)")
 
 
 def main():
@@ -195,6 +222,11 @@ def main():
     parser.add_argument("image", nargs="?", help="flash: the app image (build/rammp-hmi-p4.bin)")
     parser.add_argument("--host", help="the HMI's address (default: the one that answers find)")
     parser.add_argument("--force", action="store_true", help="flash an image of another project")
+    parser.add_argument("--mark-valid", action="store_true",
+                        help="flash: accept the new image as soon as it answers, without waiting "
+                        "for the board's own health check")
+    parser.add_argument("--confirm-timeout", type=int, default=120, metavar="S",
+                        help="flash: how long to wait for the board to confirm (default 120)")
     args = parser.parse_args()
 
     if args.action == "find":
@@ -210,7 +242,7 @@ def main():
     elif args.action == "flash":
         if not args.image:
             parser.error("flash needs the app image")
-        flash(host, args.image, args.force)
+        flash(host, args.image, args.force, args.mark_valid, args.confirm_timeout)
     elif args.action == "rollback":
         link = Link(host)
         # No reply on success: the board restarts into the previous image.
