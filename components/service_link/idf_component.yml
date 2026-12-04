@@ -3,9 +3,9 @@ dependencies:
   idf:
     version: '>=6.0'
   # The stream_frame codec and the module router it carries.
-  espp/dispatcher: '>=1.4.0'
-  espp/stream_frame: '>=1.4.0'
+  espp/dispatcher: '>=1.5.0'
+  espp/stream_frame: '>=1.5.0'
   # Firmware updates over the service link, with rollback.
-  espp/ota: '>=1.4.0'
-  espp/task: '>=1.4.0'
-  espp/logger: '>=1.4.0'
+  espp/ota: '>=1.5.0'
+  espp/task: '>=1.5.0'
+  espp/logger: '>=1.5.0'

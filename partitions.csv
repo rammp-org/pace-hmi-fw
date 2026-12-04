@@ -9,5 +9,8 @@ phy_init,   data, phy,      0xf000,   0x1000,
 ota_0,      app,  ota_0,    0x10000,  6M,
 ota_1,      app,  ota_1,    0x610000, 6M,
 otadata,    data, ota,      0xc10000, 0x2000,
-# LittleFS, mounted at /storage by espp::FileSystem (joystick calibration, settings)
-storage,    data, littlefs, 0xc20000, 0x3e0000,
+# LittleFS, mounted at /storage by espp::FileSystem (joystick calibration, settings, WiFi)
+storage,    data, littlefs, 0xc20000, 0x2e0000,
+# The last panic's core dump, once CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH is set (#37). The
+# row is here from the first two-slot flash so turning it on needs no second layout change.
+coredump,   data, coredump, 0xf00000, 1M,
