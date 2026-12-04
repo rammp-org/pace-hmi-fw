@@ -951,6 +951,7 @@ direct_dependencies:
 - espp/cdr
 - espp/cli
 - espp/codec
+- espp/dispatcher
 - espp/display
 - espp/display_drivers
 - espp/drv2605
@@ -965,6 +966,7 @@ direct_dependencies:
 - espp/led
 - espp/logger
 - espp/math
+- espp/ota
 - espp/pi4ioe5v
 - espp/reflect_cpp
 - espp/rtps
@@ -972,6 +974,7 @@ direct_dependencies:
 - espp/socket
 - espp/spi
 - espp/st7123touch
+- espp/stream_frame
 - espp/task
 - espp/thread_pool
 - espp/touch
