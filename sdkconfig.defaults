@@ -300,6 +300,31 @@ CONFIG_RTPS_LIMIT_NUM_WRITERS_PER_PARTICIPANT=12
 CONFIG_RTPS_LIMIT_NUM_STATELESS_READERS=7
 CONFIG_RTPS_LIMIT_MAX_NUM_READER_CALLBACKS=7
 
+# espp/rtps discovery pools, sized for a full ROS 2 stack on the robot LAN (the MIB's
+# sdkconfig.defaults carries the same numbers). Every ROS 2 process is one participant:
+# with the Jetson's stack up there are about twenty, beside the MIB and the two RACERs.
+#
+# Remote participants tracked at once. At the embedded profile's 10 the pool was always
+# full, so the HMI forgot one participant to admit the next, about every 2 s, and redid
+# endpoint discovery with each. That held the e-stop heartbeat back to the edge of the
+# MIB's 300 ms deadman, and every few minutes past it: the robot stopped for nothing.
+CONFIG_RTPS_LIMIT_SPDP_MAX_NUMBER_FOUND_PARTICIPANTS=64
+# Remote endpoints one endpoint can match. The two SEDP writers hold one reader proxy per
+# remote participant and the two SEDP readers one writer proxy each, so these are at least
+# the participant pool above (the profile's 6 completes discovery with six participants).
+CONFIG_RTPS_LIMIT_NUM_READER_PROXIES_PER_WRITER=64
+CONFIG_RTPS_LIMIT_NUM_WRITER_PROXIES_PER_READER=64
+# Remote endpoints remembered from discovery, matched or not. A ROS 2 node announces a
+# dozen for its parameter services alone, which fills the profile's 50 many times over;
+# 255 is the embedded profile's ceiling.
+CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_WRITERS=255
+CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_READERS=255
+# A ROS 2 node's parameter services have names past the profile's 64 bytes
+# (rq/<ns>/<node>/describe_parametersRequest). An endpoint whose name does not fit is
+# rejected with a warning each time it is announced.
+CONFIG_RTPS_LIMIT_MAX_TOPICNAME_LENGTH=128
+CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
+
 # espp's RTPS tasks (rtps_worker_*, rtps_reactor) at lv_task's priority. At the
 # default 5, a screen build at 20 held the e-stop heartbeat back past the MIB's
 # 300 ms deadman, and the robot stopped for nothing (estop-core README, step 4).
