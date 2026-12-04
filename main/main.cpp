@@ -6893,10 +6893,20 @@ extern "C" void app_main(void) {
                       joy_button_pressed.load());
 
     // NOTE: sleeping in this way allows the sleep to exit early when the
-    // task is being stopped / destroyed
+    // task is being stopped / destroyed. A fixed schedule (deadline += period),
+    // not a fixed sleep after the work: the oneshot reads take ~4 ms, more while
+    // RTPS keeps the CPU busy, and a sleep after them stretched the cycle to
+    // 42-45 ms (22-24 Hz) under load. An overrun restarts the schedule rather
+    // than bursting to catch up.
     {
+      static auto next_wake = std::chrono::steady_clock::now();
+      next_wake += kAdcUpdatePeriod;
+      const auto now = std::chrono::steady_clock::now();
+      if (next_wake < now) {
+        next_wake = now;
+      }
       std::unique_lock<std::mutex> lk(m);
-      cv.wait_for(lk, kAdcUpdatePeriod);
+      cv.wait_until(lk, next_wake);
     }
     // don't want to stop the task
     return false;
