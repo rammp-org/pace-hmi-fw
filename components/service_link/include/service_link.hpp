@@ -48,6 +48,10 @@ public:
     std::function<std::string()> refuse_ota{nullptr};
     /// The board's address for the info reply, "" without a lease.
     std::function<std::string()> ip{nullptr};
+    /// Extra members for the info reply, as `"key":value` JSON without braces.
+    std::function<std::string()> info_extra{nullptr};
+    /// The reply to a "PACE?tasks" datagram: the task table as one JSON object.
+    std::function<std::string()> tasks{nullptr};
     espp::Logger::Verbosity log_level{espp::Logger::Verbosity::INFO};
   };
 

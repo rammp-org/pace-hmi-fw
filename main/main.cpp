@@ -50,6 +50,7 @@
 #include "actions_spec.h"
 #include "boot_logo.h"
 #include "health.hpp"
+#include "hmi_diag.hpp"
 #include "hmi_estop.hpp"
 #include "hmi_service_link.hpp"
 #include "internet_ui.hpp"
@@ -6793,12 +6794,15 @@ extern "C" void app_main(void) {
     return sum / static_cast<float>(reads);
   };
   auto adc_task_fn = [read_mean_mv](std::mutex &m, std::condition_variable &cv) {
+    hmi_diag_stick_cycle();
+    const int64_t adc_start_us = esp_timer_get_time();
     // see the AXIS WIRING note at the calibrations: CH1 is horizontal, CH0 is
     // vertical
     auto vert_mv = read_mean_mv(xy_adc, vert_channel, kXyOversample);   // ADC1_CH0 (GPIO16)
     auto horiz_mv = read_mean_mv(xy_adc, horiz_channel, kXyOversample); // ADC1_CH1 (GPIO17)
     // twist pot on ADC2 (GPIO52), averaged (kTwistOversample) then lowpassed
     auto twist_mv = read_mean_mv(twist_adc, twist_channel, kTwistOversample);
+    hmi_diag_adc_read(esp_timer_get_time() - adc_start_us);
 
     bool adc_published = false;
     if (vert_mv && horiz_mv && twist_mv) {
@@ -6938,9 +6942,11 @@ extern "C" void app_main(void) {
       }
       const bool neutral = !stick_takes_over.load() &&
                            (calibrating || !stick_drives.load() || stick_wait_centre.load());
+      const int64_t publish_start_us = esp_timer_get_time();
       adc_published = rtps_comms_publish_adc(
           neutral ? 0.0f : stick_x, neutral ? 0.0f : stick_y, neutral ? 0.0f : stick.z(),
           joy_button_pressed.load() ? rammp::Buttons::JOYSTICK : rammp::Buttons::NONE);
+      hmi_diag_stick_publish(esp_timer_get_time() - publish_start_us, adc_published);
 
       // On SeatControlScreen the stick goes to the seat or the swivel instead, on
       // that one's own topic, as it is. Only while it is up (stick_seat), then a

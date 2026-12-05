@@ -121,7 +121,8 @@ bool ServiceLink::start() {
         serve();
         return false;
       },
-      .task_config = {.name = "svc_tcp", .stack_size_bytes = 4 * 1024, .priority = 3},
+      // 8 KB: this task also builds the info and task-table JSON for the discovery reply.
+      .task_config = {.name = "svc_tcp", .stack_size_bytes = 8 * 1024, .priority = 3},
   });
   task_->start();
   const auto app = ota_.running_app_description();
@@ -192,7 +193,8 @@ void ServiceLink::answer_discovery() {
   buf[n] = 0;
   if (std::strncmp(buf, "PACE?", 5) != 0)
     return;
-  const std::string reply = info();
+  const bool tasks = std::strncmp(buf, "PACE?tasks", 10) == 0 && config_.tasks;
+  const std::string reply = tasks ? config_.tasks() : info();
   ::sendto(udp_fd_, reply.data(), reply.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
 }
 
@@ -293,15 +295,17 @@ std::string ServiceLink::info() const {
   // Base (eFuse) MAC: what esptool read-mac prints.
   uint8_t mac[6] = {};
   esp_read_mac(mac, ESP_MAC_BASE);
+  const std::string extra = config_.info_extra ? config_.info_extra() : std::string{};
   return fmt::format(
       "{{\"product\":\"{}\",\"project\":\"{}\",\"version\":\"{}\",\"built\":\"{} {}\","
       "\"idf\":\"{}\",\"partition\":\"{}\",\"pending_verify\":{},\"reset_reason\":\"{}\","
       "\"ip\":\"{}\",\"port\":{},"
-      "\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"uptime_s\":{}}}",
+      "\"mac\":\"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\",\"uptime_s\":{}{}{}}}",
       config_.product, app.project_name, app.version, app.date, app.time, app.idf_version,
       ota_.running_partition_label(), ota_.is_pending_verify() ? "true" : "false",
       reset_reason_name(esp_reset_reason()), config_.ip ? config_.ip() : "", config_.tcp_port,
-      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], esp_timer_get_time() / 1000000);
+      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], esp_timer_get_time() / 1000000,
+      extra.empty() ? "" : ",", extra);
 }
 
 } // namespace hmi
