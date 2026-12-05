@@ -879,6 +879,7 @@ def build_harness_args(cli: argparse.Namespace) -> argparse.Namespace:
         no_deadman=getattr(cli, "no_deadman", not spec.ESTOP_DEADMAN),
         peer=cli.peer,
         peer_participant_ids=cli.peer_participant_ids,
+        battery=getattr(cli, "battery", None),  # --battery; the GUI has none
     )
 
 
