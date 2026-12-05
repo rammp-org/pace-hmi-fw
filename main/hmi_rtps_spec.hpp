@@ -270,8 +270,25 @@ inline constexpr char kHmiMcbNoTextFmt[] = "system_state=%u (%s), error_message 
 inline constexpr char kEStopSelf[] = "hmi";
 static_assert(sizeof(kEStopSelf) <= 16, "EStop.source must fit std::string's SSO buffer");
 
+/* This HMI's e-stop timing: the shared kEStopPolicy with a 1 s timeout instead of 300 ms.
+   The HMI's node sends every period (100 ms, unchanged) and counts the MIB's latch as
+   heard (NodeStatus::latch_fresh) for timeout after its last message. Only that window
+   changes: espp RTPS traffic is held up 100-708 ms whenever a ROS 2 participant on the
+   robot's computer joins or leaves (RAMMP-mib-fw#108). A gap over 300 ms lets the HMI
+   drop a stop the MIB still holds (is_active() false: the stick un-centred, the banner
+   gone) until the MIB's next message puts it back. The MIB's deadman moves to 1 s too.
+   Nothing here has to match the MIB: no timeout is on the wire, and a clear attempt is
+   judged against period. A Node never reads clear_window (a Latch does). */
+inline constexpr EStopPolicy kHmiEStopPolicy = [] {
+  EStopPolicy policy = kEStopPolicy;
+  policy.timeout = std::chrono::milliseconds{1000};
+  return policy;
+}();
+static_assert(kHmiEStopPolicy.timeout >= 2 * kHmiEStopPolicy.period,
+              "one lost message must not make the MIB's latch read as silent");
+
 /* Whether the MIB's own e-stop messages are needed to drive. true: without one from
-   the MIB within kEStopPolicy.timeout the HMI treats the stop as engaged. The MIB
+   the MIB within kHmiEStopPolicy.timeout the HMI treats the stop as engaged. The MIB
    publishes rt/estop at 10 Hz since RAMMP-mib-fw#64 (bench: no loss for minutes); still
    off until the chair test shows the heartbeat holds under load, since on, a late
    heartbeat stops the chair. */
