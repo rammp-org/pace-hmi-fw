@@ -54,6 +54,11 @@ idf_build_set_property(COMPILE_DEFINITIONS "LV_USE_STDLIB_MALLOC=LV_STDLIB_CUSTO
 
 project(rammp-hmi-p4)
 
+# The HMI ignores ROS 2 participants unless a bench build asks for them.
+if(NOT CONFIG_HMI_RTPS_ROS_PEERS)
+  include(cmake/espp_rtps_embedded_peers_only.cmake)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 
 # picolibc's pthread.h uses `__noreturn` in trailing position (`void f(void)
