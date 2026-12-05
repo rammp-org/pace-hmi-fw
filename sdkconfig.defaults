@@ -325,6 +325,24 @@ CONFIG_RTPS_LIMIT_MAX_NUM_UNMATCHED_REMOTE_READERS=255
 CONFIG_RTPS_LIMIT_MAX_TOPICNAME_LENGTH=128
 CONFIG_RTPS_LIMIT_MAX_TYPENAME_LENGTH=128
 
+# lwIP's UDP limits, at the MIB's values (RAMMP-mib-fw sdkconfig.defaults) and the ones this
+# repo's own stress run used (dev_ai_rtps_stress, stress/sdkconfig.tuned). RECVMBOX is
+# how many datagrams wait per socket for a receive worker: at the default 6 the rest of a
+# longer burst is dropped, and when the HMI joins or a peer restarts, the twenty or so
+# participants on this LAN answer at once. A waiting datagram under 512 bytes is in
+# internal RAM (SPIRAM_MALLOC_ALWAYSINTERNAL above), so the worst case this adds is ten
+# more of those on each of four sockets, about 20 KB. MAX_UDP_PCBS is a ceiling, not an
+# allocation.
+#
+# IPv4 reassembly stays off, unlike the MIB. With it on a datagram is no longer bounded
+# by one frame (Cyclone DDS's default packs up to 14,720 bytes, Fast DDS up to 64 KB), so the
+# receive buffer in cmake/espp_rtps_receive_buffer.cmake could not be one frame, and
+# lwIP would hold fragments for seconds in a pool nobody has sized for this LAN. The
+# stress run did not turn it on either. Whether anything sends the HMI fragments is one
+# capture away: tcpdump on the Jetson, 'dst host <hmi> and ip[6:2] & 0x3fff != 0'.
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=16
+CONFIG_LWIP_MAX_UDP_PCBS=20
+
 # espp's RTPS tasks (rtps_worker_*, rtps_reactor) at lv_task's priority. At the
 # default 5, a screen build at 20 held the e-stop heartbeat back past the MIB's
 # 300 ms deadman, and the robot stopped for nothing (estop-core README, step 4).
@@ -367,3 +385,27 @@ CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
 # CONFIG_ESP_HOSTED_USE_MEMPOOL is not set
 # A C6 that stops answering must cost the HMI its WiFi, not a reboot.
 # CONFIG_ESP_HOSTED_TRANSPORT_RESTART_ON_FAILURE is not set
+
+# rtps_protocol's stack, 4096 on the embedded profile. It sends the announcements and
+# sweeps the leases, and its deepest path is the one a peer's disappearance starts:
+# remove the participant, re-match, ACKNACK, send, and a log line on top, about 3 KB of
+# frames measured on the MIB's ELF before interrupts. Both chair wheels' core dumps
+# show it overflowing (pace-racer-fw f7893af, which went to 6144). 8192 is the audit's
+# value for the HMI and the MIB.
+CONFIG_RTPS_SPDP_WRITER_STACKSIZE=8192
+
+# The lease the HMI announces for itself: a peer that hears no announcement for this long
+# drops the HMI and every match with it, then rediscovers it from nothing. The profile's
+# 5 s is two and a half announcements (2 s apart), and the announcements go out through
+# the same workers that run the reader callbacks, so a few seconds of those being busy
+# was enough. 20 s is ten announcements. The cost is the other way round: a peer keeps a
+# vanished HMI's proxies for 20 s rather than 5. Nothing reads the HMI's liveliness as a
+# stop: the MIB (chair branch, 3dbcd34) has no hook on a match or a lease, and the
+# e-stop has its own heartbeat. The same number is the lease assumed for a peer that
+# announces none; ROS 2 peers and espp peers all announce theirs.
+CONFIG_RTPS_SPDP_DEFAULT_REMOTE_LEASE_DURATION_S=20
+
+# The last panic's core dump goes to the coredump partition (partitions.csv): every
+# task's registers and stack, read back with `idf.py coredump-info` over USB. A panic's
+# text otherwise exists only on a serial port that somebody happened to be watching.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y

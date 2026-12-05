@@ -49,6 +49,7 @@
 
 #include "actions_spec.h"
 #include "boot_logo.h"
+#include "health.hpp"
 #include "hmi_estop.hpp"
 #include "hmi_service_link.hpp"
 #include "internet_ui.hpp"
@@ -5365,6 +5366,7 @@ extern "C" void app_main(void) {
   // First, so the LogScreen has everything printed from here on - including
   // what the tasks started below print.
   log_capture_start();
+  health_boot(); // why the chip reset, and the boot count
   espp::Logger logger({.tag = "M5Stack Tab5 Example", .level = espp::Logger::Verbosity::INFO});
   logger.info("Starting example!");
 
@@ -6891,17 +6893,33 @@ extern "C" void app_main(void) {
                       joy_button_pressed.load());
 
     // NOTE: sleeping in this way allows the sleep to exit early when the
-    // task is being stopped / destroyed
+    // task is being stopped / destroyed. A fixed schedule (deadline += period),
+    // not a fixed sleep after the work: the oneshot reads take ~4 ms, more while
+    // RTPS keeps the CPU busy, and a sleep after them stretched the cycle to
+    // 42-45 ms (22-24 Hz) under load. An overrun restarts the schedule rather
+    // than bursting to catch up.
     {
+      static auto next_wake = std::chrono::steady_clock::now();
+      next_wake += kAdcUpdatePeriod;
+      const auto now = std::chrono::steady_clock::now();
+      if (next_wake < now) {
+        next_wake = now;
+      }
       std::unique_lock<std::mutex> lk(m);
-      cv.wait_for(lk, kAdcUpdatePeriod);
+      cv.wait_until(lk, next_wake);
     }
     // don't want to stop the task
     return false;
   };
-  auto adc_task = espp::Task({.callback = adc_task_fn,
-                              .task_config = {.name = "Read ADC"},
-                              .log_level = espp::Logger::Verbosity::INFO});
+  // Stack: this task runs the stick maths, the bars' LVGL observers, espp's serialise
+  // and publish, and now and then a log line (fmt's frames are over 500 B each), which
+  // is a lot for espp::Task's default 4096 B. Priority: 5 is what it has always run at.
+  // espp::Task's default 0 reaches pthread_create as "not set", which means
+  // CONFIG_PTHREAD_TASK_PRIO_DEFAULT (5); written out so that nobody reads it as 0.
+  auto adc_task =
+      espp::Task({.callback = adc_task_fn,
+                  .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 5},
+                  .log_level = espp::Logger::Verbosity::INFO});
   adc_task.start();
 
   // bring up W5500 Ethernet + RTPS last so a missing cable / module can't

@@ -5,6 +5,7 @@ idf_component_register(SRC_DIRS "."
                                      esp_wifi esp_hosted
                                      rammp_rtps_messages estop_core
                                      service_link littlefs esp_partition
+                                     espcoredump
                        EMBED_TXTFILES click.wav)
 
 # lv_mem_psram.c is LVGL's allocator, so only LVGL calls into it - and libmain is
