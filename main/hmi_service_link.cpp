@@ -3,6 +3,7 @@
 #include <chrono>
 #include <memory>
 
+#include "hmi_diag.hpp"
 #include "logger.hpp"
 #include "rtps_comms.hpp"
 #include "service_link.hpp"
@@ -24,6 +25,8 @@ void hmi_service_link_start() {
                                           : "";
       },
       .ip = [] { return rtps_comms_ip(); },
+      .info_extra = [] { return hmi_diag_json(); },
+      .tasks = [] { return hmi_diag_tasks_json(); },
   });
   if (!service->start()) {
     logger.error("Service link did not start: no firmware updates over Ethernet");

@@ -410,3 +410,11 @@ CONFIG_RTPS_SPDP_DEFAULT_REMOTE_LEASE_DURATION_S=20
 # task's registers and stack, read back with `idf.py coredump-info` over USB. A panic's
 # text otherwise exists only on a serial port that somebody happened to be watching.
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+
+# The diagnostics' task table (main/hmi_diag.cpp, read with "PACE?tasks" on udp :5556): the
+# task list with each task's unused stack needs the trace facility, and its CPU time the
+# run-time counters. They cost one esp_timer read per context switch and 16 bytes per task.
+# The 64-bit counter does not wrap (32 bits of microseconds wrap after 71 minutes).
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U64=y
