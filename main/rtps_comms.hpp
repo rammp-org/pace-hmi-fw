@@ -78,6 +78,9 @@ void rtps_comms_on_brightness(std::function<void(float percent)> handler);
 /// The MIB's whole state: what the chair is doing, where the seat is, the clock.
 void rtps_comms_on_mib_status(std::function<void(const rammp::MibStatus &)> handler);
 void rtps_comms_on_diagnostics(std::function<void(const rammp::Diagnostics &)> handler);
+/// The chair's battery, as the MIB publishes it (rt/base/battery_state, every 500 ms while
+/// it has a reading). On the RTPS receive task.
+void rtps_comms_on_battery(std::function<void(const rammp::BatteryState &)> handler);
 /// The motor debug list: every motor the MIB commands, with its latest state.
 void rtps_comms_on_motors(std::function<void(const rammp::Motors &)> handler);
 void rtps_comms_on_selftest_run(std::function<void(uint8_t run_id)> handler);

@@ -414,6 +414,17 @@ class SystemStatePublisher(rtps_host.RtpsHostHarness):
             entity_index=len(self.local_writers),
         )
         self.local_writers.append(self._motors_writer)
+        # ---- the chair battery: /base/battery_state, with each MibStatus ---
+        # (volts, fraction 0..1), NaN for what is not "measured"; None sends nothing,
+        # as a MIB with no leg controllers answering does.
+        self.battery = parse_battery(getattr(args, "battery", None) or "off")
+        self._battery_writer = rtps_host.WriterConfig(
+            topic_name=spec.ROS_TOPIC_BASE_BATTERY_STATE,
+            type_name=spec.ROS_TYPE_BATTERY_STATE,
+            reliable=False,
+            entity_index=len(self.local_writers),
+        )
+        self.local_writers.append(self._battery_writer)
         self.local_readers.append(rtps_host.ReaderConfig(
             topic_name=spec.TOPIC_JOYSTICK_MOTOR_JOG,
             type_name=spec.TYPE_MOTOR_JOG,
@@ -783,6 +794,11 @@ class SystemStatePublisher(rtps_host.RtpsHostHarness):
         for destination in targets:
             self.send_user_datagram(payload, destination)
         self.seq = (self.seq + 1) & 0xFF
+        if self.battery is not None:
+            battery = self.build_data_message(
+                self._battery_writer, spec.pack_battery_state(*self.battery))
+            for destination in self._build_user_targets(self._battery_writer):
+                self.send_user_datagram(battery, destination)
 
         # Log only when the number of reachable subscribers changes: silence
         # here means discovery never matched, which is the failure worth
@@ -888,11 +904,24 @@ HELP_TEXT = """commands:
   mo <n>          motors: toggle row n online/offline
   mf <n> [code]   motors: fault row n with FaultCode `code` (default 1); again clears it
   mq              motors: toggle sending Motors at all
+  bat <spec>      chair battery: "63" (%), "25.1v" (volts only), "63,25.1" or "off"
   p               pause publishing (HMI should go stale after
                   MIB_STATUS_TIMEOUT_MS: blinking orange RTPS, '---')
   r               resume publishing (HMI should go straight back to green)
   <enter>         show what is being published
   q               quit"""
+
+
+def parse_battery(text: str):
+    """--battery / bat: "63" (percent), "25.1v" (volts only), "63,25.1" (both) or "off"."""
+    text = text.strip().lower()
+    if text in ("", "off", "none"):
+        return None
+    nan = float("nan")
+    if text.endswith("v"):
+        return (float(text[:-1]), nan)
+    pct, _, volts = text.partition(",")
+    return (float(volts) if volts else nan, float(pct) / 100.0)
 
 
 def run_motor_command(motors: MotorBench, command: str) -> None:
@@ -981,6 +1010,14 @@ def run_interactive(harness: SystemStatePublisher) -> None:
             harness.error_footer = command[3:].strip()
         elif command == "st" or command.startswith("st "):
             harness.status_text = command[3:].strip()
+        elif command == "bat" or command.startswith("bat "):
+            try:
+                harness.battery = parse_battery(command[4:])
+            except ValueError:
+                print("  bat <percent> | bat <volts>v | bat <percent>,<volts> | bat off")
+                continue
+            print(f"  battery: {harness.battery}")
+            continue
         elif command in ("p", "pause"):
             harness.paused = True
             print(f"  {harness.describe()}")
@@ -1080,6 +1117,8 @@ def main() -> int:
                              f"kEStopPolicy: {spec.ESTOP_CLEAR_WINDOW_MS})")
     parser.add_argument("--no-deadman", action="store_true", default=not spec.ESTOP_DEADMAN,
                         help="Silence from the HMI does not latch the e-stop")
+    parser.add_argument("--battery", default=None,
+                        help='Publish /base/battery_state: "63" (%%), "25.1v", "63,25.1" or "off" (default)')
     parser.add_argument("--trace-packets", action="store_true",
                         help="Log every received UDP packet and its RTPS submessage headers")
     cli = parser.parse_args()

@@ -292,13 +292,14 @@ CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 
 # espp/rtps endpoint pools. SPDP takes 1 best-effort writer + 1 reader; the HMI
 # adds 9 writers (counter, stick, seat, drive, motor jog, self-test report, e-stop,
-# seat stick, swivel stick) and 6 readers (command, brightness, MibStatus,
-# diagnostics, Motors, e-stop). With SEDP's two of each that is 12 writers and 9
-# readers per participant: the writer cap goes from the embedded profile's 10 to 12.
+# seat stick, swivel stick) and 7 readers (command, brightness, MibStatus,
+# diagnostics, Motors, the chair's battery, e-stop). With SEDP's two of each that is
+# 12 writers and 10 readers per participant: the writer cap goes from the embedded
+# profile's 10 to 12.
 CONFIG_RTPS_LIMIT_NUM_STATELESS_WRITERS=10
 CONFIG_RTPS_LIMIT_NUM_WRITERS_PER_PARTICIPANT=12
-CONFIG_RTPS_LIMIT_NUM_STATELESS_READERS=7
-CONFIG_RTPS_LIMIT_MAX_NUM_READER_CALLBACKS=7
+CONFIG_RTPS_LIMIT_NUM_STATELESS_READERS=8
+CONFIG_RTPS_LIMIT_MAX_NUM_READER_CALLBACKS=8
 
 # espp/rtps discovery pools, sized for a full ROS 2 stack on the robot LAN (the MIB's
 # sdkconfig.defaults carries the same numbers). Every ROS 2 process is one participant:

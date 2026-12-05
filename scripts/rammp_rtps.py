@@ -35,6 +35,9 @@ MIB_HEADER_RELATIVE_PATH = os.path.join(
 ESTOP_HEADER_RELATIVE_PATH = os.path.join(
     "external", "rammp-rtps", "components", "rammp_rtps_messages", "include", "messages",
     "estop_message.hpp")
+BATTERY_HEADER_RELATIVE_PATH = os.path.join(
+    "external", "rammp-rtps", "components", "rammp_rtps_messages", "include", "messages",
+    "battery_message.hpp")
 MOTOR_HEADER_RELATIVE_PATH = os.path.join(
     "external", "rammp-rtps", "components", "rammp_rtps_messages", "include", "messages",
     "motor_message.hpp")
@@ -102,6 +105,8 @@ MIB_HEADER_PATH = find_header(MIB_HEADER_RELATIVE_PATH)
 ESTOP_HEADER_PATH = find_header(ESTOP_HEADER_RELATIVE_PATH)
 #: the PACE RACER motor boards (BoardState, FaultCode, RAMMP_AXIS_TABLE), same submodule
 MOTOR_HEADER_PATH = find_header(MOTOR_HEADER_RELATIVE_PATH)
+#: the base battery (sensor_msgs/BatteryState on /base/battery_state), same submodule
+BATTERY_HEADER_PATH = find_header(BATTERY_HEADER_RELATIVE_PATH)
 
 
 def _read_spec(path: str) -> str:
@@ -111,6 +116,7 @@ def _read_spec(path: str) -> str:
 
 _HEADER_TEXT = ("\n".join(_read_spec(path) for path in
                (SHARED_HEADER_PATH, MIB_HEADER_PATH, ESTOP_HEADER_PATH, MOTOR_HEADER_PATH,
+                BATTERY_HEADER_PATH,
                 HEADER_PATH)))
 
 #: TOPIC_* (topic names) and TYPE_* (DDS type names)
@@ -314,6 +320,18 @@ MSG_ESTOP = [
     ("state", "B"), ("source", "str"), ("reason", "str"),
     ("pub_seq", "I"), ("clear_target", "str"), ("clear_pub_seq", "I"),
 ]
+# sensor_msgs/BatteryState (battery_message.hpp): Header inline, then the floats (NaN =
+# not measured), the three power-supply enums and present, the two per-cell sequences and
+# two strings.
+MSG_BATTERY_STATE = [
+    ("sec", "i"), ("nanosec", "I"), ("frame_id", "str"),
+    ("voltage", "f"), ("temperature", "f"), ("current", "f"), ("charge", "f"),
+    ("capacity", "f"), ("design_capacity", "f"), ("percentage", "f"),
+    ("power_supply_status", "B"), ("power_supply_health", "B"),
+    ("power_supply_technology", "B"), ("present", "B"),
+    ("cell_voltage", ("seq", "f")), ("cell_temperature", ("seq", "f")),
+    ("location", "str"), ("serial_number", "str"),
+]
 MSG_SELFTEST_REPORT = [
     ("run_id", "B"), ("kind", "B"), ("index", "B"), ("count", "B"), ("result", "B"),
     ("value", "i"), ("lo", "i"), ("hi", "i"), ("name", "str"), ("unit", "str"), ("detail", "str"),
@@ -446,6 +464,16 @@ def pack_seat_command(axis: int, target: float) -> bytes:
 def unpack_seat_command(payload: bytes) -> tuple[int, float] | None:
     """(axis, target), or None."""
     return decode(MSG_SEAT_COMMAND, payload)
+
+
+def pack_battery_state(voltage: float = float("nan"), percentage: float = float("nan")) -> bytes:
+    """A sensor_msgs/BatteryState as the MIB sends it: `voltage` in V and `percentage` 0..1,
+    NaN for what is not measured, everything else unknown."""
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    nan = float("nan")
+    return encode(MSG_BATTERY_STATE, int(now), int((now % 1) * 1e9), "",
+                  float(voltage), nan, nan, nan, nan, nan, float(percentage),
+                  0, 0, 0, 1, [], [], "base", "")
 
 
 def pack_diagnostics(values, seq: int = 0) -> bytes:

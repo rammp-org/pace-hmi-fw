@@ -118,6 +118,7 @@ The serial log says which link came up (`Network: WiFi`), the C6's firmware, the
 | topic | type | direction | carries |
 | --- | --- | --- | --- |
 | `rt/rammp/mib/status` | `MibStatus` | MIB → HMI and ROS 2, 2 Hz | system state, active profile, seat position, speed, clock, error text |
+| `rt/base/battery_state` | `sensor_msgs/BatteryState` | MIB → HMI and ROS 2, 2 Hz while it has a reading | the chair battery: voltage, percentage (the top bar shows it) |
 | `rammp/mcb/diagnostics` | `Diagnostics` | MIB → HMI, 2 Hz | readings for each `RAMMP_DIAG_TABLE` row |
 | `rt/rammp/joystick/xy_twist` | `XYTwist` | HMI → MIB and ROS 2, ~30 Hz | calibrated X / Y / twist (-1..+1), buttons |
 | `rt/estop` | `EStop` | HMI and MIB → everyone, 10 Hz | the robot-wide e-stop: each node's state, source and reason; the MIB's clear ([docs/plans/estop.md](docs/plans/estop.md)) |
