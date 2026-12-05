@@ -986,10 +986,87 @@ static const char *link_text(NetLink link) {
   return link == NetLink::WIFI ? "BT · WI-FI" : "BT · ETH";
 }
 
+// The chair's battery in the top bar, from the MIB's /base/battery_state. The Tab5 has none
+// of its own (PoE powered). battery_pct_subject: 0..100, or kBatteryNoPercent while the MIB
+// sends a voltage but no percentage yet, or kBatteryUnknown with no fresh message. The text
+// is "63%", "25.1 V" or "--".
+static constexpr int32_t kBatteryNoPercent = -1;
+static constexpr int32_t kBatteryUnknown = -2;
+static constexpr int32_t kBatteryLowPercent = 20;     // below this: the warning colour
+static constexpr int64_t kBatteryStaleUs = 5'000'000; // no message for this long: "--"
+static constexpr uint32_t kBatteryPollMs = 1000;
+static constexpr lv_state_t kBatteryLowState = LV_STATE_USER_1;
+static lv_subject_t battery_pct_subject;
+static lv_subject_t battery_text_subject;
+static char battery_buf[12];
+static char battery_prev_buf[12];
+static std::atomic<int64_t> battery_rx_us{0}; // esp_timer time of the last message; 0 = never
+
+static bool battery_low() {
+  const int32_t pct = lv_subject_get_int(&battery_pct_subject);
+  return pct >= 0 && pct < kBatteryLowPercent;
+}
+
+// Bar and label: the level, and the warning colour (kBatteryLowState) below 20%.
+static void battery_bar_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_t *bar = lv_observer_get_target_obj(observer);
+  lv_bar_set_value(bar, std::max<int32_t>(lv_subject_get_int(&battery_pct_subject), 0),
+                   LV_ANIM_OFF);
+  if (battery_low()) {
+    lv_obj_add_state(bar, kBatteryLowState);
+  } else {
+    lv_obj_remove_state(bar, kBatteryLowState);
+  }
+}
+
+static void battery_label_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_t *label = lv_observer_get_target_obj(observer);
+  if (battery_low()) {
+    lv_obj_add_state(label, kBatteryLowState);
+  } else {
+    lv_obj_remove_state(label, kBatteryLowState);
+  }
+}
+
+// Under lvgl_mutex.
+static void battery_show(int32_t pct, const char *text) {
+  lv_subject_copy_string(&battery_text_subject, text);
+  lv_subject_set_int(&battery_pct_subject, pct);
+}
+
+static void battery_poll_cb(lv_timer_t *) {
+  const int64_t rx = battery_rx_us.load();
+  if (lv_subject_get_int(&battery_pct_subject) != kBatteryUnknown &&
+      (rx == 0 || esp_timer_get_time() - rx > kBatteryStaleUs)) {
+    battery_show(kBatteryUnknown, "--");
+  }
+}
+
 static void bind_topbar_labels(lv_obj_t *bar) {
   if (bar != nullptr) {
     lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_CLOCK), &clock_subject, nullptr);
     lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_LINK), &link_subject, nullptr);
+    lv_obj_t *battery = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERY);
+    lv_obj_t *battery_pct = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERYPCT);
+    const lv_color_t warn = lv_color_hex(kStatusOrange);
+    // part | state as a style selector (C++ will not OR two different enum types)
+    const auto low = [](lv_part_t part) {
+      return static_cast<lv_style_selector_t>(part) |
+             static_cast<lv_style_selector_t>(kBatteryLowState);
+    };
+    lv_obj_set_style_bg_color(battery, warn, low(LV_PART_INDICATOR));
+    lv_obj_set_style_border_color(battery, warn, low(LV_PART_MAIN));
+    lv_obj_set_style_text_color(battery_pct, warn, low(LV_PART_MAIN));
+    // The generated label is right-aligned in a box ending right of the bar, so a longer
+    // text ("24.8 V") grew left over the icon. Anchor its left edge just past the bar and
+    // let it grow right instead (~100 px to the screen edge).
+    lv_obj_update_layout(bar);
+    lv_obj_set_width(battery_pct, LV_SIZE_CONTENT);
+    lv_obj_set_style_text_align(battery_pct, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+    lv_obj_set_x(battery_pct, lv_obj_get_x(battery) + lv_obj_get_width(battery) + 12);
+    lv_label_bind_text(battery_pct, &battery_text_subject, nullptr);
+    lv_subject_add_observer_obj(&battery_pct_subject, battery_bar_observer, battery, nullptr);
+    lv_subject_add_observer_obj(&battery_pct_subject, battery_label_observer, battery_pct, nullptr);
   }
 }
 
@@ -5839,6 +5916,9 @@ extern "C" void app_main(void) {
   // chrome do not all get bound shows a frozen readout, and lining the three
   // calls up separately is how one gets forgotten.
   lv_subject_init_string(&clock_subject, clock_buf, clock_prev_buf, sizeof(clock_buf), "--:--");
+  lv_subject_init_string(&battery_text_subject, battery_buf, battery_prev_buf, sizeof(battery_buf),
+                         "--");
+  lv_subject_init_int(&battery_pct_subject, kBatteryUnknown);
   lv_subject_init_string(&link_subject, link_buf, link_prev_buf, sizeof(link_buf),
                          link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
   struct ScreenChrome {
@@ -5874,6 +5954,7 @@ extern "C" void app_main(void) {
   // screen and the stick only drives from Drive (stick_drives).
   clock_poll_cb(nullptr); // the RTC's time, when it had one, from the first frame
   lv_timer_create(clock_poll_cb, kClockPollMs, nullptr);
+  lv_timer_create(battery_poll_cb, kBatteryPollMs, nullptr);
   lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, ui_SpeedValue, nullptr);
   lv_subject_init_int(&drive_profile_subject, static_cast<int32_t>(rammp::DriveProfile::NORMAL));
   bind_drive_profile_button(ui_ModeManual, &kProfileHigh);
@@ -6968,6 +7049,23 @@ extern "C" void app_main(void) {
         lv_subject_set_int(&diag_value[i][f], values[f]);
       }
     }
+  });
+  rtps_comms_on_battery([](const rammp::BatteryState &battery) {
+    char text[sizeof(battery_buf)];
+    int32_t pct = kBatteryUnknown;
+    if (std::isfinite(battery.percentage)) {
+      pct = std::clamp<int32_t>(static_cast<int32_t>(std::lround(battery.percentage * 100.0f)), 0,
+                                100);
+      snprintf(text, sizeof(text), "%ld%%", static_cast<long>(pct));
+    } else if (std::isfinite(battery.voltage)) {
+      pct = kBatteryNoPercent;
+      snprintf(text, sizeof(text), "%.1f V", static_cast<double>(battery.voltage));
+    } else {
+      return; // nothing measured: leave it to the poll to show "--"
+    }
+    battery_rx_us = esp_timer_get_time();
+    std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+    battery_show(pct, text);
   });
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK)))) {

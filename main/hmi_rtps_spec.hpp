@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 
+#include "messages/battery_message.hpp"
 #include "messages/estop_message.hpp"
 #include "messages/joystick_message.hpp"
 #include "messages/mib_message.hpp"

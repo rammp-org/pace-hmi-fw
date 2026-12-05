@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
@@ -121,6 +123,7 @@ Publisher<rammp::XYTwist> swivel_stick_pub; // SeatControlScreen, Swivel; may be
 std::function<void(float)> brightness_handler;
 std::function<void(const rammp::MibStatus &)> mib_status_handler;
 std::function<void(const rammp::Diagnostics &)> diagnostics_handler;
+std::function<void(const rammp::BatteryState &)> battery_handler;
 std::function<void(const rammp::Motors &)> motors_handler;
 std::function<void(uint8_t)> selftest_run_handler;
 std::function<void(uint16_t, int)> selftest_pong_handler;
@@ -248,6 +251,24 @@ void on_diagnostics(const rammp::Diagnostics &d) {
   }
   if (diagnostics_handler) {
     diagnostics_handler(d);
+  }
+}
+
+// The chair's battery (the MIB's /base/battery_state). Logged when the shown value moves:
+// a whole percent, or 0.1 V while the MIB has no percentage.
+void on_battery(const rammp::BatteryState &b) {
+  static int last_tenths = INT32_MIN;
+  const bool has_pct = std::isfinite(b.percentage);
+  const int tenths =
+      has_pct ? static_cast<int>(std::lround(b.percentage * 100.0f)) * 10
+              : (std::isfinite(b.voltage) ? static_cast<int>(std::lround(b.voltage * 10.0f)) : -1);
+  if (tenths != last_tenths) {
+    last_tenths = tenths;
+    logger.info("Chair battery: {:.0f}% {:.2f} V", has_pct ? b.percentage * 100.0f : NAN,
+                b.voltage);
+  }
+  if (battery_handler) {
+    battery_handler(b);
   }
 }
 
@@ -626,6 +647,9 @@ bool start_participant() {
   if (!ok) {
     return false;
   }
+  // The chair's battery is not worth the link either: without the reader (no room in the
+  // pool, logged by subscribe) the top bar just shows "--".
+  subscribe(rammp::kBaseBatteryState, on_battery);
   // The seat and swivel sticks are not worth the link: without them (no room in the
   // pool, logged by make_publisher) only SeatControlScreen goes quiet.
   seat_stick_pub = make_publisher(rammp::kJoystickSeatXYTwist);
@@ -695,6 +719,9 @@ void rtps_comms_on_mib_status(std::function<void(const rammp::MibStatus &)> hand
 }
 void rtps_comms_on_diagnostics(std::function<void(const rammp::Diagnostics &)> handler) {
   diagnostics_handler = std::move(handler);
+}
+void rtps_comms_on_battery(std::function<void(const rammp::BatteryState &)> handler) {
+  battery_handler = std::move(handler);
 }
 void rtps_comms_on_motors(std::function<void(const rammp::Motors &)> handler) {
   motors_handler = std::move(handler);
