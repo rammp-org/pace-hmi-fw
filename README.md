@@ -199,5 +199,6 @@ One row in `messages/joystick_message.hpp` (rammp-rtps); the HMI screens and the
 
 <img src="docs/screenshots/McbSimGui.png" alt="MCB simulator" width="480">
 
+- ROS 2 tools (`ros2 topic echo`, a bag) do not see the HMI's topics: the HMI ignores ROS 2 participants, so one that starts or stops does not disturb the stick. The Python tools above still reach it. `CONFIG_HMI_RTPS_ROS_PEERS` in a local `sdkconfig` turns that off for a bench.
 - Nothing arriving? The PC picked the wrong network adapter: set **Via** in the GUI, or `--advertised-address <PC_IP>`.
 - The serial log shows the link (WiFi or Ethernet), the IP, and every MCB status change.

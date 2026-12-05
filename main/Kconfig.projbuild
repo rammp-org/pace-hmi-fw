@@ -19,6 +19,21 @@ menu "RAMMP HMI"
             (which is not in git) while working on the UI, not in
             sdkconfig.defaults -- that one ships.
 
+    config HMI_RTPS_ROS_PEERS
+        bool "Discover ROS 2 participants too (bench only)"
+        default n
+        help
+            Off (the chair): the HMI takes only embedded RAMMP nodes (espp: the
+            MIB, the wheels) and this repo's Python bench tools as RTPS peers,
+            and ignores every ROS 2 process on the network
+            (cmake/espp_rtps_embedded_peers_only.cmake). ROS 2 tools then cannot
+            see the HMI's topics directly; the MIB carries the chair's state.
+
+            On: every participant is discovered, as before. A ROS 2 process that
+            shuts down then costs the HMI seconds of both cores, and the stick
+            stream runs late while it does. For a bench where `ros2 topic echo`
+            on the HMI's own topics is needed.
+
     config HMI_WIFI_SSID
         string "WiFi network name (SSID)"
         default ""
