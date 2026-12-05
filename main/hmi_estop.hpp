@@ -34,4 +34,6 @@ constexpr estop::Input estop_input(EStopPin pin, EStopType type) {
 
 /// The e-stop node. app_main sets its input from the settings and starts it before RTPS;
 /// rtps_comms attaches it; anything can read active() and status().
-inline estop::Node hmi_estop({.name = rammp::kEStopSelf, .require_latch = rammp::kEStopNeedsMib});
+inline estop::Node hmi_estop({.name = rammp::kEStopSelf,
+                              .require_latch = rammp::kEStopNeedsMib,
+                              .policy = rammp::kHmiEStopPolicy});
