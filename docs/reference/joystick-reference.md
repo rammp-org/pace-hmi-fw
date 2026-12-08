@@ -7,10 +7,11 @@
 | **Last updated** | 2026-12-08 |
 
 > **Reusing this document.** Each section stands on its own, so you can copy it into a
-> system-level document as it is. The diagrams are [Mermaid](https://mermaid.js.org) text
-> blocks: GitHub renders them, and you can edit them like code. Pictures are in `img/` and
-> `../screenshots/`. Every number is tied to the versions above. Check the release notes
-> before reusing a number with a later version.
+> system-level document as it is. Diagrams are PNG images in `img/`, ready to paste into
+> Word, Google Docs or slides. Each one has its editable [Mermaid](https://mermaid.js.org)
+> source in `diagrams/`: paste it into [mermaid.live](https://mermaid.live) to change it and
+> export a new image. Screenshots are in `../screenshots/`. Every number is tied to the
+> versions above. Check the release notes before reusing a number with a later version.
 
 ---
 
@@ -57,20 +58,9 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 
 ## 2. How it connects to the wheelchair
 
-```mermaid
-flowchart LR
-    rider([Rider])
-    subgraph HMI["RAMMP joystick (HMI)"]
-        stick[3-axis joystick<br/>+ e-stop switch]
-        tab5[Tab5 touch screen<br/>ESP32-P4]
-        pcb[PACE HMI PCB<br/>Ethernet + PoE]
-        stick --> pcb --> tab5
-    end
-    chair[Wheelchair]
+<img src="img/diagram-1-hmi-and-wheelchair.png" alt="The joystick and the wheelchair" width="100%">
 
-    rider <--> HMI
-    pcb <-->|RTPS over Ethernet<br/>power over the same cable| chair
-```
+<sub>Source: [diagrams/1-hmi-and-wheelchair.mmd](diagrams/1-hmi-and-wheelchair.mmd)</sub>
 
 | Direction | What |
 |---|---|
@@ -176,38 +166,9 @@ two JST SH connectors, RJ45 with PoE.*
 
 ### 5.1 Block diagram
 
-```mermaid
-flowchart LR
-    joy[APEM HF44S10<br/>3-axis hall joystick + button]
-    btn[E-stop switch]
-    hap[Vibration motor]
-    rj45[RJ45 jack<br/>with magnetics]
-    subgraph PCB["PACE HMI PCB"]
-        poe[AG9712-FL<br/>PoE module 48 V → 10 V]
-        buck[Buck 10 V → 5 V]
-        ldo[LDO 5 V → 3.3 V]
-        eth[W5500<br/>Ethernet controller]
-        drv[DRV2605<br/>haptic driver]
-    end
-    subgraph TAB5["M5Stack Tab5"]
-        p4[ESP32-P4<br/>ADC, SPI, I2C, GPIO]
-        c6[ESP32-C6<br/>WiFi]
-        lcd[720×1280 touch screen]
-    end
+<img src="img/diagram-2-hardware-blocks.png" alt="Hardware block diagram" width="100%">
 
-    joy -->|Hirose DF11, analog| p4
-    btn -->|JST SH J2, GPIO| p4
-    drv -->|JST SH| hap
-    rj45 --> poe
-    rj45 <--> eth
-    poe -->|10 V| TAB5
-    poe --> buck --> ldo
-    buck -->|5 V| joy
-    eth <-->|SPI| p4
-    drv <-->|I2C| p4
-    p4 --- c6
-    p4 --- lcd
-```
+<sub>Source: [diagrams/2-hardware-blocks.mmd](diagrams/2-hardware-blocks.mmd)</sub>
 
 All PCB-to-Tab5 signals and the 10 V supply go through the Tab5's 30-pin **M5-Bus** header.
 
@@ -278,15 +239,9 @@ taller and its LEDs have swapped sides.
 
 ### 6.1 Stack
 
-```mermaid
-flowchart TB
-    ui["UI screens<br/>(designed in pace-hmi-gui / SquareLine Studio, exported to components/ui)"]
-    app["Application (main/)<br/>navigation · drive & seat requests · settings · self test · logging"]
-    libs["Libraries<br/>LVGL 9 (graphics) · espp (drivers, RTPS, CDR, OTA) · estop-core (e-stop node) · rammp-rtps (message spec)"]
-    idf["ESP-IDF 6.0 + FreeRTOS"]
-    hw["ESP32-P4 (Tab5) + PACE HMI PCB"]
-    ui --> app --> libs --> idf --> hw
-```
+<img src="img/diagram-3-firmware-stack.png" alt="Firmware layers" width="55%">
+
+<sub>Source: [diagrams/3-firmware-stack.mmd](diagrams/3-firmware-stack.mmd)</sub>
 
 | Layer | Contents |
 |---|---|
@@ -299,23 +254,9 @@ flowchart TB
 
 ### 6.2 Tasks (what runs, and how urgently)
 
-```mermaid
-flowchart LR
-    adc["Stick task<br/>30 Hz · priority 20"]
-    rtps["RTPS receive workers ×4<br/>priority 20"]
-    estop["E-stop node<br/>10 Hz · priority 21"]
-    lvgl["UI task (LVGL)<br/>priority 20 · core 1"]
-    btn["Button task<br/>priority 5"]
-    net(["Chair network"])
-    subj[("UI state<br/>(LVGL subjects)")]
+<img src="img/diagram-4-firmware-tasks.png" alt="Firmware tasks and data flow" width="100%">
 
-    adc -->|stick| net
-    estop <-->|e-stop| net
-    net -->|chair status| rtps --> subj
-    adc --> subj
-    btn --> subj
-    subj --> lvgl
-```
+<sub>Source: [diagrams/4-firmware-tasks.mmd](diagrams/4-firmware-tasks.mmd)</sub>
 
 - **Stick task:** reads the joystick, applies the calibration and dead zones, and publishes on a
   fixed 30 Hz schedule. It never waits for the screen to draw.

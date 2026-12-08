@@ -1,0 +1,30 @@
+flowchart LR
+    joy[APEM HF44S10<br/>3-axis joystick<br/>+ button]
+    btn[E-stop switch]
+    hap[Vibration motor]
+    rj45[RJ45 jack<br/>+ magnetics]
+    subgraph PCB["PACE HMI PCB"]
+        poe[AG9712-FL PoE<br/>48 V → 10 V]
+        buck[Buck<br/>10 V → 5 V]
+        ldo[LDO<br/>5 V → 3.3 V]
+        eth[W5500<br/>Ethernet]
+        drv[DRV2605<br/>haptic driver]
+    end
+    subgraph TAB5["M5Stack Tab5"]
+        p4[ESP32-P4<br/>ADC · SPI · I2C · GPIO]
+        c6[ESP32-C6<br/>WiFi]
+        lcd[720×1280<br/>touch screen]
+    end
+
+    joy -->|Hirose DF11<br/>analog| p4
+    btn -->|JST SH J2<br/>GPIO| p4
+    drv -->|JST SH J1| hap
+    rj45 --> poe
+    rj45 <--> eth
+    poe -->|10 V| TAB5
+    poe --> buck --> ldo
+    buck -->|5 V| joy
+    eth <-->|SPI| p4
+    drv <-->|I2C| p4
+    p4 --- c6
+    p4 --- lcd

@@ -1,0 +1,13 @@
+%%{init: {"flowchart": {"wrappingWidth": 500}, "themeVariables": {"fontSize": "16px"}}}%%
+flowchart TB
+    ui["`**UI screens**
+generated from pace-hmi-gui`"]
+    app["`**Application** (main/)
+navigation · drive and seat requests
+settings · self test · logging`"]
+    libs["`**Libraries**
+LVGL 9 · espp · estop-core · rammp-rtps`"]
+    idf["`**ESP-IDF 6.0** + FreeRTOS`"]
+    hw["`**Hardware**
+ESP32-P4 (Tab5) + PACE HMI PCB`"]
+    ui --> app --> libs --> idf --> hw

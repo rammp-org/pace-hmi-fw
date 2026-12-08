@@ -1,0 +1,23 @@
+%%{init: {"flowchart": {"wrappingWidth": 400}}}%%
+flowchart LR
+    adc["`**Stick task**
+30 Hz · priority 20`"]
+    estop["`**E-stop node**
+10 Hz · priority 21`"]
+    rtps["`**RTPS receive**
+4 workers · priority 20`"]
+    btn["`**Button task**
+priority 5`"]
+    subj[("`**UI state**
+LVGL subjects`")]
+    lvgl["`**UI task** (LVGL)
+priority 20 · core 1`"]
+    chair(["`**Wheelchair**
+via RTPS`"])
+
+    adc -->|stick| chair
+    estop <-->|e-stop| chair
+    chair -->|wheelchair state| rtps --> subj
+    adc --> subj
+    btn --> subj
+    subj --> lvgl

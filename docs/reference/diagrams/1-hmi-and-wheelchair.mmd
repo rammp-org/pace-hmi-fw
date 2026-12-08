@@ -1,0 +1,12 @@
+flowchart LR
+    rider([Rider])
+    subgraph HMI["RAMMP joystick (HMI)"]
+        stick[3-axis joystick<br/>+ e-stop switch]
+        tab5[Tab5 touch screen<br/>ESP32-P4]
+        pcb[PACE HMI PCB<br/>Ethernet + PoE]
+        stick --> pcb --> tab5
+    end
+    chair[Wheelchair]
+
+    rider <--> HMI
+    pcb <-->|RTPS over Ethernet<br/>+ power on the same cable| chair
