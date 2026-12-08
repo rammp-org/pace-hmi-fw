@@ -143,8 +143,8 @@ than moving it.**
 
 ### 4.3 Emergency stop
 
-- The joystick's **physical e-stop switch** engages the e-stop:
-  a press engages the stop at once (read by interrupt, not polled).
+- The joystick's **physical e-stop switch** engages the e-stop: a press stops the wheelchair at
+  once (read by interrupt, not polled).
   - The switch plugs into connector **J2** on the PCB and switches to ground. It goes on
     GPIO2 (default) or GPIO47, and can be normally-open (default) or normally-closed. Both
     are set in Settings and can be changed only while the joystick is locked (not driving).
