@@ -286,8 +286,10 @@ void icon_draw_cb(lv_event_t *e) {
     lv_draw_triangle_dsc_init(&t);
     t.color = c;
     const lv_value_precise_t s = static_cast<lv_value_precise_t>(r) * 0.42f;
-    t.p[0] = {cx - s * 0.7f, cy - s};
-    t.p[1] = {cx - s * 0.7f, cy + s};
+    // lv_value_precise_t is int32 on the Tab5 build (LV_USE_FLOAT off): cast, no narrowing
+    const auto xl = static_cast<lv_value_precise_t>(static_cast<float>(cx) - static_cast<float>(s) * 0.7f);
+    t.p[0] = {xl, cy - s};
+    t.p[1] = {xl, cy + s};
     t.p[2] = {cx + s, static_cast<lv_value_precise_t>(cy)};
     lv_draw_triangle(layer, &t);
   } else {
