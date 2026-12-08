@@ -20,16 +20,16 @@ The **RAMMP joystick** (also called the **HMI**, human-machine interface) is how
 controls the RAMMP robotic wheelchair. It has four parts:
 
 - a **3-axis hall-effect joystick** (forward/back, left/right, twist) with a push button;
-- a physical **emergency-stop (e-stop) switch** that stops the whole robot;
+- a physical **emergency-stop (e-stop) switch** that stops the wheelchair;
 - a **5-inch touch screen** (M5Stack Tab5, built around the ESP32-P4 microcontroller);
 - a custom **interface PCB** (the PACE HMI PCB). It connects the stick, the e-stop switch and
-  a vibration motor, and joins the chair's Ethernet network. One cable carries power and data
-  (PoE, Power over Ethernet).
+  a vibration motor, and connects to the wheelchair over Ethernet. One cable carries power and
+  data (PoE, Power over Ethernet).
 
-The joystick sends the rider's commands over the chair's network to the **MIB** (MEBot
-Interface Board), the controller that drives the motors. It also shows the chair's state on
-the screen. It uses the same messaging standard as ROS 2, the robot software framework on the
-chair's onboard computer, so that computer reads the stick directly, with no bridge.
+The joystick sends the rider's commands **to the wheelchair via RTPS** and shows the
+wheelchair's state on the screen. Its counterpart on the wheelchair is the **MIB** (MEBot
+Interface Board), the wheelchair's controller. RTPS is the messaging standard ROS 2 uses, so
+ROS 2 tools can read the joystick's messages directly, with no bridge.
 
 **The single most important design rule: the MIB owns the chair. The joystick only asks, and
 only shows what the MIB reports.** The joystick never moves a motor and never assumes a
@@ -43,10 +43,10 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 | Outputs | 720×1280 touch screen, vibration motor (haptics), click and warning sounds |
 | Processor | ESP32-P4: dual-core RISC-V at 360 MHz, 16 MB flash, PSRAM (external RAM) |
 | Link to the chair | Ethernet (default, W5500 controller on the PCB) or WiFi (the Tab5's ESP32-C6) |
-| Power | PoE, 48 V from the network switch; one cable powers the whole unit |
+| Power | PoE, 48 V over the Ethernet cable; one cable powers the whole unit |
 | Protocol | RTPS (the wire protocol of DDS and ROS 2), CDR encoding; shared message spec `rammp-rtps` |
 | Stick rate | 30 Hz to the MIB and ROS 2; longest cycle 36 ms measured on the chair |
-| Safety | Robot-wide e-stop at 10 Hz (300 ms timeout); MIB stops the chair on a silent joystick |
+| Safety | E-stop heartbeat at 10 Hz (300 ms timeout); MIB stops the chair on a silent joystick |
 | Updates | Firmware updates over Ethernet, two firmware slots, automatic rollback |
 | Self test | 54 built-in checks (network, timing, memory, stick, haptics, display) |
 | Firmware | C++20 on ESP-IDF 6.0 (Espressif's SDK), LVGL graphics, espp component library |
@@ -55,7 +55,7 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 
 ---
 
-## 2. Where it sits in the chair
+## 2. How it connects to the wheelchair
 
 ```mermaid
 flowchart LR
@@ -66,29 +66,20 @@ flowchart LR
         pcb[PACE HMI PCB<br/>Ethernet + PoE]
         stick --> pcb --> tab5
     end
-    net{{Chair Ethernet network<br/>PoE switch}}
-    mib[MIB<br/>MEBot Interface Board]
-    ros[Onboard computer<br/>Jetson, ROS 2]
-    other[Other ROS 2 nodes<br/>e.g. the arm]
-    motors[Motor controllers<br/>drive, seat, legs]
+    chair[Wheelchair]
 
     rider <--> HMI
-    pcb <-->|RTPS over Ethernet<br/>power over the same cable| net
-    net <--> mib
-    net <--> ros
-    net <--> other
-    mib --> motors
+    pcb <-->|RTPS over Ethernet<br/>power over the same cable| chair
 ```
 
-| Node | Role | What it exchanges with the joystick |
-|---|---|---|
-| **MIB** | Owns the chair: drive, seat, legs, the e-stop latch | Receives stick, drive and seat requests. Sends chair state, battery and diagnostics |
-| **Onboard computer** (Jetson, ROS 2) | Autonomy and higher-level software | Reads the stick, the chair state and the e-stop. Can request driving too |
-| **Other nodes** (e.g. the arm) | Robot functions | Share the robot-wide e-stop |
+| Direction | What |
+|---|---|
+| Joystick → wheelchair | Stick position (30 Hz), drive requests, seat requests, e-stop heartbeat (10 Hz) |
+| Wheelchair → joystick | Wheelchair state (driving, idle, e-stop…), seat positions, speed, battery, diagnostics, e-stop clear |
 
-Everything uses a publish/subscribe model on named **topics**. No node calls another directly.
-Any node can listen, which is how ROS 2 tools see the joystick's traffic (for example
-`ros2 topic echo /estop`).
+Everything uses a publish/subscribe model on named **topics** (§7). Nothing calls the joystick
+directly, and any RTPS or ROS 2 node can listen, e.g. `ros2 topic echo /estop`. On the
+wheelchair side the MIB answers the joystick. This document covers only the joystick.
 
 ---
 
@@ -109,7 +100,7 @@ the screen's content, and a **menu key** at the bottom.
 | **Seat** | Seat Functions: each motion has jog buttons and presets. Each press asks for an absolute target position, and the number on screen moves only when the MIB reports that the seat moved. Seat and Swivel can also be driven straight from the stick |
 | **Navigate** | Touch, or the stick: push to move the highlight, press the button to select |
 | **Refusals** | A greyed item refuses with a double click (heard and felt), and a banner says why (e.g. "DRIVE REFUSED: NOT GRANTED") |
-| **Emergency stop** | Press the physical e-stop switch: the whole robot stops at once and E-STOP shows on every screen. Only the MIB can clear it, and not while the switch is still pressed (see §4.3) |
+| **Emergency stop** | Press the physical e-stop switch: the wheelchair stops at once and E-STOP shows on every screen. Only the MIB can clear it, and not while the switch is still pressed (see §4.3) |
 | **Other modes** | Autonomous, Shared, Push assist and E-stop are each shown with their own screen or banner (see §4) |
 
 **Menu:** Drive, Seat Functions, Bench (actuator jog, behind a PIN), Diagnostics (live MIB
@@ -144,16 +135,16 @@ than moving it.**
 |---|---|---|---|
 | IDLE | No | Yes | Locked screen |
 | ENABLED | Yes | No | Drive screen |
-| SHARED (rider + autonomy blended) | Yes | No | Drive screen |
-| AUTONOMOUS (onboard computer drives) | No; touching the stick hands control back | No | Locked + banner |
+| SHARED (the stick and another source drive together) | Yes | No | Drive screen |
+| AUTONOMOUS (another source drives) | No; touching the stick hands control back | No | Locked + banner |
 | PUSH_ASSIST (an assistant pushes) | No | No | Locked + banner |
 | ESTOP | No | No | Locked + E-STOP banner |
 | INITIALIZING, ERROR, or unknown | No | No | Neutral, both refused |
 
-### 4.3 Robot-wide emergency stop
+### 4.3 Emergency stop
 
-- Any node can **engage** the e-stop. On the joystick, the **physical e-stop switch** does it:
-  a press engages the robot-wide stop at once (read by interrupt, not polled).
+- The joystick's **physical e-stop switch** engages the e-stop:
+  a press engages the stop at once (read by interrupt, not polled).
   - The switch plugs into connector **J2** on the PCB and switches to ground. It goes on
     GPIO2 (default) or GPIO47, and can be normally-open (default) or normally-closed. Both
     are set in Settings and can be changed only while the joystick is locked (not driving).
@@ -301,7 +292,7 @@ flowchart TB
 |---|---|
 | UI | Screens are designed in a separate repo (`pace-hmi-gui`, SquareLine Studio) and imported as generated C. Not edited by hand in the firmware |
 | Application | `main/`: navigation, the drive/seat request logic, settings, self test, log capture, network setup |
-| Shared spec | `rammp-rtps` (git submodule): every topic, message type and enum that the joystick, MIB and onboard computer share |
+| Shared spec | `rammp-rtps` (git submodule): every topic, message type and enum that the joystick and the wheelchair share |
 | E-stop | `estop-core`: the same e-stop node code runs on the joystick and the MIB |
 | Drivers & comms | `espp` (open-source C++ component library for ESP32): ADC, display, touch, haptics, RTPS, CDR serialization, firmware updates |
 | OS | ESP-IDF 6.0 with FreeRTOS |
@@ -360,8 +351,6 @@ flowchart LR
 - The new image keeps itself only after it has run for 20 s with the network up. Otherwise the
   unit goes back to the previous image at the next reset.
 - Updates are refused while the chair is driving.
-- The joystick, the MIB and the motor controllers use the same update service, so one tool
-  reaches all of them.
 
 ### 6.5 Built-in self test
 
@@ -398,13 +387,13 @@ against limits defined in one file (`main/selftest_spec.h`):
 
 | Topic | Direction | Rate | Carries |
 |---|---|---|---|
-| `rt/rammp/joystick/xy_twist` | Joystick → MIB, ROS 2 | 30 Hz | Stick X / Y / twist (−1…+1), buttons |
-| `rt/estop` | Every node ↔ every node | 10 Hz | Robot-wide e-stop: each node's state, source and reason; the MIB's clear |
-| `rt/rammp/drive_command` | Joystick (and onboard computer) → MIB | On request | Drive state asked for (disable, enable, push assist) and profile |
-| `rt/rammp/seat_command` | Joystick (and onboard computer) → MIB | Per press | Seat axis N to an absolute target |
-| `rt/rammp/mib/status` | MIB → joystick, ROS 2 | 2 Hz | Chair state, profile, seat positions, speed, clock, error text |
-| `rt/base/battery_state` | MIB → joystick, ROS 2 | 2 Hz | Battery voltage and percentage (standard ROS 2 type) |
-| `rammp/mcb/diagnostics` | MIB → joystick | 2 Hz | Diagnostic readings per actuator |
+| `rt/rammp/joystick/xy_twist` | Joystick → wheelchair | 30 Hz | Stick X / Y / twist (−1…+1), buttons |
+| `rt/estop` | Joystick ↔ wheelchair | 10 Hz | E-stop: each side's state, source and reason; the MIB's clear |
+| `rt/rammp/drive_command` | Joystick → wheelchair | On request | Drive state asked for (disable, enable, push assist) and profile |
+| `rt/rammp/seat_command` | Joystick → wheelchair | Per press | Seat axis N to an absolute target |
+| `rt/rammp/mib/status` | Wheelchair → joystick | 2 Hz | Chair state, profile, seat positions, speed, clock, error text |
+| `rt/base/battery_state` | Wheelchair → joystick | 2 Hz | Battery voltage and percentage (standard ROS 2 type) |
+| `rammp/mcb/diagnostics` | Wheelchair → joystick | 2 Hz | Diagnostic readings per actuator |
 | `rammp/hmi/*`, `rammp/selftest/report` | Bench PC ↔ joystick | — | Test heartbeat, self-test control and results, brightness |
 
 Topics starting with `rt/` are ROS 2 topics (ROS 2 adds that prefix on the wire), using ROS 2
@@ -425,7 +414,7 @@ type names.
 
 | Measurement | Result | Where |
 |---|---|---|
-| Stick rate to ROS 2 | 30.3 Hz with ROS 2 nodes running | Chair, v6.1.0-alpha |
+| Stick rate | 30.3 Hz, read by a ROS 2 listener | Chair, v6.1.0-alpha |
 | Longest stick cycle while 22 ROS 2 containers stopped and started | 36 ms (before the fix: up to 124 ms, with deadman latches) | Chair, v6.1.0-alpha |
 | Late stick samples at the MIB during the same test | None | Chair, v6.1.0-alpha |
 | Stick cycles over 50 ms | 0 of ~634,000 in 5.8 h | Chair, same fix on espp 1.5.0 |
@@ -485,7 +474,7 @@ type names.
 - The espp 1.5.1 networking update has not yet had a long bench soak (the 58 h soak was on
   1.5.0).
 - On the chair, the stick stream and the e-stop heartbeat have been measured under ROS 2 load.
-  The v6.0.0-alpha notes list driving, a long ROS 2 soak and the seat with legs as not yet
+  The v6.0.0-alpha notes list driving, a long ROS 2 soak and the full seat functions as not yet
   tested on the chair.
 
 ### 10.2 Firmware releases
@@ -498,7 +487,7 @@ type names.
 | v2.1.0-alpha | 2026-09-15 | Message spec moved to shared `rammp-rtps`, strictly typed C++20 |
 | v3.0.0-alpha | 2026-09-18 | Drive enable/disable and seat control, with the MIB owning the chair |
 | v4.0.0-alpha | 2026-09-30 | New UI (spec V2): menu on every screen, stick navigation, saved settings |
-| v5.0.0-alpha | 2026-10-30 | Robot-wide e-stop, MIB modes (autonomous, shared, push assist), seat from the stick |
+| v5.0.0-alpha | 2026-10-30 | E-stop, MIB modes (autonomous, shared, push assist), seat from the stick |
 | v6.0.0-alpha | 2026-12-07 | ROS 2 topic names, firmware updates over Ethernet with rollback, WiFi, battery display, 58 h soak |
 | v6.1.0-alpha | 2026-12-08 | Fix for the stick running late when ROS 2 processes start or stop; stick task priority raised |
 
@@ -518,15 +507,15 @@ type names.
 |---|---|
 | **HMI** | Human-machine interface: here, the joystick unit (Tab5 + PCB + stick) |
 | **RAMMP** | The robotic wheelchair platform this joystick belongs to |
-| **PACE** | Name of the HMI hardware/firmware (PACE HMI) and of the chair's motor controllers (PACE RACER) |
-| **MIB** | MEBot Interface Board: the chair's motor and drive controller; owns the chair's state and the e-stop latch |
+| **PACE** | Name of the HMI hardware and firmware (PACE HMI) |
+| **MIB** | MEBot Interface Board: the wheelchair's controller that the joystick talks to; owns the wheelchair's state and the e-stop latch |
 | **MCB** | Older name for the MIB, still used in some screens and topics |
 | **Tab5** | M5Stack Tab5: off-the-shelf 5-inch touch tablet module built on the ESP32-P4 |
 | **ESP32-P4 / ESP32-C6** | Espressif microcontrollers: the P4 runs the firmware, the C6 provides WiFi |
 | **ESP-IDF** | Espressif's official SDK and build system |
 | **espp** | Open-source C++ component library for ESP32 (drivers, RTPS, CDR) |
 | **LVGL** | Open-source embedded graphics library |
-| **ROS 2** | Robot Operating System 2: the software framework on the onboard computer |
+| **ROS 2** | Robot Operating System 2: a robot software framework; its tools can read the joystick's topics directly |
 | **DDS / RTPS** | Data Distribution Service, the publish/subscribe standard ROS 2 uses; RTPS is its wire protocol |
 | **CDR / XCDR1** | Common Data Representation: DDS's binary message encoding |
 | **Topic** | A named data stream that nodes publish to and subscribe to |
@@ -534,6 +523,5 @@ type names.
 | **OTA** | Over-the-air (here, over Ethernet) firmware update |
 | **Deadman** | A safety rule: silence counts as "stop" |
 | **E-stop** | Emergency stop, shared by every node on the robot |
-| **Jetson** | NVIDIA embedded computer running ROS 2 on the chair |
 | **LittleFS** | Small flash file system used for settings and calibration |
 | **BOM / CPL / Gerber** | PCB production files: bill of materials, component placement, board layers |
