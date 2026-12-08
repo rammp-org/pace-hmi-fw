@@ -2,13 +2,15 @@ flowchart LR
     joy[APEM HF44S10<br/>3-axis joystick<br/>+ button]
     btn[E-stop switch]
     hap[Vibration motor]
-    rj45[RJ45 jack<br/>+ magnetics]
+    cable([Ethernet cable<br/>data + PoE])
     subgraph PCB["PACE HMI PCB"]
+        rj45[RJ45 jack<br/>+ magnetics]
         poe[AG9712-FL PoE<br/>48 V → 10 V]
         buck[Buck<br/>10 V → 5 V]
         ldo[LDO<br/>5 V → 3.3 V]
         eth[W5500<br/>Ethernet]
-        drv[DRV2605<br/>haptic driver]
+        drv[DRV2605L<br/>haptic driver]
+        hdr[M5-Bus header]
     end
     subgraph TAB5["M5Stack Tab5"]
         p4[ESP32-P4<br/>ADC · SPI · I2C · GPIO]
@@ -16,15 +18,17 @@ flowchart LR
         lcd[720×1280<br/>touch screen]
     end
 
-    joy -->|Hirose DF11<br/>analog| p4
-    btn -->|JST SH J2<br/>GPIO| p4
-    drv -->|JST SH J1| hap
+    cable <--> rj45
     rj45 --> poe
     rj45 <--> eth
-    poe -->|10 V| TAB5
     poe --> buck --> ldo
     buck -->|5 V| joy
-    eth <-->|SPI| p4
-    drv <-->|I2C| p4
+    joy -->|CN2 Hirose DF11<br/>analog + button| hdr
+    btn -->|J2 JST SH| hdr
+    drv -->|J1 JST SH| hap
+    eth <-->|SPI| hdr
+    drv <-->|I2C| hdr
+    poe -->|10 V| hdr
+    hdr <-->|signals + 10 V| p4
     p4 --- c6
     p4 --- lcd

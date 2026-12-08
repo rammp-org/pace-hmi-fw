@@ -67,8 +67,8 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 | Joystick → wheelchair | Stick position (30 Hz), drive requests, seat requests, e-stop heartbeat (10 Hz) |
 | Wheelchair → joystick | Wheelchair state (driving, idle, e-stop…), seat positions, speed, battery, diagnostics, e-stop clear |
 
-Everything uses a publish/subscribe model on named **topics** (§7). Nothing calls the joystick
-directly, and any RTPS or ROS 2 node can listen, e.g. `ros2 topic echo /estop`. On the
+Messages between the joystick and the wheelchair use a publish/subscribe model on named
+**topics** (§7), and any RTPS or ROS 2 node can listen, e.g. `ros2 topic echo /estop`. On the
 wheelchair side the MIB answers the joystick. This document covers only the joystick.
 
 ---
@@ -85,13 +85,13 @@ the screen's content, and a **menu key** at the bottom.
 | Task | How |
 |---|---|
 | **Start driving** | On the Locked screen, push and hold the stick forward (default), or hold the stick button (a setting). The joystick *asks* the MIB. The Drive screen opens only once the MIB reports that the chair is driving |
-| **Stop driving** | Hold again on the Drive screen, or press the menu key. The screen closes only when the MIB has actually stopped |
+| **Stop driving** | Hold the stick button on the Drive screen, or press the menu key. The screen closes only when the MIB has actually stopped |
 | **Drive mode** | Manual / Assist / Auto speed profiles. The highlight shows the profile the MIB reports, never just the button pressed |
-| **Seat** | Seat Functions: each motion has jog buttons and presets. Each press asks for an absolute target position, and the number on screen moves only when the MIB reports that the seat moved. Seat and Swivel can also be driven straight from the stick |
+| **Seat** | Seat Functions: each motion has jog buttons and presets. Each press asks for an absolute target position, and the number on screen moves only when the MIB reports that the seat moved. |
 | **Navigate** | Touch, or the stick: push to move the highlight, press the button to select |
 | **Refusals** | A greyed item refuses with a double click (heard and felt), and a banner says why (e.g. "DRIVE REFUSED: NOT GRANTED") |
-| **Emergency stop** | Press the physical e-stop switch: the wheelchair stops at once and E-STOP shows on every screen. Only the MIB can clear it, and not while the switch is still pressed (see §4.3) |
-| **Other modes** | Autonomous, Shared, Push assist and E-stop are each shown with their own screen or banner (see §4) |
+| **Emergency stop** | Press the physical e-stop switch: the joystick engages the e-stop and E-STOP shows on every screen that has a warning banner. Only the MIB can clear it, and not while the switch is still pressed (see §4.3) |
+| **Other modes** | Autonomous, Push assist and E-stop each have their own banner; Shared drives from the Drive screen (see §4) |
 
 **Menu:** Drive, Seat Functions, Bench (actuator jog, behind a PIN), Diagnostics (live MIB
 readings), Internet Settings (Ethernet / WiFi), Joystick (test and calibrate), Log (last
@@ -100,7 +100,7 @@ Settings.
 
 **UI Settings** (saved across reboots): brightness, Dark/Day theme, menu animation, flip the
 screen 180° for upside-down mounting, stick sensitivity for menus, mirror or swap the stick
-axes, sounds on/off, and how driving starts (stick or button). The stick mapping can't be
+axes, sounds on/off (warnings always sound), and how driving starts (stick or button). The stick mapping can't be
 changed while driving.
 
 ---
@@ -129,22 +129,22 @@ than moving it.**
 | AUTONOMOUS (another source drives) | No; touching the stick hands control back | No | Locked + banner |
 | PUSH_ASSIST (an assistant pushes) | No | No | Locked + banner |
 | ESTOP | No | No | Locked + E-STOP banner |
-| INITIALIZING, ERROR, or unknown | No | No | Neutral, both refused |
+| INITIALIZING, ERROR, or unknown | No | No | Locked screen (an unknown state reads neutral) |
 
 ### 4.3 Emergency stop
 
-- The joystick's **physical e-stop switch** engages the e-stop: a press stops the wheelchair at
-  once (read by interrupt, not polled).
+- The joystick's **physical e-stop switch** engages the e-stop (read by interrupt, not
+  polled).
   - The switch plugs into connector **J2** on the PCB and switches to ground. It goes on
     GPIO2 (default) or GPIO47, and can be normally-open (default) or normally-closed. Both
     are set in Settings and can be changed only while the joystick is locked (not driving).
-- **Only the MIB clears it**, through a clear handshake, so a node can't clear a stop it
-  didn't create. While the joystick's switch is still pressed, a clear is refused.
+- **Only the MIB clears it**, through a clear handshake, so another node's ordinary
+  heartbeat can't release the stop. While the joystick's switch is still pressed, a clear is refused.
 - The joystick sends an e-stop **heartbeat every 100 ms**. If the MIB hears nothing for
   **300 ms**, it treats the joystick as engaged (deadman). One lost message is not enough to
   trip it.
 - While the e-stop is active, the joystick sends a centred stick, turns any "enable" into
-  "disable", drops seat requests, and shows E-STOP on every screen.
+  "disable", drops seat requests, and shows E-STOP on every screen that has a warning banner.
 
 ### 4.4 Loss of communication
 
@@ -152,7 +152,7 @@ than moving it.**
 |---|---|
 | Joystick silent (crash, cable cut, network stall) | MIB stops driving (stick timeout) and latches the e-stop (300 ms deadman) |
 | A stick reading fails | Nothing is published for that cycle. A stale value is never resent |
-| No chair status for 2 s | Joystick shows "RTPS LINK LOST" and refuses Drive and Seat |
+| No chair status for 2 s | Joystick leaves the Drive and Seat screens, shows an "RTPS LINK" banner (e.g. "DRIVING STOPPED: RTPS LINK") and refuses Drive and Seat |
 | Firmware update attempted while driving | Refused |
 
 ---
@@ -198,7 +198,7 @@ PoE  48 V
          └─ Digital logic ........ 3.3 V
 ```
 
-A jumper option lets the Tab5 supply the 5 V and 3.3 V rails instead. PoE is always required,
+A board modification (cut and solder jumpers) lets the Tab5 supply the 5 V and 3.3 V rails instead. PoE is always required,
 because it powers the Tab5.
 
 ### 5.4 Connectors
@@ -218,8 +218,8 @@ because it powers the Tab5.
 | Version | Ethernet | Change | How to recognise it |
 |---|---|---|---|
 | v0.0.0 | No | First batch | Small J1/J2 labels |
-| v0.1.0 | Yes | Ethernet + PoE added | Large J1/J2 labels, RJ45 latch faces the PCB |
-| v0.2.0 "Pyxis" | Yes | RJ45 jack replaced (old part out of stock); same circuit | "PACE HMI PCB / Pyxis v0.2.0" printed next to JP1; RJ45 latch faces away from the PCB |
+| v0.1.0 | Yes | Second batch; Ethernet works | Large J1/J2 labels, RJ45 latch faces the PCB |
+| v0.2.0 | Yes | RJ45 jack replaced (old part out of stock); same circuit | "PACE HMI PCB / Pyxis v0.2.0" printed next to JP1; RJ45 latch faces away from the PCB |
 
 v0.1.0 or newer is required. v0.2.0 fits the same panel cutout, but the jack is 0.25 mm
 taller and its LEDs have swapped sides.
@@ -227,9 +227,10 @@ taller and its LEDs have swapped sides.
 ### 5.6 Manufacturing
 
 - Designed in KiCad. Gerbers, BOM (bill of materials) and placement files are generated for
-  JLCPCB, which fabricates and assembles the board. Every part is chosen from JLCPCB stock.
-- Only the PoE module is fitted by hand: its pins are trimmed, insulated with tape and
-  soldered.
+  JLCPCB, which fabricates and assembles the board. Every assembled part has a JLCPCB (LCSC)
+  part number; the PoE module is bought separately.
+- Only the PoE module is fitted by hand: the solder joints on the module and on the PCB are
+  trimmed flush, the PCB joints are covered with tape, then the module is soldered.
 - Bring-up check: flash the firmware, connect the joystick and the Tab5, power the unit from a
   PoE switch, and run the self test; every check must pass.
 
@@ -248,7 +249,7 @@ taller and its LEDs have swapped sides.
 | UI | Screens are designed in a separate repo (`pace-hmi-gui`, SquareLine Studio) and imported as generated C. Not edited by hand in the firmware |
 | Application | `main/`: navigation, the drive/seat request logic, settings, self test, log capture, network setup |
 | Shared spec | `rammp-rtps` (git submodule): every topic, message type and enum that the joystick and the wheelchair share |
-| E-stop | `estop-core`: the same e-stop node code runs on the joystick and the MIB |
+| E-stop | `estop-core`: the same e-stop library on the joystick (its Node) and the MIB (its Latch) |
 | Drivers & comms | `espp` (open-source C++ component library for ESP32): ADC, display, touch, haptics, RTPS, CDR serialization, firmware updates |
 | OS | ESP-IDF 6.0 with FreeRTOS |
 
@@ -260,11 +261,11 @@ taller and its LEDs have swapped sides.
 
 - **Stick task:** reads the joystick, applies the calibration and dead zones, and publishes on a
   fixed 30 Hz schedule. It never waits for the screen to draw.
-- **E-stop node:** highest priority, so busy screens or networking can't delay the heartbeat.
+- **E-stop node:** priority 21, above the UI, stick and RTPS workers (20); its messages go out
+  through the RTPS workers.
 - **RTPS workers:** four receive threads at the same priority as the stick.
-- **UI task:** draws the screens. Other tasks never touch widgets directly: they publish values
-  into LVGL "subjects" (observer pattern), which the UI task renders. This rule prevents
-  cross-task races.
+- **UI task:** draws the screens. Other tasks update the screen only while holding the LVGL
+  lock, mostly by setting LVGL "subjects" (observer pattern). This prevents cross-task races.
 
 ### 6.3 Stick processing
 
@@ -318,10 +319,10 @@ against limits defined in one file (`main/selftest_spec.h`):
   joystick runs it natively (espp's RTPS implementation), so ROS 2 nodes talk to it with no
   bridge.
 - Messages are plain C++ structs, serialized as **CDR** (XCDR1), the standard DDS encoding.
-- All topics are **best-effort**: a lost message is replaced by the next one rather than
+- Topics are **best-effort** (except the battery topic, which is reliable): a lost message is replaced by the next one rather than
   retried. The MIB resends its state periodically, and the stick goes out 30 times a second.
-- The **message spec is shared**: `rammp-rtps` (a public repo) defines every topic, type and
-  enum. The joystick, the MIB and the Python test tools build against the same files, and the
+- The **message spec is shared**: `rammp-rtps` (a public repo) defines every shared topic,
+  type and enum; the joystick's own bench topics are in `main/hmi_rtps_spec.hpp`. The joystick, the MIB and the Python test tools build against the same files, and the
   C++ types make a wrong message or value fail at compile time.
 
 ### 7.2 Topics
@@ -333,8 +334,8 @@ against limits defined in one file (`main/selftest_spec.h`):
 | `rt/rammp/drive_command` | Joystick → wheelchair | On request | Drive state asked for (disable, enable, push assist) and profile |
 | `rt/rammp/seat_command` | Joystick → wheelchair | Per press | Seat axis N to an absolute target |
 | `rt/rammp/mib/status` | Wheelchair → joystick | 2 Hz | Chair state, profile, seat positions, speed, clock, error text |
-| `rt/base/battery_state` | Wheelchair → joystick | 2 Hz | Battery voltage and percentage (standard ROS 2 type) |
-| `rammp/mcb/diagnostics` | Wheelchair → joystick | 2 Hz | Diagnostic readings per actuator |
+| `rt/base/battery_state` | Wheelchair → joystick | 2 Hz | Battery voltage, and percentage when sent (standard ROS 2 type) |
+| `rammp/mcb/diagnostics` | Wheelchair → joystick | 2 Hz | Diagnostic readings |
 | `rammp/hmi/*`, `rammp/selftest/report` | Bench PC ↔ joystick | — | Test heartbeat, self-test control and results, brightness |
 
 Topics starting with `rt/` are ROS 2 topics (ROS 2 adds that prefix on the wire), using ROS 2
@@ -345,9 +346,9 @@ type names.
 | | Ethernet (default) | WiFi |
 |---|---|---|
 | Hardware | W5500 on the PCB, SPI | Tab5's ESP32-C6, 2.4 GHz |
-| Power | PoE on the same cable | Still needs PoE (or USB) for power |
+| Power | PoE on the same cable | Still needs PoE for power |
 | Selected in | Internet Settings; applied at the next boot | Same; scan and join on the screen, saved only once it connects |
-| Address | DHCP; a changed address is picked up within 2 s | Same |
+| Address | DHCP; a changed address restarts the joystick once the stick and seat have been idle for 1 s | Same |
 
 ---
 
@@ -360,7 +361,7 @@ type names.
 | Late stick samples at the MIB during the same test | None | Chair, v6.1.0-alpha |
 | Stick cycles over 50 ms | 0 of ~634,000 in 5.8 h | Chair, same fix on espp 1.5.0 |
 | Long soak | 58 h, no reboot, crash or memory leak; 49 h of it with 8 extra network participants joining and leaving hourly | Bench vs. MIB emulator, v6.0.0-alpha |
-| Recovery after MIB restart | Back within 1 s, 26 of 26 restarts | Bench, v6.0.0-alpha |
+| Recovery after MIB restart | Back within 1 s, 26 of 26 restarts | Bench vs. MIB emulator, v6.0.0-alpha |
 | Static RAM use | 136 KB (30.6 % of internal RAM) | Build report, v6.0.0-alpha |
 
 **How it's tested:**
@@ -369,11 +370,11 @@ type names.
 - **MIB emulator** (`scripts/rtps_mcb_gui.py` and `rtps_mcb_sim.py`) plays the chair's side on a
   PC: states, refusals, seat, diagnostics, battery, e-stop. This lets the joystick be tested
   without a chair.
-- **CI** (continuous integration, GitHub Actions) builds every push and pull request and runs
-  static analysis. Publishing a release attaches ready-to-flash images and a one-click
+- **CI** (continuous integration, GitHub Actions) builds every push and pull request, and runs
+  static analysis on branches and pull requests. Publishing a release attaches ready-to-flash images and a one-click
   programmer for Windows, macOS and Linux.
 - **Remote screen tool** (`scripts/hmi_ui.py`): screenshots and taps over the network, for
-  repeatable UI tests.
+  repeatable UI tests (needs a local build with `CONFIG_HMI_REMOTE_UI`).
 
 ---
 
@@ -386,9 +387,8 @@ type names.
 | Update over the network | `python scripts/ota_push.py find` / `flash <image>` / `rollback` |
 | Play the MIB | `python scripts/rtps_mcb_gui.py` |
 | Run the self test from a PC | `python scripts/rtps_selftest.py` (exit 0 = pass) |
-| Plot the stick live | `python scripts/rtps_adc_plot.py` |
 | Change the UI | Edit in `pace-hmi-gui` (SquareLine Studio), then `import_ui.ps1` |
-| Add a seat axis or diagnostics item | One table row in `rammp-rtps`; screens and Python tools pick it up |
+| Add a diagnostics item | One table row in `rammp-rtps`; screens and Python tools pick it up |
 | Dependencies | `rammp-rtps` pinned as a submodule; automated bump PRs follow its `main`. ESP-IDF components pinned in `dependencies.lock` |
 
 **Repositories**
@@ -399,7 +399,7 @@ type names.
 | pace-hmi-pcb | PCB design files, production files, bring-up guide |
 | pace-hmi-gui | UI design source (SquareLine Studio) |
 | [rammp-rtps](https://github.com/rammp-org/rammp-rtps) | Shared message spec for all RAMMP devices (public) |
-| rammp-estop-core | Shared e-stop node used by the joystick and the MIB |
+| rammp-estop-core | Shared e-stop library used by the joystick and the MIB (public) |
 
 ---
 
@@ -409,14 +409,14 @@ type names.
 
 - If the MIB's e-stop message is delayed by more than 300 ms while it holds a stop, the
   joystick's E-STOP banner can drop and come back. A fix (#49) is not in this release; with
-  current espp on both sides such delays should be rare.
+  espp 1.5.1 on both sides such delays should be rare.
 - The joystick noise self-test check (30 mV limit) sometimes fails on a healthy stick (up to
   56 mV seen, against a dead zone of about 150 mV).
 - The espp 1.5.1 networking update has not yet had a long bench soak (the 58 h soak was on
   1.5.0).
 - On the chair, the stick stream and the e-stop heartbeat have been measured under ROS 2 load.
-  The v6.0.0-alpha notes list driving, a long ROS 2 soak and the full seat functions as not yet
-  tested on the chair.
+  The v6.0.0-alpha notes list driving, a ROS 2 soak and some seat functions as not yet tested on
+  the chair.
 
 ### 10.2 Firmware releases
 
@@ -437,8 +437,8 @@ type names.
 | Version | Date | Main change |
 |---|---|---|
 | v0.0.0 | — | First batch, no Ethernet (not tracked in git) |
-| v0.1.0 | 2026-08-13 | Ethernet + PoE |
-| v0.2.0 "Pyxis" | 2026-11-20 | RJ45 jack replaced (old part out of stock), version on silkscreen |
+| v0.1.0 | 2026-08-13 | Second batch; Ethernet works (v0.0.0 has none) |
+| v0.2.0 | 2026-11-20 | RJ45 jack replaced (old part out of stock), version on silkscreen |
 
 ---
 
