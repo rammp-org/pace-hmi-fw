@@ -14,49 +14,53 @@ dependencies:
   #   # `public` flag doesn't have an effect dependencies of the `main` component.
   #   # All dependencies of `main` are public by default.
   #   public: true
-  espp/task: '>=1.5.0'
+  espp/task: '>=1.5.1'
   # espp/m5stack-tab5 is vendored into components/m5stack-tab5 so the DPI panel
   # config (num_fbs) and the LVGL draw-buffer allocation can be modified for
   # performance. Removed from the manifest so the component manager does not
   # also fetch it into managed_components/ and collide with the local copy.
-  espp/adc: '>=1.5.0'
-  espp/base_component: '>=1.5.0'
-  espp/button: '>=1.5.0'
-  espp/base_peripheral: '>=1.5.0'
-  espp/bmi270: '>=1.5.0'
-  espp/format: '>=1.5.0'
-  espp/logger: '>=1.5.0'
-  espp/cli: '>=1.5.0'
-  espp/codec: '>=1.5.0'
-  espp/display: '>=1.5.0'
-  espp/display_drivers: '>=1.5.0'
+  espp/adc: '>=1.5.1'
+  espp/base_component: '>=1.5.1'
+  espp/button: '>=1.5.1'
+  espp/base_peripheral: '>=1.5.1'
+  espp/bmi270: '>=1.5.1'
+  espp/format: '>=1.5.1'
+  espp/logger: '>=1.5.1'
+  espp/cli: '>=1.5.1'
+  espp/codec: '>=1.5.1'
+  espp/display: '>=1.5.1'
+  espp/display_drivers: '>=1.5.1'
   # DRV2605 haptic motor driver (the motor on the PCB's JST connector)
-  espp/drv2605: '>=1.5.0'
+  espp/drv2605: '>=1.5.1'
   espressif/esp-dsp: ^1.8.2
-  espp/filters: '>=1.5.0'
+  espp/filters: '>=1.5.1'
   # LittleFS on the `storage` partition: joystick calibration now, more later
-  espp/file_system: '>=1.5.0'
-  espp/gt911: '>=1.5.0'
-  espp/i2c: '>=1.5.0'
-  espp/ina226: '>=1.5.0'
-  espp/input_drivers: '>=1.5.0'
-  espp/interrupt: '>=1.5.0'
-  espp/led: '>=1.5.0'
+  espp/file_system: '>=1.5.1'
+  espp/gt911: '>=1.5.1'
+  espp/i2c: '>=1.5.1'
+  espp/ina226: '>=1.5.1'
+  espp/input_drivers: '>=1.5.1'
+  espp/interrupt: '>=1.5.1'
+  espp/led: '>=1.5.1'
   lvgl/lvgl: ^9.5.0
-  espp/math: '>=1.5.0'
-  espp/rx8130ce: '>=1.5.0'
-  espp/pi4ioe5v: '>=1.5.0'
-  espp/spi: '>=1.5.0'
-  espp/touch: '>=1.5.0'
-  espp/st7123touch: '>=1.5.0'
+  espp/math: '>=1.5.1'
+  espp/rx8130ce: '>=1.5.1'
+  espp/pi4ioe5v: '>=1.5.1'
+  espp/spi: '>=1.5.1'
+  espp/touch: '>=1.5.1'
+  espp/st7123touch: '>=1.5.1'
   # RTPS comms — these components first shipped in espp 1.1.6 (espp/rtps pulls
   # in espp/socket transitively; cdr is used directly for sample serialization)
-  espp/rtps: '>=1.5.0'
-  espp/cdr: '>=1.5.0'
+  # 1.5.1 is the floor: from it a discovery dispose looks for new endpoint matches only
+  # when it freed a proxy slot. Before, every dispose walked the whole known-endpoint
+  # table, so a ROS node shutting down (dozens of disposes) held up the stick stream and
+  # the e-stop heartbeat for hundreds of milliseconds.
+  espp/rtps: '>=1.5.1'
+  espp/cdr: '>=1.5.1'
   # Every espp component moves together (dependencies.lock records the exact set).
-  espp/reflect_cpp: '>=1.5.0'
-  espp/socket: '>=1.5.0'
-  espp/thread_pool: '>=1.5.0'
+  espp/reflect_cpp: '>=1.5.1'
+  espp/socket: '>=1.5.1'
+  espp/thread_pool: '>=1.5.1'
   # The robot-wide e-stop (estop::Node). v0.3.0 needs espp 1.3.10 for
   # CONFIG_RTPS_THREAD_POOL_READER_PRIO (sdkconfig.defaults). espp 1.4.0 is the
   # floor for every espp component above, for its rtps fixes against a Cyclone DDS
