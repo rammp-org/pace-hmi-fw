@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -57,7 +58,9 @@
 #include "remote_ui.hpp"
 #include "rtps_comms.hpp"
 #include "selftest.hpp"
+#include "protobob.hpp"
 #include "settings.hpp"
+#include "storage.hpp"
 
 #include "driver/ppa.h"
 #include "esp_cache.h"
@@ -275,6 +278,10 @@ static std::atomic<bool> stick_drives{false};
 // full-speed drive the moment the MIB grants it.
 static std::atomic<bool> stick_wait_centre{false};
 
+// The stick outside its dead zones (every axis reads exactly 0 inside them), as last read.
+// Written by the ADC task, read by ProtoBOB: a running base move stops when the stick moves.
+static std::atomic<bool> stick_off_centre{false};
+
 // Whether the MIB is in AUTONOMOUS, where touching the stick hands control back
 // (rammp-rtps#14). The HMI is locked then, so without this the stick goes out
 // centred and only the button would reach the MIB. Written by the MibStatus
@@ -322,6 +329,33 @@ static void nav_to_key();
 static void nav_home();
 static void nav_focus_ring(lv_obj_t *obj);
 static void nav_update_stick_gate();
+
+// ProtoBOB (Skunk Works): the test drive screen, protobob.hpp. Defined with the Base poses,
+// whose status it shares. All LVGL task.
+static bool protobob_on = false;               // the Skunk Works switch, kept in protobob.txt
+static lv_obj_t *ui_ProtoBobScreen = nullptr;  // built on first use, then kept
+static bool protobob_ready();                  // the unlock hold may release the brakes now
+static void protobob_release();                // ... and it completed
+static void protobob_brake(bool then_menu);    // DISABLE / BRAKE, the stick's top button
+static void protobob_follow_state();           // drive_screen_follow_state, ProtoBOB's way
+static void protobob_open();                   // the screen up
+static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band);
+static void nav_ring_style(lv_obj_t *obj, int32_t width, int32_t pad);
+static void screen_loaded_cb(lv_event_t *e);
+
+// The Locked screen says what the hold does: drive, or in ProtoBOB release the brakes.
+static void drive_hint_refresh() {
+  const bool stick = settings_get(SETTINGS_PARAM_DRIVE_START) == kDriveStartStick;
+  if (ui_DriveHint == nullptr) {
+    return;
+  }
+  if (protobob_on) {
+    lv_label_set_text(ui_DriveHint, stick ? "Push & hold to release brakes" : "Hold the button to release brakes");
+  } else {
+    lv_label_set_text(ui_DriveHint,
+                      stick ? rammp::kHmiDriveHintStick : rammp::kHmiDriveHintButton);
+  }
+}
 
 // HAPTIC TEST settings row -> kHapticBuzzDuration of vibration.
 //
@@ -467,6 +501,13 @@ static void mcb_status_label_observer(lv_observer_t *observer, lv_subject_t *) {
       show("AUTONOMOUS", ok);
     } else if (connected && state == rammp::MibSystemState::PUSH_ASSIST) {
       show("PUSH ASSIST", ok);
+    } else if (unlocked && protobob_on) {
+      // ProtoBOB: unlocked is the brakes off. DRIVING once ENABLE is granted, else ACTIVE
+      // (the poses and the seat move; the stick does not).
+      show(state == rammp::MibSystemState::ENABLED || state == rammp::MibSystemState::SHARED
+               ? "DRIVING"
+               : "ACTIVE",
+           ok);
     } else if (unlocked && state == rammp::MibSystemState::SHARED) {
       show("SHARED", ok);
     } else if (unlocked && state == rammp::MibSystemState::ENABLED) {
@@ -1006,6 +1047,12 @@ static void stick_button_edge(bool active) {
   if (active) {
     pressed_at_us = now;
     button_takes_over = button_ends_mode();
+    // ProtoBOB: the stick's top button is the brake whenever the brakes are off -- on the
+    // press, not the release, and the press is spent on it (no select, no hold).
+    if (protobob_on && lv_subject_get_int(&locked_subject) == 0) {
+      protobob_brake(false);
+      button_takes_over = true;
+    }
     if (push_assist.load() && !drive_start_button.load()) {
       push_assist_refused_input.store(true); // the stick ends it, not the button
     }
@@ -1237,6 +1284,10 @@ static int32_t shackle_rest_h = 0;
 // The Drive screen, dissolving in one second after the unlock landed.
 static void unlock_advance_cb(lv_timer_t *) {
   unlock_advance_timer = nullptr; // repeat_count 1: LVGL deletes it after this
+  if (protobob_on) {
+    protobob_open();
+    return;
+  }
   _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
                     &ui_DriveScreen_screen_init);
 }
@@ -1305,6 +1356,7 @@ static void set_locked(bool locked) {
 
 // Defined with the drive request it makes, further down.
 static bool mcb_ready();
+static bool drive_gate_ready(); // mcb_ready(), or in ProtoBOB protobob_ready()
 static void activate_drive();
 static void lock_open();
 
@@ -1312,9 +1364,10 @@ static void lock_open();
 // MIB that is not ready gets the refusal once the push is a hold instead
 // (entry_refusal_poll), rather than a ring that fills for a second and then
 // says no.
+static bool drive_gate_ready() { return protobob_on ? protobob_ready() : mcb_ready(); }
 static bool unlock_applies() {
   return lv_subject_get_int(&locked_subject) != 0 && !lock_waiting &&
-         lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr && mcb_ready();
+         lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr && drive_gate_ready();
 }
 
 // Holding the stick forward on the Locked screen: how driving is asked for by
@@ -1758,7 +1811,7 @@ static void entry_refusal_poll() {
                        lv_subject_get_int(&locked_subject) != 0;
   const int32_t page = attempt ? kRefusedDrive : kRefusedNone;
   const int32_t refused = lv_subject_get_int(&entry_refused_subject);
-  if (pushed && page != kRefusedNone && !mcb_ready()) {
+  if (pushed && page != kRefusedNone && !drive_gate_ready()) {
     // Through the helper, so this always gets its own dwell back after a refusal
     // that asked for a shorter one.
     refused_this_press = true;
@@ -1766,7 +1819,7 @@ static void entry_refusal_poll() {
     // Distinct from the STRONG_CLICK a completed hold gives, so a refusal can
     // be felt as well as read.
     refusal_feedback();
-  } else if ((refused == kRefusedDrive && (refused != page || mcb_ready())) ||
+  } else if ((refused == kRefusedDrive && (refused != page || drive_gate_ready())) ||
              ((refused == kRefusedSeat || refused == kRefusedDriveLost ||
                refused == kRefusedDriveMenu) &&
               mcb_ready())) {
@@ -1887,6 +1940,10 @@ static void push_assist_exit_then_open_menu() {
 // not news, so the screen stays up and drive_screen_warning_observer says the link is
 // gone. Tipping someone off the driving screen on a blip is worse than the banner.
 static void drive_screen_follow_state() {
+  if (protobob_on) {
+    protobob_follow_state(); // the brakes decide there, not driving
+    return;
+  }
   const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
                          RtpsLinkState::CONNECTED;
   const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
@@ -2005,6 +2062,10 @@ static void drive_request_enter() {
 static void activate_drive() {
   if (lv_subject_get_int(&locked_subject) == 0 || lock_waiting) {
     return; // already driving, or already asked
+  }
+  if (protobob_on) {
+    protobob_release(); // ProtoBOB: the hold releases the brakes; ENABLE is a button
+    return;
   }
   if (!mcb_ready()) {
     lock_visual_rest();
@@ -2749,8 +2810,7 @@ static void setting_store_observer(lv_observer_t *observer, lv_subject_t *subjec
     break;
   case SETTINGS_PARAM_DRIVE_START:
     // The Locked screen says which hold drives; the gestures read the subject.
-    lv_label_set_text(ui_DriveHint, value == kDriveStartStick ? rammp::kHmiDriveHintStick
-                                                              : rammp::kHmiDriveHintButton);
+    drive_hint_refresh();
     drive_start_button.store(value == kDriveStartButton);
     break;
   default:
@@ -3341,6 +3401,17 @@ static void action_push_assist() {
   nav_home();
 }
 
+// Base poses (the Lift Drive base): the same grid refilled with pose tiles. Deferred: this
+// runs inside the tile's own click, and the page rebuild deletes that tile.
+static void base_poses_open();
+static void action_base_poses() {
+  lv_async_call([](void *) { base_poses_open(); }, nullptr);
+}
+
+static void action_protobob(); // ProtoBOB, defined with its screen below
+static void protobob_tile_subtitle(lv_obj_t *tile);
+static void action_seat_while_driving(); // ProtoBOB's seat page while driving, same place
+static void seat_drive_tile_subtitle(lv_obj_t *tile);
 static void action_restart_hmi() {
   static espp::Logger action_logger({.tag = "actions", .level = espp::Logger::Verbosity::INFO});
   action_logger.warn("restart requested from the actions screen");
@@ -3353,7 +3424,10 @@ static void (*const kActionRun[])() = {
     action_self_test,   // ACTION_SELF_TEST
     action_seat_up,     // ACTION_SEAT_UP
     action_push_assist, // ACTION_PUSH_ASSIST
+    action_base_poses,  // ACTION_BASE_POSES
     fps_toggle,         // ACTION_FPS_COUNTER
+    action_protobob,    // ACTION_PROTOBOB
+    action_seat_while_driving, // ACTION_SEAT_WHILE_DRIVING
     action_restart_hmi, // ACTION_RESTART_HMI
 };
 static_assert(std::size(kActionRun) == ACTION_COUNT,
@@ -3379,7 +3453,10 @@ static constexpr ActionSpec kActionSpecs[] = {
 #undef ACTIONS_ROW
 };
 
-static lv_obj_t *action_buttons[ACTION_COUNT];
+// Tiles on the grid: the actions, or the Base poses page (status + 9 poses).
+static constexpr int kActionTilesMax = 16;
+static_assert(ACTION_COUNT <= kActionTilesMax, "raise kActionTilesMax");
+static lv_obj_t *action_buttons[kActionTilesMax];
 static int action_button_count; // buttons on screen; 0 while it is not up
 static int action_cursor;       // which button the joystick is on
 static int action_cols = 1;     // tiles per row, measured once they are laid out
@@ -3477,18 +3554,23 @@ static void action_key_cb(lv_event_t *e) {
 
 // Deleting a button takes its observers and events with it and drops it from
 // actions_group; the theme manager forgets it too.
+static bool base_poses_up = false; // the grid shows the Base poses page (base_poses_open)
+static void base_poses_forget();
+
 static void actions_clear() {
   for (int i = 0; i < action_button_count; i++) {
     lv_obj_delete(action_buttons[i]);
   }
   action_button_count = 0;
   action_cursor = 0;
+  base_poses_forget(); // its tiles were among those
 }
 
 // Builds the buttons and shows the screen. LVGL task (a hold gesture).
 static void actions_open() {
   actions_screen_ensure(); // built on demand: see "Screens built on demand"
   actions_clear();
+  base_poses_up = false; // the menu's Skunk Works row: the actions, not the poses
   for (int i = 0; i < ACTION_COUNT; i++) {
     const ActionSpec &spec = kActionSpecs[i];
     lv_obj_t *button = ui_SlotTile_create(ui_GenericActionsFlexPanel);
@@ -3510,6 +3592,12 @@ static void actions_open() {
                         reinterpret_cast<void *>(static_cast<intptr_t>(i)));
     // Only the button takes part in focus; see clear_click_focusable_recursive.
     clear_click_focusable_recursive(button);
+    if (i == ACTION_PROTOBOB) {
+      protobob_tile_subtitle(button); // says whether it is on
+    }
+    if (i == ACTION_SEAT_WHILE_DRIVING) {
+      seat_drive_tile_subtitle(button);
+    }
   }
   // Tiles per row: however many share the first tile's row once the flex
   // panel has wrapped them. Measured rather than assumed, so a SquareLine
@@ -3525,6 +3613,622 @@ static void actions_open() {
   }
   _ui_screen_change(&ui_SkunkWorksScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
                     &ui_SkunkWorksScreen_screen_init);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Base poses: HOLO / FWD / HOME / heights for the Lift Drive base (2026-12-02)
+//
+// Skunk Works' "Base poses" tile refills the same grid with a status tile and one tile per
+// pose; the menu's Skunk Works row brings the actions back. HOME is all six wheels down, the
+// chassis level, 3 in off the floor; 4 .. 9 in are ride heights. Hold-to-run: while a pose
+// tile is held -- a finger on it, or the stick button held with the cursor on it --
+// base_pose_poll_cb sends BasePoseCommand every kBasePoseResendMs; letting go sends NONE
+// (stop now), and the base stops on its own 300 ms after the last one. The base decides
+// everything: BaseStatus.allowed greys what it would refuse from where it is (a height never
+// goes straight to HOLO / FWD, nor back), and its reason shows on the status tile.
+// Spec: base_message.hpp, a local draft not yet in rammp-rtps. Built in code on this grid,
+// with no SquareLine change; a proper screen belongs in pace-hmi-gui.
+/////////////////////////////////////////////////////////////////////////////
+
+static constexpr uint32_t kBasePoseResendMs = 100;        // the spec: at least every 100 ms
+static constexpr int64_t kBaseStatusStaleUs = 1'000'000;  // BaseStatus comes every 200 ms
+
+struct BasePoseTile {
+  const char *title;
+  rammp::BasePose pose;
+  uint8_t height_in; // HOME / HEIGHT
+  uint16_t bit;      // BaseStatus.allowed
+};
+static const BasePoseTile kBasePoseTiles[] = {
+    {"HOLO", rammp::BasePose::HOLONOMIC, 0, rammp::kBaseAllowHolonomic},
+    {"FWD", rammp::BasePose::FORWARD, 0, rammp::kBaseAllowForward},
+    {"HOME", rammp::BasePose::HOME, 3, rammp::base_allow_height(3)},
+    {"4 in", rammp::BasePose::HEIGHT, 4, rammp::base_allow_height(4)},
+    {"5 in", rammp::BasePose::HEIGHT, 5, rammp::base_allow_height(5)},
+    {"6 in", rammp::BasePose::HEIGHT, 6, rammp::base_allow_height(6)},
+    {"7 in", rammp::BasePose::HEIGHT, 7, rammp::base_allow_height(7)},
+    {"8 in", rammp::BasePose::HEIGHT, 8, rammp::base_allow_height(8)},
+    {"9 in", rammp::BasePose::HEIGHT, 9, rammp::base_allow_height(9)},
+};
+static constexpr int kBasePoseTileCount = static_cast<int>(std::size(kBasePoseTiles));
+static_assert(kBasePoseTileCount + 1 <= kActionTilesMax, "raise kActionTilesMax");
+
+// The latest BaseStatus, handed from the RTPS task to the LVGL task under its own lock,
+// held only for the copy (an RTPS worker must never wait on lvgl_mutex: see motors_receive).
+static std::mutex base_status_rx_mutex;
+static rammp::BaseStatus base_status_rx;
+static bool base_status_rx_new = false;
+static int64_t base_status_rx_us = 0;
+
+static void base_status_receive(const rammp::BaseStatus &s) { // RTPS task
+  std::lock_guard<std::mutex> lock(base_status_rx_mutex);
+  base_status_rx = s;
+  base_status_rx_new = true;
+  base_status_rx_us = esp_timer_get_time();
+}
+
+// LVGL task from here on.
+static rammp::BaseStatus base_status;
+static int64_t base_status_us = 0; // 0 = never
+static lv_obj_t *base_status_tile = nullptr;
+static lv_obj_t *base_pose_buttons[kBasePoseTileCount];
+
+static void base_poses_forget() {
+  base_status_tile = nullptr;
+  std::fill(std::begin(base_pose_buttons), std::end(base_pose_buttons), nullptr);
+}
+
+static void base_pose_name(rammp::BasePose pose, uint8_t height_in, char *out, size_t size) {
+  switch (pose) {
+  case rammp::BasePose::HOLONOMIC: lv_snprintf(out, size, "HOLO"); return;
+  case rammp::BasePose::FORWARD: lv_snprintf(out, size, "FWD"); return;
+  case rammp::BasePose::HOME: lv_snprintf(out, size, "HOME"); return;
+  case rammp::BasePose::HEIGHT: lv_snprintf(out, size, "%u in", static_cast<unsigned>(height_in)); return;
+  default: lv_snprintf(out, size, "?"); return;
+  }
+}
+
+static void base_tile_text(lv_obj_t *tile, uint32_t child, const char *text) {
+  lv_obj_t *label = ui_comp_get_child(tile, child);
+  if (strcmp(lv_label_get_text(label), text) != 0) {
+    lv_label_set_text(label, text); // only on a change: a set redraws the tile
+  }
+}
+
+static bool base_status_fresh() {
+  return base_status_us != 0 && esp_timer_get_time() - base_status_us < kBaseStatusStaleUs;
+}
+
+// The tiles from the latest BaseStatus: greyed unless the base would take that press now
+// (and the MIB is idle: seat_ready), "here" on the pose it is at, progress on the target.
+static void base_poses_refresh() {
+  if (!base_poses_up || base_status_tile == nullptr) {
+    return;
+  }
+  const bool fresh = base_status_fresh();
+  const rammp::BaseStatus &st = base_status;
+  char title[48];
+  char sub[112];
+  char where[24];
+  char target[24];
+  base_pose_name(st.target, st.target_height_in, target, sizeof(target));
+  if (!fresh) {
+    lv_snprintf(title, sizeof(title), "Base: no status");
+    lv_snprintf(sub, sizeof(sub), "Nothing from the base (link, or base firmware)");
+  } else {
+    if (st.pose != rammp::BasePose::NONE) {
+      base_pose_name(st.pose, st.height_in, where, sizeof(where));
+    } else if (st.height_in != 0) {
+      lv_snprintf(where, sizeof(where), "level, ~%u in", static_cast<unsigned>(st.height_in));
+    } else {
+      lv_snprintf(where, sizeof(where), "between poses");
+    }
+    lv_snprintf(title, sizeof(title), "Base: %s", where);
+    switch (st.move) {
+    case rammp::BaseMoveState::MOVING:
+      lv_snprintf(sub, sizeof(sub), "Moving to %s, %u%%", target, static_cast<unsigned>(st.progress_pct));
+      break;
+    case rammp::BaseMoveState::REACHED:
+      lv_snprintf(sub, sizeof(sub), "Reached %s", target);
+      break;
+    case rammp::BaseMoveState::REFUSED:
+      lv_snprintf(sub, sizeof(sub), "%s refused: %s", target, st.reason.c_str());
+      break;
+    case rammp::BaseMoveState::STOPPED:
+      lv_snprintf(sub, sizeof(sub), "%s stopped: %s", target, st.reason.c_str());
+      break;
+    default:
+      lv_snprintf(sub, sizeof(sub), "%s",
+                  seat_ready() ? "Hold a tile to move; let go to stop"
+                               : "Stop driving first (the base must be idle)");
+      break;
+    }
+  }
+  base_tile_text(base_status_tile, UI_COMP_SLOTTILE_SLOTBOX_SLOTTITLE, title);
+  base_tile_text(base_status_tile, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE, sub);
+  const bool idle = seat_ready();
+  for (int i = 0; i < kBasePoseTileCount; i++) {
+    lv_obj_t *button = base_pose_buttons[i];
+    if (button == nullptr) {
+      continue;
+    }
+    const BasePoseTile &t = kBasePoseTiles[i];
+    // A held tile stays live: the base's "allowed" follows where it is, and part way through
+    // a move that can leave out the very pose it is going to.
+    const bool held = lv_obj_has_state(button, LV_STATE_PRESSED);
+    const bool allowed = fresh && idle && (st.allowed & t.bit) != 0;
+    lv_obj_set_state(button, kActionUnavailable, !allowed && !held);
+    const bool here = fresh && st.pose == t.pose &&
+                      (t.height_in == 0 || st.height_in == t.height_in);
+    const bool going = fresh && st.move == rammp::BaseMoveState::MOVING && st.target == t.pose &&
+                       (t.height_in == 0 || st.target_height_in == t.height_in);
+    char tile_sub[24] = "";
+    if (going) {
+      lv_snprintf(tile_sub, sizeof(tile_sub), "moving %u%%", static_cast<unsigned>(st.progress_pct));
+    } else if (here) {
+      lv_snprintf(tile_sub, sizeof(tile_sub), "here");
+    }
+    base_tile_text(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE, tile_sub);
+  }
+}
+
+// A tap, or the stick button, on a pose tile: the hold is what moves (base_pose_poll_cb),
+// so a click only says no when the tile is greyed.
+static void base_pose_click_cb(lv_event_t *e) {
+  if (lv_obj_has_state(lv_event_get_target_obj(e), kActionUnavailable)) {
+    refusal_feedback();
+  }
+}
+
+static lv_obj_t *base_tile_add(const char *title) {
+  lv_obj_t *button = ui_SlotTile_create(ui_GenericActionsFlexPanel);
+  action_buttons[action_button_count++] = button;
+  lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTTITLE), title);
+  lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE), "");
+  nav_focus_ring(button);
+  lv_obj_set_style_opa(button, LV_OPA_40, kActionUnavailableStyle);
+  lv_group_add_obj(actions_group, button);
+  lv_obj_add_event_cb(button, action_key_cb, LV_EVENT_KEY, nullptr);
+  clear_click_focusable_recursive(button);
+  return button;
+}
+
+// Builds the Base poses page on the Skunk Works grid. LVGL task (lv_async_call).
+static void base_poses_open() {
+  actions_screen_ensure();
+  actions_clear();
+  base_poses_up = true;
+  base_status_tile = base_tile_add("Base");
+  for (int i = 0; i < kBasePoseTileCount; i++) {
+    lv_obj_t *button = base_tile_add(kBasePoseTiles[i].title);
+    lv_obj_add_event_cb(button, base_pose_click_cb, LV_EVENT_CLICKED, nullptr);
+    base_pose_buttons[i] = button;
+  }
+  action_cols = 1; // as actions_open: measured once laid out
+  lv_obj_update_layout(ui_GenericActionsFlexPanel);
+  const int32_t first_y = lv_obj_get_y(action_buttons[0]);
+  action_cols = 0;
+  for (int i = 0; i < action_button_count && lv_obj_get_y(action_buttons[i]) == first_y; i++) {
+    action_cols++;
+  }
+  base_poses_refresh();
+  if (lv_screen_active() != ui_SkunkWorksScreen) {
+    _ui_screen_change(&ui_SkunkWorksScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
+                      &ui_SkunkWorksScreen_screen_init);
+  } else {
+    action_focus(1); // already up (from its own tile): the cursor on HOLO
+  }
+}
+
+// LVGL task, every kBasePoseResendMs: takes the latest BaseStatus, refreshes the tiles,
+// and sends the pose of the tile held -- or one NONE when the hold ends.
+static void base_pose_poll_cb(lv_timer_t *) {
+  static int held = -1; // the tile being held; -1 = none
+  static uint8_t seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(base_status_rx_mutex);
+    if (base_status_rx_new) {
+      base_status = base_status_rx;
+      base_status_us = base_status_rx_us;
+      base_status_rx_new = false;
+    }
+  }
+  base_poses_refresh();
+  int now_held = -1;
+  if (base_poses_up && lv_screen_active() == ui_SkunkWorksScreen && nav_menu_open == nullptr) {
+    for (int i = 0; i < kBasePoseTileCount && now_held < 0; i++) {
+      lv_obj_t *button = base_pose_buttons[i];
+      if (button == nullptr) {
+        continue;
+      }
+      const bool pressed = lv_obj_has_state(button, LV_STATE_PRESSED) ||
+                           (joy_button_held() && lv_group_get_focused(actions_group) == button);
+      // A new hold needs a live tile; one already going keeps going while held.
+      if (pressed && (i == held || !lv_obj_has_state(button, kActionUnavailable))) {
+        now_held = i;
+      }
+    }
+  }
+  if (now_held >= 0) {
+    if (now_held != held) {
+      seq++; // a new press: the base starts a move only on a new seq
+    }
+    const BasePoseTile &t = kBasePoseTiles[now_held];
+    rtps_comms_publish_base_pose(t.pose, t.height_in, seq);
+  } else if (held >= 0) {
+    rtps_comms_publish_base_pose(rammp::BasePose::NONE, 0, seq); // let go: stop now
+  }
+  held = now_held;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// ProtoBOB: the test drive screen for the Lift Drive base and the STEM seat (2026-12-03)
+//
+// Skunk Works' "ProtoBOB" tile switches it in (kept in protobob.txt across restarts; only
+// while locked). With it on, the chair has three states instead of two:
+//
+//   Locked   the Locked screen; the brakes are on. The unlock hold sends BaseCommand
+//            RELEASE_BRAKES (protobob_release) instead of asking to drive.
+//   Active   BaseStatus.brakes RELEASED: the ProtoBOB screen. The stick sends centred; the
+//            base poses and the seat / swivel moves work (press and hold to confirm, then
+//            they run on their own: protobob.cpp).
+//   Driving  Drive confirmed and the MIB ENABLED: the stick drives, on either page; the seat
+//            moves too if Skunk Works > Seat while driving is on (seatdrive.txt, default on).
+//
+// DISABLE / BRAKE, the stick's top button and the burger key all send ENGAGE_BRAKES (and a
+// DriveCommand DISABLE): back to Locked once the base reports the brakes on. The screens
+// follow the base, never the button: protobob_follow_state opens on RELEASED (or driving)
+// and locks on ENGAGED, whoever caused it. Spec: base_message.hpp Rev C.
+/////////////////////////////////////////////////////////////////////////////
+
+static constexpr char kProtoBobFile[] = "protobob.txt";
+static constexpr char kSeatDriveFile[] = "seatdrive.txt"; // "0" = off; anything else / none = on
+static bool seat_while_driving = true;
+static constexpr int kBaseCommandRepeats = 3;                     // one-shot, sent 3 x 100 ms
+static constexpr int64_t kProtoBobReleaseUs = 4'000'000;          // every drive switching on
+static constexpr int64_t kProtoBobBrakeConfirmUs = 1'000'000;     // then resend, and say so
+static constexpr int64_t kSeatStatusStaleUs = kBaseStatusStaleUs; // the same 200 ms stream
+
+// The latest SeatMoveStatus, handed over as BaseStatus is (base_status_receive).
+static std::mutex seat_status_rx_mutex;
+static rammp::SeatMoveStatus seat_status_rx;
+static bool seat_status_rx_new = false;
+static int64_t seat_status_rx_us = 0;
+static void seat_move_status_receive(const rammp::SeatMoveStatus &s) { // RTPS task
+  std::lock_guard<std::mutex> lock(seat_status_rx_mutex);
+  seat_status_rx = s;
+  seat_status_rx_new = true;
+  seat_status_rx_us = esp_timer_get_time();
+}
+static rammp::SeatMoveStatus seat_status; // LVGL task
+static int64_t seat_status_us = 0;
+
+// BaseCommand: one-shot per seq, repeated by protobob_poll_cb for the best-effort link.
+static uint8_t base_command_seq = 0;
+static rammp::BaseAction base_command_action = rammp::BaseAction::NONE;
+static int base_command_left = 0;
+static void base_command_send() {
+  if (base_command_left > 0) {
+    base_command_left--;
+    rtps_comms_publish_base_command(base_command_action, base_command_seq);
+  }
+}
+static void base_command(rammp::BaseAction action) {
+  base_command_seq++;
+  base_command_action = action;
+  base_command_left = kBaseCommandRepeats;
+  base_command_send(); // the first one now
+}
+
+static int64_t protobob_release_until_us = 0; // asked to release, waiting for RELEASED
+static bool protobob_brake_asked = false;      // asked to brake, waiting for ENGAGED
+static bool protobob_brake_then_menu = false;  // ... by the burger key: the menu follows
+static int64_t protobob_brake_sent_us = 0;    // the first ask, for the "not confirmed" notice
+static int64_t protobob_brake_resent_us = 0;  // the latest
+
+static bool rtps_connected() {
+  return static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
+         RtpsLinkState::CONNECTED;
+}
+static rammp::MibSystemState mib_state() {
+  return static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
+}
+
+// The unlock hold may ask: a live link and base status, no e-stop, and the MIB either idle
+// or in the ERROR it reports while the brakes are on (the base's only ERROR). The base
+// decides the rest, and says why in MibStatus.error_message if it refuses.
+static bool protobob_ready() {
+  const auto state = mib_state();
+  return lv_subject_get_int(&estop_subject) == kEStopNone && rtps_connected() &&
+         (state == rammp::MibSystemState::IDLE || state == rammp::MibSystemState::ERROR) &&
+         base_status_fresh() && base_status.brakes != rammp::BaseBrakes::UNKNOWN;
+}
+
+static void protobob_release() {
+  if (!protobob_ready()) {
+    lock_visual_rest();
+    entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
+    refusal_feedback();
+    return;
+  }
+  // From here the stick drives only once it has been let go, as after any unlock.
+  stick_wait_centre.store(true);
+  lock_visual_wait();
+  base_command(rammp::BaseAction::RELEASE_BRAKES);
+  protobob_release_until_us = esp_timer_get_time() + kProtoBobReleaseUs;
+}
+
+static void protobob_brake(bool then_menu) {
+  protobob::release_all();
+  drive_wait_until_us = 0; // no ENABLE left waiting
+  drive_wait_warn_us = 0;
+  drive_ask(rammp::DriveRequest::DISABLE);
+  base_command(rammp::BaseAction::ENGAGE_BRAKES);
+  if (!protobob_brake_asked) {
+    protobob_brake_sent_us = esp_timer_get_time(); // a second press is still the same ask
+  }
+  protobob_brake_asked = true;
+  protobob_brake_then_menu = protobob_brake_then_menu || then_menu;
+  protobob_brake_resent_us = esp_timer_get_time();
+  haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
+}
+
+static void protobob_follow_state() {
+  const auto state = mib_state();
+  const bool driving = rtps_connected() && (state == rammp::MibSystemState::ENABLED ||
+                                            state == rammp::MibSystemState::SHARED);
+  const bool fresh = base_status_fresh();
+  const bool released = fresh && base_status.brakes == rammp::BaseBrakes::RELEASED;
+  const bool releasing = fresh && base_status.brakes == rammp::BaseBrakes::RELEASING;
+  const bool locked = lv_subject_get_int(&locked_subject) != 0;
+  if (driving) {
+    drive_wait_until_us = 0; // an ENABLE that was waiting has its answer
+    drive_wait_warn_us = 0;
+  }
+  if (locked && (released || driving)) {
+    // The brakes are off, asked or not: the HMI has to say so.
+    protobob_release_until_us = 0;
+    protobob_brake_asked = false;
+    protobob_brake_then_menu = false;
+    lock_open();
+    return;
+  }
+  // Brakes on (or a base that says nothing of them): Locked. Not on a stale status -- the
+  // link going is not the brakes going on, and the screen says "no status" instead.
+  if (!locked && fresh && !released && !releasing && !driving) {
+    const bool asked = protobob_brake_asked;
+    nav_menu_on_arrival = asked && protobob_brake_then_menu;
+    protobob_brake_asked = false;
+    protobob_brake_then_menu = false;
+    set_locked(true);
+    if (!asked) {
+      entry_refused_show(kRefusedDriveStopped, kDriveRefusedShowMs); // the base's own doing
+    }
+    return;
+  }
+  if (locked && lock_waiting && protobob_release_until_us != 0 &&
+      esp_timer_get_time() >= protobob_release_until_us) {
+    // Asked, and the brakes never came off: say so (MibStatus.error_message says why).
+    protobob_release_until_us = 0;
+    lock_visual_rest();
+    entry_refused_show(kRefusedDriveNotGranted, kDriveRefusedShowMs);
+    refusal_feedback();
+  }
+}
+
+// ENABLE on the ProtoBOB screen: the regular request, with its answer window.
+static void protobob_enable() {
+  if (!mcb_ready() || mib_state() != rammp::MibSystemState::IDLE) {
+    refusal_feedback();
+    return;
+  }
+  stick_wait_centre.store(true); // a stick already pushed does not drive until let go
+  drive_request_enter();
+}
+
+// DRIVING tapped: driving stops, the brakes stay off (Active).
+static void protobob_drive_off() {
+  drive_wait_until_us = 0;
+  drive_wait_warn_us = 0;
+  drive_ask(rammp::DriveRequest::DISABLE);
+}
+
+static void protobob_open() {
+  if (ui_ProtoBobScreen == nullptr) {
+    protobob::Hooks hooks;
+    hooks.enable = protobob_enable;
+    hooks.drive_off = protobob_drive_off;
+    hooks.brake = [] { protobob_brake(false); };
+    hooks.publish_base_pose = rtps_comms_publish_base_pose;
+    hooks.publish_seat_move = rtps_comms_publish_seat_move;
+    hooks.refused = refusal_feedback;
+    hooks.confirmed = [] { haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1); };
+    const protobob::Screen s = protobob::create(hooks);
+    ui_ProtoBobScreen = s.screen;
+    // The same shared readouts and chrome as the Drive screen's. The AT Dev look draws its
+    // own top line and status card (top_bar and band are nullptr): its clock binds here, and
+    // its link and state come in through protobob::Inputs.
+    bind_status_panel(s.band);
+    bind_rtps_label(s.top_bar);
+    bind_clock_label(s.top_bar);
+    if (s.clock != nullptr) {
+      lv_label_bind_text(s.clock, &clock_subject, nullptr);
+    }
+    nav_attach_chrome(s.key, s.overlay, s.band);
+    // as on the Drive screen: the key is all the stick can focus here, and a ring round it for
+    // as long as someone drives is noise
+    nav_ring_style(s.key, 0, 0);
+    lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, s.speed_value,
+                                nullptr);
+    bind_drive_profile_button(s.mode_buttons[0], &kProfileLow);  // Slow
+    bind_drive_profile_button(s.mode_buttons[1], &kProfileHigh); // Fast
+    // No ErrorBanner here: it would cover DISABLE / BRAKE. Causes show on the page.
+    lv_obj_add_event_cb(ui_ProtoBobScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
+  }
+  // Slow / Fast only (2026-12-04): a chair at NORMAL (the HMI's and the base's default) is asked
+  // for Slow, so one of the two reads lit. Nothing is moving yet: the request goes out as it is.
+  if (static_cast<rammp::DriveProfile>(lv_subject_get_int(&drive_profile_subject)) ==
+      rammp::DriveProfile::NORMAL) {
+    drive_profile_published.store(rammp::DriveProfile::LOW);
+    drive_publish();
+  }
+  if (lv_screen_active() != ui_ProtoBobScreen) {
+    lv_screen_load_anim(ui_ProtoBobScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
+                        false);
+  }
+}
+
+// Why moves cannot start, for the page (nullptr: nothing to say). LVGL task.
+static const char *protobob_blocked() {
+  static char text[96];
+  if (lv_subject_get_int(&estop_subject) != kEStopNone) {
+    return "E-stop engaged";
+  }
+  if (!rtps_connected()) {
+    return "No link to the base (RTPS)";
+  }
+  if (!base_status_fresh()) {
+    return "No status from the base";
+  }
+  switch (mib_state()) {
+  case rammp::MibSystemState::IDLE:
+  case rammp::MibSystemState::ENABLED:
+  case rammp::MibSystemState::SHARED:
+    return nullptr;
+  default:
+    break;
+  }
+  const char *why = lv_subject_get_string(&error_text_subject);
+  lv_snprintf(text, sizeof(text), "Base not ready: %s", why[0] != '\0' ? why : "see STATE");
+  return text;
+}
+
+// What has just gone wrong, for the page, above everything else. LVGL task.
+static const char *protobob_notice() {
+  static char text[112];
+  if (protobob_brake_asked &&
+      esp_timer_get_time() - protobob_brake_sent_us > kProtoBobBrakeConfirmUs) {
+    return "BRAKES NOT CONFIRMED by the base: still asking";
+  }
+  if (lv_subject_get_int(&entry_refused_subject) == kRefusedDriveNotGranted) {
+    const char *why = lv_subject_get_string(&error_text_subject);
+    lv_snprintf(text, sizeof(text), "Drive not granted%s%s", why[0] != '\0' ? ": " : "", why);
+    return text;
+  }
+  return nullptr;
+}
+
+// LVGL task, every protobob::kTickMs: the seat status in, the base command repeats out, and
+// with ProtoBOB on, the screens following the brakes and the screen's own refresh.
+static void protobob_poll_cb(lv_timer_t *) {
+  {
+    std::lock_guard<std::mutex> lock(seat_status_rx_mutex);
+    if (seat_status_rx_new) {
+      seat_status = seat_status_rx;
+      seat_status_us = seat_status_rx_us;
+      seat_status_rx_new = false;
+    }
+  }
+  base_command_send();
+  if (!protobob_on) {
+    return;
+  }
+  // An ENGAGE the base has not confirmed goes out again, every second, for as long as it takes.
+  const int64_t now = esp_timer_get_time();
+  if (protobob_brake_asked && now - protobob_brake_resent_us > kProtoBobBrakeConfirmUs) {
+    protobob_brake_resent_us = now;
+    base_command(rammp::BaseAction::ENGAGE_BRAKES);
+  }
+  protobob_follow_state();
+  nav_update_stick_gate();
+  if (ui_ProtoBobScreen == nullptr) {
+    return;
+  }
+  const auto state = mib_state();
+  const bool up = lv_screen_active() == ui_ProtoBobScreen && nav_menu_open == nullptr &&
+                  lv_subject_get_int(&locked_subject) == 0;
+  protobob::Inputs in;
+  in.linked = rtps_connected();
+  in.phase = rtps_connected() && (state == rammp::MibSystemState::ENABLED ||
+                                  state == rammp::MibSystemState::SHARED)
+                 ? protobob::Phase::Driving
+                 : protobob::Phase::Active;
+  in.blocked = protobob_blocked();
+  in.notice = protobob_notice();
+  in.can_move = up && in.blocked == nullptr && !protobob_brake_asked &&
+                state == rammp::MibSystemState::IDLE &&
+                base_status.brakes == rammp::BaseBrakes::RELEASED;
+  in.seat_while_driving = seat_while_driving;
+  in.can_seat = in.can_move || (seat_while_driving && in.phase == protobob::Phase::Driving && up &&
+                                in.blocked == nullptr && !protobob_brake_asked &&
+                                base_status.brakes == rammp::BaseBrakes::RELEASED);
+  in.stick_moved = stick_off_centre.load();
+  if (!in.can_move && in.blocked == nullptr && protobob_brake_asked) {
+    in.blocked = "Braking";
+  }
+  in.base_fresh = base_status_fresh();
+  in.base = &base_status;
+  in.seat_fresh = seat_status_us != 0 && now - seat_status_us < kSeatStatusStaleUs;
+  in.seat = &seat_status;
+  protobob::tick(in);
+}
+
+// The Skunk Works tile: on / off, only while locked (the screen in use does not change
+// under someone driving).
+static void protobob_tile_subtitle(lv_obj_t *tile) {
+  lv_label_set_text(ui_comp_get_child(tile, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE),
+                    protobob_on ? "ON: brakes, poses, seat on the drive screen"
+                                : "OFF: tap to use the test drive screen");
+}
+static void action_protobob() {
+  if (lv_subject_get_int(&locked_subject) == 0) {
+    refusal_feedback();
+    return;
+  }
+  protobob_on = !protobob_on;
+  storage_write(kProtoBobFile, protobob_on ? "1\n" : "0\n");
+  drive_hint_refresh();
+  for (int i = 0; i < action_button_count; i++) {
+    if (!base_poses_up && i == ACTION_PROTOBOB) {
+      protobob_tile_subtitle(action_buttons[i]);
+    }
+  }
+  static espp::Logger pb_logger({.tag = "protobob", .level = espp::Logger::Verbosity::INFO});
+  pb_logger.info("ProtoBOB {}", protobob_on ? "on" : "off");
+}
+
+static void protobob_load() {
+  std::ifstream in(storage_path(kProtoBobFile));
+  int v = 0;
+  protobob_on = (in >> v) && v == 1;
+  std::ifstream sd(storage_path(kSeatDriveFile));
+  int w = 1;
+  seat_while_driving = !((sd >> w) && w == 0); // on unless switched off
+}
+
+// Skunk Works > Seat while driving: on / off, only while locked, like ProtoBOB's own tile.
+// On: the ProtoBOB seat page works while driving (and a seat move going on when Drive starts
+// keeps going). Off: the seat moves only while not driving (the screen of 2026-12-03).
+static void seat_drive_tile_subtitle(lv_obj_t *tile) {
+  lv_label_set_text(ui_comp_get_child(tile, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE),
+                    seat_while_driving ? "ON: the seat moves while driving"
+                                       : "OFF: the seat moves only when not driving");
+}
+static void action_seat_while_driving() {
+  if (lv_subject_get_int(&locked_subject) == 0) {
+    refusal_feedback();
+    return;
+  }
+  seat_while_driving = !seat_while_driving;
+  storage_write(kSeatDriveFile, seat_while_driving ? "1\n" : "0\n");
+  for (int i = 0; i < action_button_count; i++) {
+    if (!base_poses_up && i == ACTION_SEAT_WHILE_DRIVING) {
+      seat_drive_tile_subtitle(action_buttons[i]);
+    }
+  }
+  static espp::Logger sd_logger({.tag = "protobob", .level = espp::Logger::Verbosity::INFO});
+  sd_logger.info("seat while driving {}", seat_while_driving ? "on" : "off");
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -3939,8 +4643,16 @@ static void nav_to_key() {
 // the next row must not also move the chair. The ADC task reads this and sends
 // the MCB a centred stick whenever it is false.
 static void nav_update_stick_gate() {
+  // ProtoBOB: its screen drives only once ENABLE has been granted (Active: the stick
+  // does nothing), on either page.
+  const auto mib = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
+  const bool protobob_drives = ui_ProtoBobScreen != nullptr &&
+                               lv_screen_active() == ui_ProtoBobScreen &&
+                               (mib == rammp::MibSystemState::ENABLED ||
+                                mib == rammp::MibSystemState::SHARED);
   stick_drives.store(lv_subject_get_int(&locked_subject) == 0 &&
-                     lv_screen_active() == ui_DriveScreen && nav_menu_open == nullptr);
+                     (lv_screen_active() == ui_DriveScreen || protobob_drives) &&
+                     nav_menu_open == nullptr);
   // The seat stick the same way, and only while the MIB would take manual seat
   // control (seat_ready: IDLE). Re-checked on every rtps_poll tick, so a MIB that
   // starts driving or faults cuts the seat stick within one tick.
@@ -4057,6 +4769,8 @@ static void nav_home() {
   if (lv_subject_get_int(&locked_subject) != 0) {
     _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
                       &ui_LockedScreen_screen_init);
+  } else if (protobob_on) {
+    protobob_open();
   } else {
     _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
                       &ui_DriveScreen_screen_init);
@@ -4086,6 +4800,8 @@ static void nav_go(NavDest dest) {
     if (lv_subject_get_int(&locked_subject) != 0) {
       _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
                         &ui_LockedScreen_screen_init);
+    } else if (protobob_on) {
+      protobob_open();
     } else {
       _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
                         &ui_DriveScreen_screen_init);
@@ -4188,6 +4904,13 @@ static void nav_key_cb(lv_event_t *e) {
     if (drive_exit_until_us == 0) {
       drive_exit_ask(true);
     }
+    return;
+  }
+  // ProtoBOB: the menu leads off this screen, and nothing may stay powered behind it --
+  // the brakes go on first, and the menu opens over the Locked screen once they are.
+  if (ui_ProtoBobScreen != nullptr && lv_screen_active() == ui_ProtoBobScreen &&
+      lv_subject_get_int(&locked_subject) == 0) {
+    protobob_brake(true);
     return;
   }
   // Push assist is the same: leaving its screen asks the MIB to end it, and the menu
@@ -4462,6 +5185,7 @@ static const char *active_screen_name() {
       {&ui_SkunkWorksScreen, "SkunkWorksScreen"},
       {&ui_DiagnosticsScreen, "DiagnosticsScreen"},
       {&ui_SeatControlScreen, "SeatControlScreen"},
+      {&ui_ProtoBobScreen, "ProtoBobScreen"},
   };
   const Named *const found = std::find_if(std::begin(kScreens), std::end(kScreens),
                                           [screen](const Named &e) { return *e.obj == screen; });
@@ -4638,6 +5362,7 @@ static void actions_screen_destroy_cb(void *) {
 
 static void actions_screen_unloaded_cb(lv_event_t *) {
   actions_clear();
+  base_poses_up = false;
   lv_async_call(actions_screen_destroy_cb, nullptr);
 }
 
@@ -4735,8 +5460,8 @@ static void diagnostics_screen_ensure() {
 //
 // Seat and Swivel on the seat screen open it, and
 // while it is up -- menu shut, MIB idle (nav_update_stick_gate) -- the ADC task
-// sends the stick on that one's own XYTwist topic, rammp/joystick/seat/xy_twist
-// or rammp/joystick/swivel/xy_twist, the way Drive sends it on
+// sends the stick on that one's own XYTwist topic, rt/rammp/joystick/seat/xy_twist
+// or rt/rammp/joystick/swivel/xy_twist, the way Drive sends it on
 // rt/rammp/joystick/xy_twist (which stays centred here). The bars show what is
 // sent. "<", or the stick button, goes back to the seat screen.
 /////////////////////////////////////////////////////////////////////////////
@@ -6320,6 +7045,10 @@ extern "C" void app_main(void) {
     lv_subject_init_int(&position, kValueUnknown);
   }
   lv_timer_create(motor_jog_poll_cb, kMotorJogResendMs, nullptr);
+  lv_timer_create(base_pose_poll_cb, kBasePoseResendMs, nullptr); // Base poses: hold-to-run
+  protobob_load(); // ProtoBOB on or off, as it was left
+  drive_hint_refresh();
+  lv_timer_create(protobob_poll_cb, protobob::kTickMs, nullptr); // ProtoBOB: moves, brakes
 
   // Initialised before the screen's warning panel ever binds to it.
   lv_subject_init_int(&setting_page_subject, SETTINGS_PAGE_UI);
@@ -6784,6 +7513,7 @@ extern "C" void app_main(void) {
       if (stick_x == 0.0f && stick_y == 0.0f) {
         stick_wait_centre.store(false);
       }
+      stick_off_centre.store(stick_x != 0.0f || stick_y != 0.0f || stick.z() != 0.0f);
       // PUSH_ASSIST ends on the input "Start driving" names: any stick movement out of
       // its dead zones (every axis reads exactly 0 inside them), or the button. The MIB
       // does not read the stick in push assist, so the HMI asks it to leave.
@@ -6892,6 +7622,8 @@ extern "C" void app_main(void) {
     }
   });
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
+  rtps_comms_on_base_status(base_status_receive); // the same, for the Base poses tiles
+  rtps_comms_on_seat_move_status(seat_move_status_receive); // ProtoBOB's seat page
   if (!rtps_comms_start()) {
     logger.warn("RTPS comms not started (Ethernet bring-up failed)");
   }

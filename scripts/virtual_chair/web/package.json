@@ -1,0 +1,13 @@
+{
+  "name": "virtual-chair-3d",
+  "private": true,
+  "type": "module",
+  "description": "Builds ../chair3d.html: the whole chair (Lift Drive base + STEM seat) in 3D, one offline page",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "three": "0.170.0"
+  }
+}

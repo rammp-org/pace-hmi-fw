@@ -1,4 +1,5 @@
-idf_component_register(SRC_DIRS "."
+# protobob_fonts: Plus Jakarta Sans for the ProtoBOB screen (protobob.cpp)
+idf_component_register(SRC_DIRS "." "protobob_fonts"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES adc button drv2605 file_system filters input_drivers joystick lvgl m5stack-tab5 ui esp_driver_ppa
                                      rtps cdr w5500 esp_eth esp_netif esp_event lwip esp_app_format

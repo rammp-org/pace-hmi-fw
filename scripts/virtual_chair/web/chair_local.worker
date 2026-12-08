@@ -1,0 +1,352 @@
+// The virtual chair inside virtual_joystick.html (no script): virtual_chair.py's Chair, ported
+// line for line for the virtual joystick (no RTPS, no real joystick), with the base linkages run
+// by base_sim.wasm -- the base firmware's own pose code (base_sim/base_rig.hpp), as base_sim.exe
+// runs it for the script. KEEP IN STEP WITH virtual_chair.py's Chair.
+//
+// Part of the virtual joystick's worker (vjoy.js puts this text in front of vjoy.worker).
+// makeLocalChair(baseWasmBytes) -> {onVjoy(body), tick(dt), snapshot()}; body / answers as the
+// script's POST /vjoy.
+
+// rammp-rtps (rammp_rtps.py) and base_message.hpp Rev C
+const MIB_INITIALIZING = 0, MIB_IDLE = 1, MIB_ENABLED = 2, MIB_ERROR = 3;
+const REQ_DISABLE = 0, REQ_ENABLE = 1;
+const REQ_NAMES = {0: 'DISABLE', 1: 'ENABLE', 2: 'AUTONOMOUS', 3: 'SHARED'};
+const PROFILE_NAMES = {0: 'LOW', 1: 'NORMAL', 2: 'HIGH'};
+const POSE_NONE = 0, POSE_HOLONOMIC = 1, POSE_FORWARD = 2, POSE_HOME = 3, POSE_HEIGHT = 4;
+const MODE_NONE = 0, MODE_HOLONOMIC = 1, MODE_FORWARD = 2;
+const MOVE_IDLE = 0, MOVE_MOVING = 1, MOVE_REACHED = 2, MOVE_REFUSED = 3, MOVE_STOPPED = 4;
+const MOVE_NAMES = ['IDLE', 'MOVING', 'REACHED', 'REFUSED', 'STOPPED'];
+const BRAKES_ENGAGED = 1, BRAKES_RELEASING = 2, BRAKES_RELEASED = 3;
+const BRAKE_NAMES = ['UNKNOWN', 'ENGAGED', 'RELEASING', 'RELEASED'];
+const ACTION_RELEASE = 1, ACTION_ENGAGE = 2;
+const SEAT_STOP = 0, SEAT_POINT = 1, SEAT_SWIVEL = 2;
+const SEAT_POSE_VALID = 1, SWIVEL_VALID = 2, SEAT_PRESENT = 4;
+
+// virtual_chair.py's constants (the base firmware's, 2026-12-04)
+const HOLO_CAPS = [0.15, 15.0], FWD_CAPS = [0.25, 20.0];
+const PROFILE_SCALE = {0: 0.5, 1: 0.75, 2: 1.0};
+const KEEPALIVE_S = 0.3, STICK_HOLD_S = 0.5, CENTRED = 0.05, REASON_HOLD_S = 10.0, RELEASE_S = 0.8;
+const SEAT_MM_S = 80.0, SWIVEL_DEG_S = 20.0, SWIVEL_LIMIT = 90.0;
+
+// the seat's route region (STEM_V3 operable_region.hpp kVisibility Rev E), M3 frame, mm
+const SEAT_REGION = [[-38.4, 368.3], [-39.0, 423.8], [-37.0, 427.2], [-35.0, 460.4], [-27.0, 494.2], [-13.0, 524.4], [1.8, 543.0], [25.8, 559.0], [51.7, 567.0], [86.4, 569.0], [97.8, 566.9], [101.0, 560.3], [106.6, 556.2], [152.8, 544.8], [190.3, 531.3], [220.4, 516.9], [243.2, 504.4], [246.9, 500.4], [268.9, 458.3], [285.0, 406.3], [287.0, 379.2], [289.0, 375.8], [287.0, 321.8], [279.7, 291.0], [247.2, 287.0], [208.5, 274.7], [178.1, 260.5], [140.1, 234.8], [109.2, 246.8], [88.2, 251.0], [51.8, 251.0], [39.1, 248.9], [5.5, 237.1], [-18.6, 246.8], [-23.0, 253.8], [-33.0, 307.8]];
+const SEAT_HOME_M3 = [66.0, 208.5];
+function seatPointOk(x, y) {
+  const px = x + SEAT_HOME_M3[0], py = y + SEAT_HOME_M3[1];
+  let inside = false;
+  for (let i = 0, j = SEAT_REGION.length - 1; i < SEAT_REGION.length; j = i++) {
+    const [ax, ay] = SEAT_REGION[i], [bx, by] = SEAT_REGION[j];
+    if ((ay > py) !== (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax) inside = !inside;
+  }
+  return inside;
+}
+
+function poseWire(name) { // [BasePose, height_in]
+  if (name === 'holo') return [POSE_HOLONOMIC, 0];
+  if (name === 'fwd') return [POSE_FORWARD, 0];
+  const inches = Number(name.slice(1));
+  return [inches === 3 ? POSE_HOME : POSE_HEIGHT, inches];
+}
+function poseFromWire(pose, h) {
+  if (pose === POSE_HOLONOMIC) return 'holo';
+  if (pose === POSE_FORWARD) return 'fwd';
+  if (pose === POSE_HOME) return 'h3';
+  if (pose === POSE_HEIGHT && h >= 3 && h <= 9) return 'h' + h;
+  return null;
+}
+
+// base_sim.wasm: the rig, ticked at 20 Hz by the chair
+async function makeBaseSim(bytes, note) {
+  let mem;
+  const wasi = {
+    clock_time_get(id, prec, out) {
+      new DataView(mem.buffer).setBigUint64(out, BigInt(Math.round(performance.now() * 1e6)), true);
+      return 0;
+    },
+    fd_write(fd, iovs, n, nw) {
+      const v = new DataView(mem.buffer); let t = 0;
+      for (let i = 0; i < n; i++) t += v.getUint32(iovs + 8 * i + 4, true);
+      v.setUint32(nw, t, true);
+      return 0;
+    },
+    fd_close: () => 0, fd_seek: () => 0, fd_fdstat_get: () => 0,
+    environ_sizes_get(a, b) { const v = new DataView(mem.buffer); v.setUint32(a, 0, true); v.setUint32(b, 0, true); return 0; },
+    environ_get: () => 0,
+    random_get(p, n) { crypto.getRandomValues(new Uint8Array(mem.buffer, p, n)); return 0; },
+    proc_exit(c) { throw new Error('base_sim exit ' + c); },
+  };
+  const {instance} = await WebAssembly.instantiate(bytes, {wasi_snapshot_preview1: wasi});
+  const e = instance.exports;
+  mem = e.memory;
+  e._initialize();
+  const dec = new TextDecoder(), enc = new TextEncoder();
+  const read = (n) => dec.decode(new Uint8Array(mem.buffer, e.bs_buf(), n));
+  const logs = () => { let n; while ((n = e.bs_log())) note('base: ' + read(n)); };
+  if (!e.bs_init()) { logs(); throw new Error('base_sim: HOME is not reachable'); }
+  logs();
+  let status = null, sentBlock = null, lastTick = 0, lastStatus = 0;
+  const sim = {
+    send(line) {
+      const b = enc.encode(line.slice(0, 4000));
+      const dst = new Uint8Array(mem.buffer, e.bs_buf(), b.length + 1);
+      dst.set(b); dst[b.length] = 0;
+      e.bs_cmd();
+      logs();
+    },
+    block(why) { if (why !== sentBlock) { sentBlock = why; sim.send(('block ' + why).trim()); } },
+    get: () => status,
+    tick() { // 20 Hz, the status every 100 ms (as base_sim.exe)
+      const now = performance.now();
+      if (now - lastTick >= 50) { lastTick = now; e.bs_tick(); logs(); }
+      if (!status || now - lastStatus >= 100) { lastStatus = now; status = JSON.parse(read(e.bs_status())); }
+    },
+  };
+  sim.tick();
+  return sim;
+}
+
+async function makeLocalChair(baseBytes) {
+  const t0 = performance.now();
+  const log = [];
+  const c = {
+    brakes: BRAKES_ENGAGED, releaseDone: 0, enabled: false, needCenter: false, profile: 1,
+    error: '', errorAt: 0, lastBaseCmdSeq: null,
+    stick: [0, 0, 0], button: 0, stickAt: 0, stickTimes: [],
+    world: [0, 0, 0], vel: [0, 0, 0],
+    poseTarget: 'h3',
+    seat: [54, 81.5], swivel: 0, seatKind: SEAT_POINT, seatMove: MOVE_IDLE, seatTarget: [54, 81.5], swivelTarget: 0, // seat at its HOME, M3 (120, 290)
+    seatReason: '', seatSeq: null, seatCmdAt: 0, seatMoving: false, seatStart: [0, 0, 0],
+    baseSeq: 0, seatStatusSeq: 0, hmiAt: 0,
+  };
+  const now = () => (performance.now() - t0) / 1000;
+  const note = (line) => { log.push([now().toFixed(1).padStart(7), line]); if (log.length > 40) log.shift(); };
+  const setError = (t) => { c.error = t; c.errorAt = now(); };
+  const ready = () => now() > 1.0;
+  const sim = await makeBaseSim(baseBytes, note);
+
+  const simStatus = () => sim.get();
+  const poseActive = () => !!(simStatus() && simStatus().active);
+  const poseBlocked = () => !ready() ? 'CAN bus not up'
+    : c.brakes !== BRAKES_RELEASED ? 'brakes engaged: Release brakes in the console'
+    : c.enabled ? 'drive mode is on: stop driving first' : '';
+  const atPose = () => { const s = simStatus(); return s ? s.at : 'h3'; };
+  const driveMode = () => { const a = atPose(); return a === 'holo' ? MODE_HOLONOMIC : a === 'fwd' ? MODE_FORWARD : MODE_NONE; };
+  const stopPose = (why) => sim.send('stop ' + why);
+  const stopSeat = (why) => {
+    if (c.seatMoving) { c.seatMoving = false; c.seatMove = MOVE_STOPPED; c.seatReason = why; }
+  };
+  const stopAll = (why) => { stopPose(why); stopSeat(why); c.vel = [0, 0, 0]; };
+
+  function onTwist(x, y, tw, buttons) {
+    const t = now();
+    c.stick = [x, y, tw]; c.button = buttons; c.stickAt = t; c.stickTimes.push(t);
+    if (c.stickTimes.length > 60) c.stickTimes.shift();
+    c.hmiAt = t;
+    if (poseActive() && Math.max(Math.abs(x), Math.abs(y), Math.abs(tw)) >= CENTRED) stopPose('stick moved');
+    if (c.enabled && c.needCenter && Math.max(Math.abs(x), Math.abs(y), Math.abs(tw)) < CENTRED) c.needCenter = false;
+  }
+  function onDriveCommand(request, profile, pushAssist) {
+    c.hmiAt = now();
+    c.profile = profile;
+    const name = REQ_NAMES[request] || String(request);
+    // every request stops a pose move; a seat move all but ENABLE (base Rev L)
+    stopPose(request === REQ_DISABLE ? 'DISABLE' : 'drive requested');
+    if (c.seatMoving && !(request === REQ_ENABLE && !pushAssist)) stopSeat(request === REQ_DISABLE ? 'DISABLE' : 'DRIVE REQUESTED');
+    if (request === REQ_DISABLE) {
+      if (c.enabled) note('DriveCommand DISABLE: driving off (brakes stay as they are)');
+      c.enabled = false; c.vel = [0, 0, 0];
+      return;
+    }
+    if (request !== REQ_ENABLE || pushAssist) {
+      c.enabled = false;
+      setError(name.toLowerCase() + ' is not available on this base');
+      note('DriveCommand ' + name + ' refused: ' + c.error);
+      return;
+    }
+    if (c.enabled) return;
+    if (!ready()) setError('base not ready (CAN bus)');
+    else if (c.brakes !== BRAKES_RELEASED) setError('brakes engaged: Release brakes first');
+    else if (driveMode() === MODE_NONE) setError('not in a driving pose: use HOLO or FWD, then ENABLE');
+    else {
+      c.enabled = true; c.needCenter = true; c.error = '';
+      note('DriveCommand ENABLE: driving ' + (driveMode() === MODE_HOLONOMIC ? 'holonomic' : 'forward') +
+           ' (' + (PROFILE_NAMES[profile] || profile) + ')');
+      return;
+    }
+    note('DriveCommand ENABLE refused: ' + c.error);
+  }
+  function onBaseCommand(action, seq) {
+    c.hmiAt = now();
+    if (seq === c.lastBaseCmdSeq) return; // a repeat of the same press (sent 3 times)
+    c.lastBaseCmdSeq = seq;
+    if (action === ACTION_ENGAGE) {
+      stopAll('brakes engaged');
+      c.enabled = false; c.brakes = BRAKES_ENGAGED;
+      note('BaseCommand ENGAGE_BRAKES: everything stopped, brakes ON');
+    } else if (action === ACTION_RELEASE) {
+      if (!ready()) { setError('base not ready (CAN bus)'); note('BaseCommand RELEASE_BRAKES refused: ' + c.error); }
+      else if (c.brakes === BRAKES_ENGAGED) {
+        c.brakes = BRAKES_RELEASING; c.releaseDone = now() + RELEASE_S;
+        note('BaseCommand RELEASE_BRAKES: every drive switching on');
+      }
+    }
+  }
+  function onPoseCommand(pose, h, seq) {
+    c.hmiAt = now();
+    const target = poseFromWire(pose, h);
+    sim.block(poseBlocked());
+    sim.send('pose ' + (target || 'none') + ' ' + (seq & 0xFF));
+    if (target) c.poseTarget = target;
+  }
+  function onSeatCommand(kind, seq, xmm, ymm, swddeg) {
+    const t = now();
+    c.hmiAt = t;
+    if (kind === SEAT_STOP) {
+      if (c.seatMoving) { stopSeat('released'); note('SeatMoveCommand STOP: seat stopped (GO let go)'); }
+      return;
+    }
+    if (seq === c.seatSeq && (c.seatMoving || c.seatMove === MOVE_REACHED || c.seatMove === MOVE_REFUSED)) {
+      c.seatCmdAt = t;
+      return;
+    }
+    c.seatSeq = seq; c.seatCmdAt = t; c.seatKind = kind;
+    const what = kind === SEAT_POINT ? 'seat' : 'swivel';
+    let why = '';
+    if (c.brakes !== BRAKES_RELEASED) why = 'BRAKES ON';
+    else if (kind === SEAT_POINT && !seatPointOk(xmm, ymm)) why = "OUTSIDE THE SEAT'S RANGE"; // driving is fine (base Rev L)
+    else if (kind === SEAT_SWIVEL && Math.abs(swddeg) > SWIVEL_LIMIT * 10) why = 'PAST THE SWIVEL LIMIT';
+    if (kind === SEAT_POINT) c.seatTarget = [xmm, ymm]; else c.swivelTarget = swddeg / 10;
+    if (why) { c.seatMove = MOVE_REFUSED; c.seatReason = why; note('SeatMoveCommand ' + what + ' refused: ' + why); return; }
+    c.seatStart = [c.seat[0], c.seat[1], c.swivel];
+    c.seatMoving = true; c.seatMove = MOVE_MOVING; c.seatReason = '';
+    note('SeatMoveCommand ' + what + ' to ' + (kind === SEAT_POINT ? '(' + xmm + ', ' + ymm + ') mm'
+         : Math.abs(swddeg / 10).toFixed(0) + ' deg ' + (swddeg > 0 ? 'L' : swddeg < 0 ? 'R' : '')) + ': moving (resent while it runs)');
+  }
+
+  function tick(dt) {
+    const t = now();
+    if (c.brakes === BRAKES_RELEASING && t >= c.releaseDone) { c.brakes = BRAKES_RELEASED; note('brakes OFF: every drive holding'); }
+    if (c.error && t - c.errorAt > REASON_HOLD_S) c.error = '';
+    sim.block(poseBlocked());
+    sim.tick();
+    // drive
+    let vx = 0, vy = 0, wz = 0;
+    const mode = driveMode();
+    if (c.enabled && mode === MODE_NONE) c.enabled = false;
+    if (c.enabled && t - c.stickAt < STICK_HOLD_S && !c.needCenter) {
+      let [x, y, tw] = c.stick.map((v) => Math.max(-1, Math.min(1, v)));
+      const r = Math.hypot(x, y);
+      if (r > 1) { x /= r; y /= r; }
+      let [vCap, wCap] = mode === MODE_HOLONOMIC ? HOLO_CAPS : FWD_CAPS;
+      const scale = PROFILE_SCALE[c.profile] ?? 0.75;
+      vCap *= scale; wCap = wCap * scale * Math.PI / 180;
+      if (mode === MODE_HOLONOMIC) { vx = y * vCap; vy = -x * vCap; wz = -tw * wCap; }
+      else { vx = y * vCap; wz = -Math.max(-1, Math.min(1, x + tw)) * wCap; }
+    }
+    const k = Math.min(1, dt / 0.25);
+    c.vel = [c.vel[0] + (vx - c.vel[0]) * k, c.vel[1] + (vy - c.vel[1]) * k, c.vel[2] + (wz - c.vel[2]) * k];
+    const cs = Math.cos(c.world[2]), sn = Math.sin(c.world[2]);
+    c.world[0] += (c.vel[0] * cs - c.vel[1] * sn) * dt;
+    c.world[1] += (c.vel[0] * sn + c.vel[1] * cs) * dt;
+    c.world[2] += c.vel[2] * dt;
+    // seat
+    if (c.seatMoving) {
+      if (t - c.seatCmdAt > KEEPALIVE_S) {
+        stopSeat('no command for 300 ms');
+        note('seat move stopped: no command for 300 ms (released, or the link)');
+      } else if (c.seatKind === SEAT_POINT) {
+        const dx = c.seatTarget[0] - c.seat[0], dy = c.seatTarget[1] - c.seat[1], d = Math.hypot(dx, dy), step = SEAT_MM_S * dt;
+        if (d <= step) { c.seat = [...c.seatTarget]; c.seatMoving = false; c.seatMove = MOVE_REACHED; note('seat reached its target'); }
+        else { c.seat[0] += dx / d * step; c.seat[1] += dy / d * step; }
+      } else {
+        const d = c.swivelTarget - c.swivel, step = SWIVEL_DEG_S * dt;
+        if (Math.abs(d) <= step) { c.swivel = c.swivelTarget; c.seatMoving = false; c.seatMove = MOVE_REACHED; note('swivel reached its target'); }
+        else c.swivel += Math.sign(d) * step;
+      }
+    }
+  }
+
+  function seatProgress() {
+    if (c.seatMove === MOVE_REACHED) return 100;
+    let total, left;
+    if (c.seatKind === SEAT_POINT) {
+      total = Math.hypot(c.seatTarget[0] - c.seatStart[0], c.seatTarget[1] - c.seatStart[1]);
+      left = Math.hypot(c.seatTarget[0] - c.seat[0], c.seatTarget[1] - c.seat[1]);
+    } else {
+      total = Math.abs(c.swivelTarget - c.seatStart[2]);
+      left = Math.abs(c.swivelTarget - c.swivel);
+    }
+    return total > 1e-6 ? Math.round(100 * (1 - left / total)) : 100;
+  }
+  function mibFields() {
+    let state, text;
+    if (!ready()) { state = MIB_INITIALIZING; text = ''; }
+    else if (c.enabled) { state = MIB_ENABLED; text = driveMode() === MODE_HOLONOMIC ? 'Holonomic' : 'Forward drive'; }
+    else if (c.brakes !== BRAKES_RELEASED) { state = MIB_ERROR; text = 'BRAKES ON'; }
+    else { state = MIB_IDLE; text = ''; }
+    let reason = c.error;
+    if (!reason && state === MIB_ERROR) reason = 'brakes engaged: hold the stick forward (ProtoBOB) or Release brakes in the console';
+    return {state, profile: c.profile, speed: Math.hypot(c.vel[0], c.vel[1]), status_text: text,
+            error_message: reason || 'No error', error_footer: reason ? 'Fix it, then enable driving again' : ''};
+  }
+  function baseFields() { // MSG_BASE_STATUS order
+    const s = simStatus() || {};
+    const at = s.at;
+    const [pose] = at ? poseWire(at) : [POSE_NONE];
+    const [tpose, th] = poseWire(s.target || c.poseTarget);
+    const move = s.move ?? MOVE_IDLE;
+    c.baseSeq = (c.baseSeq + 1) & 0xFF;
+    return [pose, driveMode(), move, tpose, tpose === POSE_HOME || tpose === POSE_HEIGHT ? th : 0,
+            s.pct || 0, s.height || 0, s.allowed || 0, c.baseSeq,
+            move === MOVE_REFUSED || move === MOVE_STOPPED ? (s.reason || '') : '', c.brakes];
+  }
+  function seatFields() { // MSG_SEAT_MOVE_STATUS order
+    c.seatStatusSeq = (c.seatStatusSeq + 1) & 0xFF;
+    return [SEAT_PRESENT | SEAT_POSE_VALID | SWIVEL_VALID, c.seatKind, c.seatMove,
+            c.seatMove === MOVE_MOVING || c.seatMove === MOVE_REACHED ? seatProgress() : 0,
+            Math.round(c.seat[0]), Math.round(c.seat[1]), Math.round(c.swivel * 10),
+            Math.round(c.seatTarget[0]), Math.round(c.seatTarget[1]), Math.round(c.swivelTarget * 10), c.seatStatusSeq,
+            c.seatMove === MOVE_REFUSED || c.seatMove === MOVE_STOPPED ? c.seatReason : ''];
+  }
+  function onVjoy(body) {
+    for (const m of body.msgs || []) {
+      const kind = m[0];
+      if (kind === 'drive') onDriveCommand(Number(m[1]), Number(m[2]), !!m[3]);
+      else if (kind === 'base') onBaseCommand(Number(m[1]), Number(m[2]));
+      else if (kind === 'pose') onPoseCommand(Number(m[1]), Number(m[2]), Number(m[3]));
+      else if (kind === 'seat') onSeatCommand(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+    }
+    const [x, y, tw, b] = (body.stick || [0, 0, 0, 0]);
+    onTwist(Number(x), Number(y), Number(tw), Number(b));
+    return {mib: mibFields(), base: baseFields(), seat: seatFields()};
+  }
+  function snapshot() {
+    const t = now();
+    const s = simStatus() || {};
+    const at = s.at;
+    return {
+      t: Math.round(t * 1000) / 1000,
+      hmi: {heard: t - c.hmiAt < 2, ip: 'this page', rate: c.stickTimes.filter((x) => t - x < 2).length / 2},
+      source: 'virtual',
+      stick: t - c.stickAt < 1 ? c.stick.map((v) => Math.round(v * 1000) / 1000) : [0, 0, 0],
+      button: c.button,
+      brakes: BRAKE_NAMES[c.brakes],
+      mib: !ready() ? 'INITIALIZING' : c.enabled ? 'ENABLED' : c.brakes !== BRAKES_RELEASED ? 'ERROR' : 'IDLE',
+      enabled: c.enabled,
+      stick_waits: c.enabled && c.needCenter,
+      mode: ['NONE', 'HOLONOMIC', 'FORWARD'][driveMode()],
+      profile: PROFILE_NAMES[c.profile] || String(c.profile),
+      speed: Math.round(Math.hypot(c.vel[0], c.vel[1]) * 1000) / 1000,
+      world: [c.world[0], c.world[1], c.world[2]],
+      base: {pose: s.pose || null, at, from: at || 'h3', to: at || 'h3', frac: 1,
+             move: MOVE_NAMES[s.move ?? MOVE_IDLE], target: s.target || c.poseTarget,
+             reason: s.reason || '', pct: s.pct || 0, sim: true},
+      seat: {x: Math.round(c.seat[0] * 10) / 10, y: Math.round(c.seat[1] * 10) / 10, sw: Math.round(c.swivel * 100) / 100,
+             move: MOVE_NAMES[c.seatMove], kind: c.seatKind === SEAT_SWIVEL ? 'SWIVEL' : 'POINT',
+             pct: c.seatMove === MOVE_MOVING || c.seatMove === MOVE_REACHED ? seatProgress() : 0, reason: c.seatReason},
+      reason: c.error,
+      log: log.slice(-14),
+    };
+  }
+  return {onVjoy, tick, snapshot};
+}

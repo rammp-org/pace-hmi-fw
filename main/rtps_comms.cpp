@@ -79,11 +79,16 @@ Publisher<rammp::MotorJog> motor_jog_pub;
 Publisher<rammp::SelfTestReport> report_pub;
 Publisher<rammp::XYTwist> seat_stick_pub;   // SeatControlScreen, Seat; may be null
 Publisher<rammp::XYTwist> swivel_stick_pub; // SeatControlScreen, Swivel; may be null
+Publisher<rammp::BasePoseCommand> base_pose_pub; // Base poses tiles; may be null
+Publisher<rammp::BaseCommand> base_command_pub;      // ProtoBOB brakes; may be null
+Publisher<rammp::SeatMoveCommand> seat_move_pub;     // ProtoBOB seat page; may be null
 
 std::function<void(float)> brightness_handler;
 std::function<void(const rammp::MibStatus &)> mib_status_handler;
 std::function<void(const rammp::Diagnostics &)> diagnostics_handler;
 std::function<void(const rammp::Motors &)> motors_handler;
+std::function<void(const rammp::BaseStatus &)> base_status_handler;
+std::function<void(const rammp::SeatMoveStatus &)> seat_move_status_handler;
 std::function<void(uint8_t)> selftest_run_handler;
 std::function<void(uint16_t, int)> selftest_pong_handler;
 
@@ -358,6 +363,20 @@ bool initialize_ethernet() {
 ///////////////////////////////////////////////////////////////////////////////
 // RTPS
 
+// MIB -> HMI: the Lift Drive base's pose state, every 200 ms.
+void on_base_status(const rammp::BaseStatus &s) {
+  if (base_status_handler) {
+    base_status_handler(s);
+  }
+}
+
+// MIB -> HMI: the seat and swivel (ProtoBOB), every 200 ms.
+void on_seat_move_status(const rammp::SeatMoveStatus &s) {
+  if (seat_move_status_handler) {
+    seat_move_status_handler(s);
+  }
+}
+
 bool start_participant() {
   // the W5500's per-frame SPI bounce buffer comes from this pool, unchecked
   logger.info("DMA-capable heap: {} free", heap_caps_get_free_size(MALLOC_CAP_DMA));
@@ -388,7 +407,8 @@ bool start_participant() {
     return false;
   }
 
-  // 9 writers + 6 readers, plus SPDP's pair: the budget set in sdkconfig.defaults
+  // 9 writers + 6 readers here, the base pose pair and ProtoBOB's three below, plus SPDP's
+  // pair: the budget set in sdkconfig.defaults
   counter_pub = make_publisher(rammp::kHmiCounter);
   joystick_pub = make_publisher(rammp::kJoystickXYTwist);
   seat_pub = make_publisher(rammp::kJoystickSeatCommand);
@@ -408,6 +428,17 @@ bool start_participant() {
   // pool, logged by make_publisher) only SeatControlScreen goes quiet.
   seat_stick_pub = make_publisher(rammp::kJoystickSeatXYTwist);
   swivel_stick_pub = make_publisher(rammp::kJoystickSwivelXYTwist);
+  // The base poses the same way: without them only the Base poses tiles go quiet.
+  base_pose_pub = make_publisher(rammp::kJoystickBasePoseCommand);
+  if (!subscribe(rammp::kMibBaseStatus, on_base_status)) {
+    logger.warn("no BaseStatus reader: the Base poses tiles stay greyed");
+  }
+  // ProtoBOB (Rev C): without these only the ProtoBOB screen's brakes and seat page go quiet.
+  base_command_pub = make_publisher(rammp::kJoystickBaseCommand);
+  seat_move_pub = make_publisher(rammp::kJoystickSeatMoveCommand);
+  if (!subscribe(rammp::kMibSeatMoveStatus, on_seat_move_status)) {
+    logger.warn("no SeatMoveStatus reader: the ProtoBOB seat page stays greyed");
+  }
   endpoints_ready = true;
   logger.info("RTPS up on {}", ip_address);
 
@@ -442,6 +473,12 @@ void rtps_comms_on_diagnostics(std::function<void(const rammp::Diagnostics &)> h
 }
 void rtps_comms_on_motors(std::function<void(const rammp::Motors &)> handler) {
   motors_handler = std::move(handler);
+}
+void rtps_comms_on_base_status(std::function<void(const rammp::BaseStatus &)> handler) {
+  base_status_handler = std::move(handler);
+}
+void rtps_comms_on_seat_move_status(std::function<void(const rammp::SeatMoveStatus &)> handler) {
+  seat_move_status_handler = std::move(handler);
 }
 void rtps_comms_on_selftest_run(std::function<void(uint8_t)> handler) {
   selftest_run_handler = std::move(handler);
@@ -505,6 +542,27 @@ bool rtps_comms_publish_motor_jog(uint8_t axis_id, int8_t direction) {
     return false;
   }
   return publish(motor_jog_pub, rammp::MotorJog{axis_id, direction});
+}
+
+bool rtps_comms_publish_base_pose(rammp::BasePose pose, uint8_t height_in, uint8_t seq) {
+  if (hmi_estop.is_active()) {
+    return false; // the base stops 300 ms after the last one anyway
+  }
+  return publish(base_pose_pub, rammp::BasePoseCommand{pose, height_in, seq});
+}
+
+bool rtps_comms_publish_base_command(rammp::BaseAction action, uint8_t seq) {
+  if (hmi_estop.is_active() && action != rammp::BaseAction::ENGAGE_BRAKES) {
+    return false; // nothing but a stop while the e-stop is set
+  }
+  return publish(base_command_pub, rammp::BaseCommand{action, seq});
+}
+
+bool rtps_comms_publish_seat_move(const rammp::SeatMoveCommand &cmd) {
+  if (hmi_estop.is_active() && cmd.kind != rammp::SeatMoveKind::STOP) {
+    return false; // the seat stops 300 ms after the last one anyway
+  }
+  return publish(seat_move_pub, cmd);
 }
 
 bool rtps_comms_publish_selftest_ping(uint16_t seq) {

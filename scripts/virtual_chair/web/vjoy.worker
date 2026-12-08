@@ -1,0 +1,162 @@
+// The virtual joystick's own thread (a Web Worker): the joystick's screens (hmi_screen.wasm),
+// their time, their link to the chair and their drawing, so none of it waits on the 3D view's
+// frames -- the real joystick does not either. The page sends the stick, the top button and
+// touches; this sends back what the page shows beside the screen.
+//
+// The chair is in this thread too (virtual_joystick.html, no script): chair_local.worker, put in
+// front of this text, with the base firmware's pose code (base_sim.wasm). The link is then a
+// function call, and this sends the 3D its frames.
+//
+// From the page: {init, canvas (OffscreenCanvas), hmiWasm, baseWasm}, {active, on},
+//                {stick, x, y, tw, btn}, {touch, x, y, down}, {seatDrive}
+// To the page:   {ready} | {failed, why} | {status, phase, live} | {feedback, kind} | {frame}
+
+const W = 720, H = 1280;
+let inst = null, mem = null, ctx = null;
+let chair = null, chairTimer = 0, frameTimer = 0, chairLast = 0;
+let active = false;
+const input = {x: 0, y: 0, tw: 0, btn: 0};
+let queue = [], lastXY = [0, 0, 0, 0], inflight = false, linkOk = false, linkAt = 0;
+let last = 0, stepTimer = 0, postTimer = 0, statusTimer = 0;
+// Touches and the top button reach LVGL one change per step and held at least kMinHoldMs, so
+// a tap shorter than a step still lands (LVGL reads the touch panel on its own timer).
+const kMinHoldMs = 40;
+const touches = [];
+let touchDown = false, touchHeldUntil = 0, btnUntil = 0;
+
+const dec = new TextDecoder(), enc = new TextEncoder();
+
+let hmiBytes = null;
+async function load() {
+  const wasi = {
+    fd_write(fd, iovs, n, nwritten) {
+      const v = new DataView(mem.buffer);
+      let total = 0, text = '';
+      for (let i = 0; i < n; i++) {
+        const p = v.getUint32(iovs + 8 * i, true), l = v.getUint32(iovs + 8 * i + 4, true);
+        text += dec.decode(new Uint8Array(mem.buffer, p, l)); total += l;
+      }
+      if (text.trim()) console.log('[joystick]', text.trim());
+      v.setUint32(nwritten, total, true);
+      return 0;
+    },
+    fd_close: () => 0,
+    fd_seek: () => 0,
+  };
+  const env = {
+    js_xytwist: (x, y, t, b) => { lastXY = [x, y, t, b]; },
+    js_drive: (r, p, pa) => send(['drive', r, p, pa]),
+    js_base_command: (a, s) => send(['base', a, s]),
+    js_base_pose: (p, h, s) => send(['pose', p, h, s]),
+    js_seat_move: (k, s, x, y, sw) => send(['seat', k, s, x, y, sw]),
+    js_feedback: (k) => postMessage({feedback: true, kind: k}),
+  };
+  const {instance} = await WebAssembly.instantiate(hmiBytes, {env, wasi_snapshot_preview1: wasi});
+  inst = instance.exports;
+  mem = inst.memory;
+  inst._initialize();
+  inst.hmi_init();
+}
+
+// ---- the link ----
+function send(msg) {
+  queue.push(msg);
+  if (!inflight) post();
+}
+function putStr(i, s) {
+  const p = inst.hmi_strbuf(i);
+  const b = enc.encode(String(s || '')).slice(0, 159);
+  const dst = new Uint8Array(mem.buffer, p, 160);
+  dst.set(b); dst[b.length] = 0;
+}
+function feed(a) {
+  const m = a.mib;
+  putStr(0, m.status_text); putStr(1, m.error_message); putStr(2, m.error_footer);
+  inst.hmi_mib(m.state, m.profile, m.speed);
+  const b = a.base; // MSG_BASE_STATUS order
+  putStr(3, b[9]);
+  inst.hmi_base(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[10]);
+  const s = a.seat; // MSG_SEAT_MOVE_STATUS order
+  putStr(3, s[11]);
+  inst.hmi_seat(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10]);
+}
+function post() { // the chair is in this thread: the link is a call (as POST /vjoy was)
+  if (!active || !chair) return;
+  feed(chair.onVjoy({stick: lastXY, msgs: queue.splice(0)}));
+  linkOk = true; linkAt = performance.now();
+}
+function chairTick() { // virtual_chair.py's run_chair: every 20 ms
+  const now = performance.now();
+  chair.tick(Math.min(0.1, chairLast ? (now - chairLast) / 1000 : 0.02));
+  chairLast = now;
+}
+
+// ---- time and drawing ----
+function blit() {
+  const d = new Int32Array(mem.buffer, inst.hmi_dirty(), 4);
+  if (d[2] < d[0]) return;
+  const img = new ImageData(new Uint8ClampedArray(mem.buffer, inst.hmi_frame(), W * H * 4), W, H);
+  ctx.putImageData(img, 0, 0, d[0], d[1], d[2] - d[0] + 1, d[3] - d[1] + 1);
+  inst.hmi_frame_taken();
+}
+function step() {
+  const now = performance.now();
+  const ms = Math.min(200, last ? now - last : 16);
+  last = now;
+  while (touches.length) {
+    const t = touches[0];
+    if (t.down !== touchDown && now < touchHeldUntil) break;
+    inst.hmi_touch(t.x, t.y, t.down ? 1 : 0);
+    if (t.down !== touchDown) { touchDown = t.down; touchHeldUntil = now + kMinHoldMs; }
+    touches.shift();
+  }
+  inst.hmi_stick(input.x, input.y, input.tw, input.btn || now < btnUntil ? 1 : 0);
+  inst.hmi_step(Math.round(ms));
+  blit();
+  const d = new Date();
+  inst.hmi_clock(d.getHours(), d.getMinutes());
+}
+function status() {
+  postMessage({status: true, phase: inst.hmi_phase(), live: linkOk && performance.now() - linkAt < 1500});
+}
+
+function setActive(on) {
+  if (on === active) return;
+  active = on;
+  clearInterval(stepTimer); clearInterval(postTimer); clearInterval(statusTimer);
+  if (on) {
+    last = 0;
+    stepTimer = setInterval(step, 16);
+    postTimer = setInterval(post, 50);
+    statusTimer = setInterval(status, 200);
+  } else {
+    input.x = input.y = input.tw = 0; input.btn = 0;
+  }
+}
+
+onmessage = async (e) => {
+  const m = e.data;
+  if (m.init) {
+    hmiBytes = m.hmiWasm;
+    ctx = m.canvas.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    try {
+      chair = await makeLocalChair(m.baseWasm);
+      chairTimer = setInterval(chairTick, 20);
+      frameTimer = setInterval(() => postMessage({frame: chair.snapshot()}), 40);
+      await load();
+      postMessage({ready: true});
+    } catch (err) {
+      postMessage({failed: true, why: String(err && err.message || err)});
+    }
+  } else if (m.active !== undefined) {
+    setActive(!!m.active);
+  } else if (m.stick) {
+    if (m.btn && !input.btn) btnUntil = performance.now() + kMinHoldMs;
+    input.x = m.x; input.y = m.y; input.tw = m.tw; input.btn = m.btn;
+  } else if (m.touch) {
+    touches.push({x: m.x, y: m.y, down: !!m.down});
+  } else if (m.seatDrive !== undefined) { // Skunk Works > Seat while driving
+    if (inst) inst.hmi_seat_while_driving(m.seatDrive ? 1 : 0);
+  }
+};

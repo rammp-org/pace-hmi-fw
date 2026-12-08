@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 
+#include "base_message.hpp" // Lift Drive base poses: local draft, not yet in rammp-rtps
 #include "hmi_rtps_spec.hpp"
 
 /// The link to the MCB, worst to best (the TopBar RTPS indicator colours).
@@ -30,6 +31,10 @@ void rtps_comms_on_mib_status(std::function<void(const rammp::MibStatus &)> hand
 void rtps_comms_on_diagnostics(std::function<void(const rammp::Diagnostics &)> handler);
 /// The motor debug list: every motor the MIB commands, with its latest state.
 void rtps_comms_on_motors(std::function<void(const rammp::Motors &)> handler);
+/// The Lift Drive base's pose state (base_message.hpp): where it is, what a press may start.
+void rtps_comms_on_base_status(std::function<void(const rammp::BaseStatus &)> handler);
+/// ProtoBOB (base_message.hpp Rev C): where the seat and swivel are, the last seat move.
+void rtps_comms_on_seat_move_status(std::function<void(const rammp::SeatMoveStatus &)> handler);
 void rtps_comms_on_selftest_run(std::function<void(uint8_t run_id)> handler);
 /// `peer_rx`: the peer's count of pings received; -1 when the pong was a plain echo.
 void rtps_comms_on_selftest_pong(std::function<void(uint16_t seq, int peer_rx)> handler);
@@ -57,6 +62,15 @@ bool rtps_comms_publish_seat(rammp::SeatAxis axis, float target);
 /// Ask the MIB to jog one motor (hold-to-run: resend while held, 0 = stop). Not sent
 /// while the e-stop is active.
 bool rtps_comms_publish_motor_jog(uint8_t axis_id, int8_t direction);
+/// Ask the base for a pose (base_message.hpp): hold-to-run, resend at least every 100 ms
+/// while held; NONE = stop now. `seq` +1 per press. Not sent while the e-stop is active.
+bool rtps_comms_publish_base_pose(rammp::BasePose pose, uint8_t height_in, uint8_t seq);
+/// ProtoBOB (Rev C): release / engage the brakes. One-shot per seq (the caller repeats it).
+/// ENGAGE_BRAKES is sent even while the e-stop is active (it only ever stops things).
+bool rtps_comms_publish_base_command(rammp::BaseAction action, uint8_t seq);
+/// ProtoBOB (Rev C): the seat to a point / the swivel to an angle. Hold-to-run like the base
+/// pose; STOP = stop now. Not sent while the e-stop is active (except STOP).
+bool rtps_comms_publish_seat_move(const rammp::SeatMoveCommand &cmd);
 bool rtps_comms_publish_selftest_ping(uint16_t seq);
 
 bool rtps_comms_publish_selftest_report(const rammp::SelfTestReport &report);

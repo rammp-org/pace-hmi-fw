@@ -31,9 +31,12 @@
 
 /* The stick straight to the seat or the swivel, from SeatControlScreen. The same XYTwist
    as driving, on topics of their own so the MIB can tell the three apart. Here rather
-   than in rammp-rtps until the MIB subscribes to them. */
-#define RAMMP_TOPIC_JOYSTICK_SEAT_XY_TWIST "rammp/joystick/seat/xy_twist"
-#define RAMMP_TOPIC_JOYSTICK_SWIVEL_XY_TWIST "rammp/joystick/swivel/xy_twist"
+   than in rammp-rtps until the MIB subscribes to them.
+   2026-12-07: ROS 2 wire names ("rt/..."), as the drive stick and the ROS type name below.
+   The chair build (prototype-fw base_linkage + STEM_V3 stem_seat.hpp) subscribes to exactly
+   these; the old names without "rt/" never paired with it. */
+#define RAMMP_TOPIC_JOYSTICK_SEAT_XY_TWIST "rt/rammp/joystick/seat/xy_twist"
+#define RAMMP_TOPIC_JOYSTICK_SWIVEL_XY_TWIST "rt/rammp/joystick/swivel/xy_twist"
 
 namespace rammp {
 

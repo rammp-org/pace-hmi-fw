@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#e6e9ee;--panel:rgba(255,255,255,.88);--panel-border:rgba(40,48,62,.14);--ink:#1d222b;--ink-2:#4d5563;--ink-3:#7d8593;--accent:#d8792a;--accent-ink:#b35f16;--blue:#2f6fb5;--ok:#2f8f57;--bad:#c0392b;--warn:#b7791f;--shadow:0 6px 24px rgba(20,26,36,.10)}
+@media (prefers-color-scheme: dark){:root{--bg:#1a1d23;--panel:rgba(30,33,40,.90);--panel-border:rgba(220,226,236,.14);--ink:#e8ebf0;--ink-2:#aeb5c0;--ink-3:#7b8290;--accent:#e5893a;--accent-ink:#f0a15e;--blue:#6f9ad8;--ok:#5cc184;--bad:#ef6b5e;--warn:#e0a84a;--shadow:0 6px 24px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+.mono{font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-variant-numeric:tabular-nums}
+.panel{background:var(--panel);border:1px solid var(--panel-border);border-radius:6px;box-shadow:var(--shadow);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+#stage{position:fixed;inset:0}
+#bar{position:fixed;left:10px;right:10px;top:10px;display:flex;align-items:center;gap:12px;padding:8px 12px}
+#bar h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
+#bar .sub{color:var(--ink-3);font-size:11px}
+#bar .grow{flex:1}
+.pill{font-size:11px;padding:2px 9px;border-radius:10px;background:rgba(127,127,127,.18);color:var(--ink-2);font-weight:600;white-space:nowrap}
+.pill.ok{background:rgba(47,143,87,.16);color:var(--ok)}.pill.err{background:rgba(192,57,43,.16);color:var(--bad)}.pill.busy{background:rgba(183,121,31,.16);color:var(--warn)}
+#side{position:fixed;left:10px;top:62px;bottom:10px;width:310px;display:flex;flex-direction:column;gap:8px;overflow:auto}
+.card{padding:9px 11px}
+.card h2{font-size:11px;margin:0 0 6px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.6px;font-weight:650}
+.big{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.state{border-radius:5px;padding:6px 8px;background:rgba(127,127,127,.10)}
+.state .k{font-size:10px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.5px;font-weight:650}
+.state .v{font-size:17px;font-weight:700;letter-spacing:.3px}
+.state.ok{background:rgba(47,143,87,.14)}.state.ok .v{color:var(--ok)}
+.state.bad{background:rgba(192,57,43,.14)}.state.bad .v{color:var(--bad)}
+.state.warn{background:rgba(183,121,31,.16)}.state.warn .v{color:var(--warn)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px}
+.kv .k{color:var(--ink-3)}.kv .v{text-align:right}
+.bar{height:6px;border-radius:3px;background:rgba(127,127,127,.2);overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0;background:var(--accent)}
+#stickBox{display:flex;gap:12px;align-items:center}
+#stick{width:96px;height:96px;flex:none}
+#log{font-size:11px;line-height:1.35;color:var(--ink-2);white-space:pre-wrap;max-height:220px;overflow:auto}
+#log .t{color:var(--ink-3)}
+#views{position:fixed;right:10px;bottom:10px;display:flex;gap:6px;padding:6px}
+button{font:inherit;font-size:12px;padding:4px 10px;border-radius:4px;border:1px solid var(--panel-border);background:transparent;color:var(--ink);cursor:pointer}
+button[aria-pressed="true"]{border-color:var(--accent);color:var(--accent-ink);font-weight:600}
+#msg{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:16px 20px;max-width:460px;text-align:center;display:none}
+#loading{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:14px 18px}
+.note{font-size:11px;color:var(--ink-3)}
+.bad{color:var(--bad)}.okc{color:var(--ok)}
+/* the virtual joystick: replaces the side panel while it is on */
+#vjoy{position:fixed;left:10px;top:62px;bottom:10px;width:var(--vjw,360px);display:none;flex-direction:column;gap:8px;padding:10px;overflow:auto}
+body.vjoy-on #side{display:none}
+body.vjoy-on #vjoy{display:flex}
+#vjoy .vhead{display:flex;flex-direction:column;gap:2px}
+#vjoy .vhead .note{min-height:2.8em}
+#vjoy .vhead b{font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.6px}
+#hmiFrame{border-radius:12px;padding:5px;background:#0b0c0e;box-shadow:0 0 0 1px rgba(127,127,127,.35);transition:box-shadow .08s}
+#hmiFrame[data-flash="no"]{box-shadow:0 0 0 3px var(--bad)}
+#hmiFrame[data-flash="ok"]{box-shadow:0 0 0 3px var(--ok)}
+#hmi{display:block;width:100%;aspect-ratio:720/1280;border-radius:8px;background:#000;touch-action:none;cursor:pointer}
+#vctl{display:flex;align-items:center;gap:14px;justify-content:center}
+#pad{position:relative;width:150px;height:150px;flex:none;border-radius:50%;touch-action:none;cursor:grab;
+  background:radial-gradient(circle,rgba(127,127,127,.10) 0 30%,rgba(127,127,127,.18) 31% 100%);box-shadow:inset 0 0 0 2px rgba(127,127,127,.35)}
+#pad::before,#pad::after{content:"";position:absolute;background:rgba(127,127,127,.30)}
+#pad::before{left:50%;top:12px;bottom:12px;width:1px}
+#pad::after{top:50%;left:12px;right:12px;height:1px}
+#knob{position:absolute;left:calc(50% - 22px);top:calc(50% - 22px);width:44px;height:44px;border-radius:50%;pointer-events:none;
+  background:radial-gradient(circle at 35% 30%,#f1a35e,var(--accent) 60%,#a9561a);box-shadow:0 3px 8px rgba(0,0,0,.35);z-index:1}
+#knob::after{content:"";position:absolute;left:50%;top:50%;width:12px;height:12px;margin:-6px;border-radius:50%;box-shadow:inset 0 0 0 2px rgba(255,255,255,.55)}
+#topBtn{width:70px;height:70px;border-radius:50%;font-weight:700;font-size:12px;line-height:1.1;border:2px solid var(--panel-border);background:rgba(127,127,127,.12)}
+#topBtn small{font-weight:500;font-size:10px;color:var(--ink-3)}
+#topBtn[aria-pressed="true"]{background:var(--bad);border-color:var(--bad);color:#fff}
+#topBtn[aria-pressed="true"] small{color:#fff}
+#twistRow{display:flex;align-items:center;gap:8px}
+#twistRow .lbl{font-size:11px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.5px;font-weight:650;width:44px}
+#twist{flex:1;accent-color:var(--accent)}
+#twistVal{width:44px;text-align:right}
+#vjoyBtn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff}
+</style>
+</head>
+<body data-mode="__MODE__">
+<div id="stage"></div>
+<div id="bar" class="panel">
+  <h1>__H1__</h1><span class="sub">__SUB__</span>
+  <span class="grow"></span>
+  <span class="pill" id="pillServer">script: connecting…</span>
+  <span class="pill" id="pillHmi">joystick: not heard</span>
+</div>
+<div id="side">
+  <div class="card panel">
+    <h2>Chair</h2>
+    <div class="big">
+      <div class="state" id="stBrakes"><div class="k">Brakes</div><div class="v">–</div></div>
+      <div class="state" id="stDrive"><div class="k">Drive</div><div class="v">–</div></div>
+      <div class="state" id="stMode"><div class="k">Mode</div><div class="v">–</div></div>
+      <div class="state" id="stSpeed"><div class="k">Speed</div><div class="v mono">–</div></div>
+    </div>
+    <div class="note" id="reason" style="margin-top:6px"></div>
+  </div>
+  <div class="card panel">
+    <h2>Joystick stick</h2>
+    <div id="stickBox">
+      <svg id="stick" viewBox="-50 -50 100 100">
+        <circle r="46" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="2"/>
+        <line x1="-46" y1="0" x2="46" y2="0" stroke="currentColor" stroke-opacity=".12"/>
+        <line x1="0" y1="-46" x2="0" y2="46" stroke="currentColor" stroke-opacity=".12"/>
+        <path id="twistArc" fill="none" stroke="var(--blue)" stroke-width="5" stroke-linecap="round"/>
+        <circle id="stickDot" r="8" fill="var(--accent)"/>
+      </svg>
+      <div class="kv mono" style="flex:1">
+        <span class="k">x</span><span class="v" id="sx">–</span>
+        <span class="k">y</span><span class="v" id="sy">–</span>
+        <span class="k">twist</span><span class="v" id="st">–</span>
+        <span class="k">button</span><span class="v" id="sb">–</span>
+        <span class="k">rate</span><span class="v" id="srate">–</span>
+      </div>
+    </div>
+    <div class="note" id="stickNote"></div>
+  </div>
+  <div class="card panel">
+    <h2>Base</h2>
+    <div class="kv">
+      <span class="k">pose</span><span class="v" id="bPose">–</span>
+      <span class="k">move</span><span class="v" id="bMove">–</span>
+    </div>
+    <div class="bar"><i id="bBar"></i></div>
+  </div>
+  <div class="card panel">
+    <h2>Seat</h2>
+    <div class="kv mono">
+      <span class="k">seat</span><span class="v" id="sPos">–</span>
+      <span class="k">swivel</span><span class="v" id="sSw">–</span>
+      <span class="k">move</span><span class="v" id="sMove">–</span>
+    </div>
+    <div class="bar"><i id="sBar"></i></div>
+  </div>
+  <div class="card panel" style="flex:1;min-height:120px">
+    <h2>What the joystick sent</h2>
+    <div id="log" class="mono"></div>
+  </div>
+</div>
+<div id="vjoy" class="panel">
+  <div class="vhead"><b>Virtual joystick</b><span class="note" id="vNote"></span></div>
+  <div id="hmiFrame"><canvas id="hmi" width="720" height="1280"></canvas></div>
+  <div id="vctl">
+    <div id="pad" title="The stick: drag, it springs back to centre (or W A S D / arrows)"><div id="knob"></div></div>
+    <button id="topBtn" aria-pressed="false" title="The stick's top button: the brake (or Space)">TOP<br><small>button</small></button>
+  </div>
+  <div id="twistRow"><span class="lbl">Twist</span><input type="range" id="twist" min="-1" max="1" step="0.01" value="0" title="Twist: springs back to centre (or Q / E)"><span class="mono note" id="twistVal">0</span></div>
+  <div class="note">Keys: W A S D or arrows = stick · Q E = twist · Space = top button</div>
+  <label class="note" title="The joystick's Skunk Works > Seat while driving switch: on, the seat page works while driving"><input type="checkbox" id="seatDrive" checked> Seat while driving (Skunk Works switch)</label>
+</div>
+<div id="views" class="panel">
+  <button data-view="follow" aria-pressed="true" title="The camera follows the chair">Follow</button>
+  <button data-view="iso">Iso</button>
+  <button data-view="side">Side</button>
+  <button data-view="top">Top</button>
+  <button id="trailBtn" title="Clear the path drawn on the floor">Clear trail</button>
+</div>
+<div id="loading" class="panel">Loading the CAD… <span id="loadPct">0%</span></div>
+<div id="msg" class="panel"></div>
+<script id="baseScene" type="application/json">__BASE_SCENE__</script>
+<script id="baseMesh" type="text/plain">__BASE_MESH__</script>
+<script id="stemScene" type="application/json">__STEM_SCENE__</script>
+<script id="stemMesh" type="text/plain">__STEM_MESH__</script>
+<script id="hmiWasm" type="text/plain">__HMI_WASM__</script>
+<script id="baseWasm" type="text/plain">__BASE_WASM__</script>
+<script type="module">__APP__</script>
+</body>
+</html>
