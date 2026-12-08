@@ -6994,12 +6994,16 @@ extern "C" void app_main(void) {
   };
   // Stack: this task runs the stick maths, the bars' LVGL observers, espp's serialise
   // and publish, and now and then a log line (fmt's frames are over 500 B each), which
-  // is a lot for espp::Task's default 4096 B. Priority: 5 is what it has always run at.
-  // espp::Task's default 0 reaches pthread_create as "not set", which means
-  // CONFIG_PTHREAD_TASK_PRIO_DEFAULT (5); written out so that nobody reads it as 0.
+  // is a lot for espp::Task's default 4096 B.
+  // Priority 20, with espp's RTPS workers (CONFIG_RTPS_THREAD_POOL_READER_PRIO) and
+  // lv_task: at 5 the workers and the W5500 task starved it whenever discovery was busy
+  // (cycles of up to 124 ms against the 33 due, measured on the chair 2026-12-05), and
+  // the MIB stops a driven chair on a stick stream that late. Equal, not above: the
+  // scheduler shares the cores between equals, so this takes its ~4 ms a cycle without
+  // pre-empting the display or the e-stop heartbeat (21).
   auto adc_task =
       espp::Task({.callback = adc_task_fn,
-                  .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 5},
+                  .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 20},
                   .log_level = espp::Logger::Verbosity::INFO});
   adc_task.start();
 
