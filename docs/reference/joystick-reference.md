@@ -17,12 +17,13 @@
 ## 1. Summary
 
 The **RAMMP joystick** (also called the **HMI**, human-machine interface) is how the rider
-controls the RAMMP robotic wheelchair. It has three parts:
+controls the RAMMP robotic wheelchair. It has four parts:
 
 - a **3-axis hall-effect joystick** (forward/back, left/right, twist) with a push button;
+- a physical **emergency-stop (e-stop) switch** that stops the whole robot;
 - a **5-inch touch screen** (M5Stack Tab5, built around the ESP32-P4 microcontroller);
-- a custom **interface PCB** (the PACE HMI PCB). It connects the stick, the buttons and a
-  vibration motor, and joins the chair's Ethernet network. One cable carries power and data
+- a custom **interface PCB** (the PACE HMI PCB). It connects the stick, the e-stop switch and
+  a vibration motor, and joins the chair's Ethernet network. One cable carries power and data
   (PoE, Power over Ethernet).
 
 The joystick sends the rider's commands over the chair's network to the **MIB** (MEBot
@@ -38,7 +39,7 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 
 | | |
 |---|---|
-| Inputs | 3-axis hall joystick + its button, up to 3 extra buttons, touch screen, optional e-stop switch |
+| Inputs | 3-axis hall joystick + its button, physical e-stop switch (connector J2), touch screen |
 | Outputs | 720×1280 touch screen, vibration motor (haptics), click and warning sounds |
 | Processor | ESP32-P4: dual-core RISC-V at 360 MHz, 16 MB flash, PSRAM (external RAM) |
 | Link to the chair | Ethernet (default, W5500 controller on the PCB) or WiFi (the Tab5's ESP32-C6) |
@@ -60,7 +61,7 @@ request worked. If the joystick goes silent, the MIB stops the chair.
 flowchart LR
     rider([Rider])
     subgraph HMI["RAMMP joystick (HMI)"]
-        stick[3-axis joystick<br/>+ buttons]
+        stick[3-axis joystick<br/>+ e-stop switch]
         tab5[Tab5 touch screen<br/>ESP32-P4]
         pcb[PACE HMI PCB<br/>Ethernet + PoE]
         stick --> pcb --> tab5
@@ -108,6 +109,7 @@ the screen's content, and a **menu key** at the bottom.
 | **Seat** | Seat Functions: each motion has jog buttons and presets. Each press asks for an absolute target position, and the number on screen moves only when the MIB reports that the seat moved. Seat and Swivel can also be driven straight from the stick |
 | **Navigate** | Touch, or the stick: push to move the highlight, press the button to select |
 | **Refusals** | A greyed item refuses with a double click (heard and felt), and a banner says why (e.g. "DRIVE REFUSED: NOT GRANTED") |
+| **Emergency stop** | Press the physical e-stop switch: the whole robot stops at once and E-STOP shows on every screen. Only the MIB can clear it, and not while the switch is still pressed (see §4.3) |
 | **Other modes** | Autonomous, Shared, Push assist and E-stop are each shown with their own screen or banner (see §4) |
 
 **Menu:** Drive, Seat Functions, Bench (actuator jog, behind a PIN), Diagnostics (live MIB
@@ -150,10 +152,13 @@ than moving it.**
 
 ### 4.3 Robot-wide emergency stop
 
-- Any node can **engage** the e-stop. On the joystick, an optional e-stop switch does it (wired
-  to a header pin, normally-open or normally-closed, set in Settings).
+- Any node can **engage** the e-stop. On the joystick, the **physical e-stop switch** does it:
+  a press engages the robot-wide stop at once (read by interrupt, not polled).
+  - The switch plugs into connector **J2** on the PCB and switches to ground. It goes on
+    GPIO2 (default) or GPIO47, and can be normally-open (default) or normally-closed. Both
+    are set in Settings and can be changed only while the joystick is locked (not driving).
 - **Only the MIB clears it**, through a clear handshake, so a node can't clear a stop it
-  didn't create.
+  didn't create. While the joystick's switch is still pressed, a clear is refused.
 - The joystick sends an e-stop **heartbeat every 100 ms**. If the MIB hears nothing for
   **300 ms**, it treats the joystick as engaged (deadman). One lost message is not enough to
   trip it.
@@ -183,7 +188,7 @@ two JST SH connectors, RJ45 with PoE.*
 ```mermaid
 flowchart LR
     joy[APEM HF44S10<br/>3-axis hall joystick + button]
-    btn[Up to 3 buttons]
+    btn[E-stop switch]
     hap[Vibration motor]
     rj45[RJ45 jack<br/>with magnetics]
     subgraph PCB["PACE HMI PCB"]
@@ -200,7 +205,7 @@ flowchart LR
     end
 
     joy -->|Hirose DF11, analog| p4
-    btn -->|JST SH, GPIO| p4
+    btn -->|JST SH J2, GPIO| p4
     drv -->|JST SH| hap
     rj45 --> poe
     rj45 <--> eth
@@ -249,7 +254,7 @@ because it powers the Tab5.
 | Ref | Connector | Goes to |
 |---|---|---|
 | CN2 | Hirose DF11, 12-pin | Joystick: X, Y, twist, button, 5 V |
-| J2 | JST SH, 4-pin | Up to 3 buttons |
+| J2 | JST SH, 4-pin | **E-stop switch**: pin 2 → GPIO2, pin 4 → GPIO47, pins 1 and 3 ground. Pulled up to 3.3 V; the switch connects to ground |
 | J1 | JST SH, 2-pin | Vibration motor |
 | U5 | RJ45 | Ethernet + PoE to the chair network |
 | H1 | M5-Bus, 30-pin | Tab5 (signals and 10 V) |
