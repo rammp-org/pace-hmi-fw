@@ -43,6 +43,11 @@ constexpr Point kCadHome{66.0f, 208.5f}; // the console's x_rel / y_rel origin (
 // The seat's HOME (StemController::Config::home, M3 (120, 290)), in the wire's frame. Since Rev E
 // the CAD home itself is outside the region: presets and taps are pulled in toward this instead.
 constexpr Mm kSeatHome{120.0f - kCadHome.x, 290.0f - kCadHome.y};
+// The reference box, drawn dashed as the chair console does (2026-12-08): the old seat window
+// (Rev D), HOME +/-100 mm, -74 / +152 mm; M3 x 20..220, y 216..442. Reference only: targets are
+// checked against kRegion, not this.
+constexpr Point kRefBoxLo{20.0f - kCadHome.x, 216.0f - kCadHome.y};
+constexpr Point kRefBoxHi{220.0f - kCadHome.x, 442.0f - kCadHome.y};
 
 bool inside_m3(float x, float y) {
   bool in = false;
@@ -455,6 +460,12 @@ struct Ui {
   uint32_t ended_at = 0;
   uint8_t base_seq = 0;
   uint8_t seat_seq = 0;
+  // the swivel before its zero is confirmed (after every power-on): Left / Right jog it 1 deg,
+  // the middle tile, held, sets the zero (SeatMoveKind SWIVEL_JOG / SWIVEL_ZERO, one shots)
+  bool swivel_zeroed = true;
+  bool seat_may = false;        // a seat command may start now (refresh_seat)
+  rammp::SeatMoveCommand shot{}; // the last one shot, sent on three ticks (best-effort link)
+  int shot_left = 0;
 };
 Ui *ui = nullptr;
 
@@ -474,7 +485,9 @@ Mm map_mm(int32_t px, int32_t py) {
 // Fits the region in the panel and turns it into rectangles once: drawing it is then a
 // handful of fills, whatever part of the map is being redrawn.
 void map_layout() {
-  float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+  // the region and the reference box both fit (the box's bottom is below the region's)
+  float xmin = std::min(kRefBoxLo.x, kRefBoxHi.x), xmax = std::max(kRefBoxLo.x, kRefBoxHi.x);
+  float ymin = std::min(kRefBoxLo.y, kRefBoxHi.y), ymax = std::max(kRefBoxLo.y, kRefBoxHi.y);
   for (const Point &p : kRegion) {
     xmin = std::min(xmin, p.x - kCadHome.x);
     xmax = std::max(xmax, p.x - kCadHome.x);
@@ -528,7 +541,8 @@ void map_layout() {
 }
 
 // The panel is grey; the region the seat can reach is white with a black edge, under a light
-// 50 mm grid; home is a small grey cross.
+// 50 mm grid; the reference box is dashed grey and HOME a small grey cross (as the chair
+// console's seat pad, 2026-12-08).
 void map_draw_cb(lv_event_t *e) {
   lv_layer_t *layer = lv_event_get_layer(e);
   lv_obj_t *obj = lv_event_get_target_obj(e);
@@ -572,8 +586,27 @@ void map_draw_cb(lv_event_t *e) {
     edge.p2 = {c.x1 + b.x, c.y1 + b.y};
     lv_draw_line(layer, &edge);
   }
-  // home: a small cross
-  const lv_point_precise_t h = map_px({0.0f, 0.0f});
+  // the reference box, dashed
+  {
+    lv_draw_line_dsc_t ref;
+    lv_draw_line_dsc_init(&ref);
+    ref.color = kMapHome;
+    ref.width = 2;
+    ref.dash_width = 6;
+    ref.dash_gap = 5;
+    const lv_point_precise_t lo = map_px({kRefBoxLo.x, kRefBoxLo.y});
+    const lv_point_precise_t hi = map_px({kRefBoxHi.x, kRefBoxHi.y});
+    const lv_point_precise_t corner[] = {{lo.x, lo.y}, {hi.x, lo.y}, {hi.x, hi.y}, {lo.x, hi.y}};
+    for (size_t i = 0; i < 4; i++) {
+      const lv_point_precise_t &a = corner[i];
+      const lv_point_precise_t &b = corner[(i + 1) % 4];
+      ref.p1 = {c.x1 + a.x, c.y1 + a.y};
+      ref.p2 = {c.x1 + b.x, c.y1 + b.y};
+      lv_draw_line(layer, &ref);
+    }
+  }
+  // HOME (M3 (120, 290) since Rev E; the CAD home, the wire's origin, is outside the region now)
+  const lv_point_precise_t h = map_px(kSeatHome);
   edge.color = kMapHome;
   edge.width = 2;
   for (int d : {0, 1}) {
@@ -589,14 +622,18 @@ void place_dot(lv_obj_t *d, Mm p) {
                  static_cast<int32_t>(q.y) - lv_obj_get_height(d) / 2);
 }
 
-bool near_home(Mm p) { return std::fabs(p.x) < 3.0f && std::fabs(p.y) < 3.0f; }
+// "Home" and the fwd / up readout are about HOME (kSeatHome), not the wire's origin: until
+// 2026-12-08 they were about the CAD home, which Rev E moved outside the region.
+bool near_home(Mm p) {
+  return std::fabs(p.x - kSeatHome.x) < 3.0f && std::fabs(p.y - kSeatHome.y) < 3.0f;
+}
 
 void fmt_mm(char *out, size_t n, Mm p) {
   if (near_home(p)) {
     lv_snprintf(out, n, "Home");
   } else {
-    lv_snprintf(out, n, "%+d fwd, %+d up", static_cast<int>(std::lround(p.x)),
-                static_cast<int>(std::lround(p.y)));
+    lv_snprintf(out, n, "%+d fwd, %+d up", static_cast<int>(std::lround(p.x - kSeatHome.x)),
+                static_cast<int>(std::lround(p.y - kSeatHome.y)));
   }
 }
 
@@ -894,8 +931,38 @@ void swivel_text_refresh(int32_t now_ddeg, bool now_valid) {
   set_text(ui->swivel_text, t);
 }
 
+// One shot to the seat: the base does it once per seq, however often it arrives.
+void seat_shot(rammp::SeatMoveKind kind, int16_t ddeg) {
+  if (!ui->seat_may || ui->hooks.publish_seat_move == nullptr) {
+    if (ui->hooks.refused) ui->hooks.refused();
+    return;
+  }
+  ui->seat_seq++;
+  ui->shot = {};
+  ui->shot.kind = kind;
+  ui->shot.seq = ui->seat_seq;
+  ui->shot.swivel_ddeg = ddeg;
+  ui->shot_left = 2;
+  if (ui->hooks.confirmed) ui->hooks.confirmed();
+  ui->hooks.publish_seat_move(ui->shot); // now, and on the next two ticks
+}
+
+// PRESSED (a target tile must not wait for a clean lift of the finger), and LONG_PRESSED for
+// the zero.
 void swivel_preset_cb(lv_event_t *e) {
   lv_obj_t *b = lv_event_get_target_obj(e);
+  const lv_event_code_t code = lv_event_get_code(e);
+  if (!ui->swivel_zeroed) {
+    if (b == ui->swivel_presets[1]) {
+      if (code == LV_EVENT_LONG_PRESSED) seat_shot(rammp::SeatMoveKind::SWIVEL_ZERO, 0);
+    } else if (code == LV_EVENT_PRESSED) {
+      seat_shot(rammp::SeatMoveKind::SWIVEL_JOG, b == ui->swivel_presets[0] ? 10 : -10); // + = left
+    }
+    return;
+  }
+  if (code != LV_EVENT_PRESSED) {
+    return;
+  }
   if (ui->latched == kSwivel) {
     if (ui->hooks.refused) ui->hooks.refused();
     return;
@@ -1144,7 +1211,7 @@ void build_seat_page(lv_obj_t *page) {
   for (int i = 0; i < 4; i++) {
     ui->presets[i] = tile(page, kColX + (i % 2) * (pw + 10), 34 + (i / 2) * 70, pw, 60, 18,
                           kPresetTitle[i], &pb_jakarta_700_24);
-    lv_obj_add_event_cb(ui->presets[i], preset_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(ui->presets[i], preset_cb, LV_EVENT_PRESSED, nullptr); // as the tabs: no clean lift needed
   }
   ui->go_seat = go_button(page, kColX, 178, kColW, 84, "Go to target", &ui->go_seat_sub, kSeat);
 
@@ -1185,7 +1252,8 @@ void build_seat_page(lv_obj_t *page) {
   constexpr int32_t bw = (kColW - 2 * 9) / 3;
   for (int i = 0; i < 3; i++) {
     ui->swivel_presets[i] = tile(page, kColX + i * (bw + 9), sy + 84, bw, 56, 16, sp[i], &pb_jakarta_700_24);
-    lv_obj_add_event_cb(ui->swivel_presets[i], swivel_preset_cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(ui->swivel_presets[i], swivel_preset_cb, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(ui->swivel_presets[i], swivel_preset_cb, LV_EVENT_LONG_PRESSED, nullptr);
   }
   ui->go_swivel = go_button(page, kColX, sy + 154, kColW, 84, "Turn seat", &ui->go_swivel_sub, kSwivel);
   swivel_text_refresh(0, false);
@@ -1510,7 +1578,14 @@ void refresh_seat(const Inputs &in) {
   // base could not read only leaves the map without its dot)
   lv_obj_set_state(ui->go_seat, kUnavailable, ui->latched != kSeat && !(may && ui->target_set));
   lv_obj_set_state(ui->go_swivel, kUnavailable, ui->latched != kSwivel && !(may && swivel_ok));
-  lv_obj_set_state(ui->swivel, LV_STATE_DISABLED, ui->latched == kSwivel); // the target as it goes
+  // no zero yet (every power-on): the three tiles jog and zero it instead, from this screen
+  const bool unzeroed = fresh && !swivel_ok;
+  ui->swivel_zeroed = !unzeroed;
+  ui->seat_may = may;
+  set_text(title_of(ui->swivel_presets[0]), unzeroed ? "L 1\xC2\xB0" : "Left");
+  set_text(title_of(ui->swivel_presets[1]), unzeroed ? "Set 0\xC2\xB0" : "0\xC2\xB0");
+  set_text(title_of(ui->swivel_presets[2]), unzeroed ? "R 1\xC2\xB0" : "Right");
+  lv_obj_set_state(ui->swivel, LV_STATE_DISABLED, ui->latched == kSwivel || unzeroed); // the target as it goes
   const auto go_sub = [&](lv_obj_t *label, int id, bool going, const char *verb) {
     char sub[32] = "hold to start";
     if (ui->latched == id) {
@@ -1523,7 +1598,11 @@ void refresh_seat(const Inputs &in) {
   };
   go_sub(ui->go_seat_sub, kSeat, seat_going, "moving");
   go_sub(ui->go_swivel_sub, kSwivel, swivel_going, "turning");
-  swivel_text_refresh(st.swivel_ddeg, swivel_ok);
+  if (unzeroed) {
+    set_text(ui->swivel_text, "no zero: face forward, hold Set 0\xC2\xB0");
+  } else {
+    swivel_text_refresh(st.swivel_ddeg, swivel_ok);
+  }
   char line[128] = "";
   bool alert = false;
   const bool running = ui->latched == kSeat || ui->latched == kSwivel;
@@ -1537,7 +1616,7 @@ void refresh_seat(const Inputs &in) {
     lv_snprintf(line, sizeof(line), "%s", ui->ended);
     alert = true;
   } else if (!running && (st.move == rammp::BaseMoveState::REFUSED || st.move == rammp::BaseMoveState::STOPPED)) {
-    lv_snprintf(line, sizeof(line), "%s %s: %s", st.kind == rammp::SeatMoveKind::SWIVEL ? "Swivel" : "Seat",
+    lv_snprintf(line, sizeof(line), "%s %s: %s", st.kind >= rammp::SeatMoveKind::SWIVEL ? "Swivel" : "Seat",
                 st.move == rammp::BaseMoveState::REFUSED ? "refused" : "stopped", st.reason.c_str());
     alert = true;
   } else if (running) {
@@ -1625,6 +1704,10 @@ void tick(const Inputs &in) {
   refresh_base(in);
   refresh_seat(in);
   latch_send(); // the running move, again: the base stops it 300 ms after the last one
+  if (ui->shot_left > 0 && ui->hooks.publish_seat_move) {
+    ui->shot_left--;
+    ui->hooks.publish_seat_move(ui->shot);
+  }
 }
 
 bool holding() { return ui != nullptr && (ui->latched != kNone || ui->arming != kNone); }

@@ -13,6 +13,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 system-ui,-app
 .mono{font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-variant-numeric:tabular-nums}
 .panel{background:var(--panel);border:1px solid var(--panel-border);border-radius:6px;box-shadow:var(--shadow);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 #stage{position:fixed;inset:0}
+#stage canvas{display:block;width:100%;height:100%;touch-action:none} /* the window size, at any display scaling (150 % laptops) */
 #bar{position:fixed;left:10px;right:10px;top:10px;display:flex;align-items:center;gap:12px;padding:8px 12px}
 #bar h1{font-size:15px;margin:0;font-weight:650;letter-spacing:.2px}
 #bar .sub{color:var(--ink-3);font-size:11px}
@@ -148,7 +149,7 @@ body.vjoy-on #vjoy{display:flex}
   <label class="note" title="The joystick's Skunk Works > Seat while driving switch: on, the seat page works while driving"><input type="checkbox" id="seatDrive" checked> Seat while driving (Skunk Works switch)</label>
 </div>
 <div id="views" class="panel">
-  <button data-view="follow" aria-pressed="true" title="The camera follows the chair">Follow</button>
+  <button data-view="follow" aria-pressed="true" title="The chair in the middle, followed as it drives. Drag: turn around it; scroll or pinch: zoom. Double-click the 3D to come back here">Follow</button>
   <button data-view="iso">Iso</button>
   <button data-view="side">Side</button>
   <button data-view="top">Top</button>

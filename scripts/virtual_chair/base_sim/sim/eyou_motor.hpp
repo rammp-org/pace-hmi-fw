@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <optional>
 #include <algorithm>
 
@@ -65,6 +66,17 @@ public:
     std::lock_guard l(m_); ++enable_calls; if (!enabled_) target_ = pos; enabled_ = true; last_ = clock::now(); return true;
   }
   bool disable_drive(uint32_t = 1000) { if (fault == Fault::NoReply) return false; std::lock_guard l(m_); enabled_ = false; vel_ = 0; return true; }
+  // EyouMotor::disable_together / enable_together (group switching, 2026-12-08): the sim
+  // switches each drive in turn
+  static bool disable_together(std::span<EyouMotor *const> ms, uint32_t t = 300) {
+    bool ok = true;
+    for (EyouMotor *m : ms) if (m) ok = m->disable_drive(t) && ok;
+    return ok;
+  }
+  static bool enable_together(std::span<EyouMotor *const> ms, uint32_t t = 1000) {
+    for (EyouMotor *m : ms) if (m && !m->enable_drive(t)) return false;
+    return true;
+  }
   bool reset_fault(uint32_t = 1000) { if (fault == Fault::DriveFault) fault = Fault::None; enabled_ = false; return true; }
   bool move_absolute(float t, bool = true) {
     if (fault == Fault::NoReply || !enabled_) return false;

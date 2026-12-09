@@ -239,12 +239,14 @@ function viewDistance(name) {
 function setView(name) {
   follow = name === 'follow';
   view = name;
+  controls.enablePan = !follow; // Follow: the chair stays in the middle (drag turns, scroll / pinch zooms)
   const d = new THREE.Vector3(...VIEWS[name]).normalize().multiplyScalar(viewDistance(name));
   const at = chair.position.clone().add(focus);
   camera.position.copy(at).add(d); controls.target.copy(at); controls.update();
   document.querySelectorAll('[data-view]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === name)));
 }
 document.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+renderer.domElement.addEventListener('dblclick', () => setView('follow')); // lost the chair: double-click the 3D
 function resize() {
   const w = stage.clientWidth, h = stage.clientHeight;
   renderer.setSize(w, h, false); camera.aspect = w / Math.max(h, 1);
@@ -349,8 +351,9 @@ function renderPanels(s) {
   $('bBar').style.width = (b.move === 'MOVING' ? b.pct : b.move === 'REACHED' ? 100 : 0) + '%';
   const st = s.seat;
   $('sPos').textContent = `${f0(st.x)} fwd ${f0(st.y)} up mm`;
-  $('sSw').textContent = Math.abs(st.sw) < 0.5 ? '0°' : `${Math.abs(st.sw).toFixed(0)}° ${st.sw > 0 ? 'L' : 'R'}`;
-  $('sMove').textContent = st.move === 'MOVING' ? `${st.kind === 'SWIVEL' ? 'swivel' : 'seat'} ${st.pct}%` :
+  $('sSw').textContent = (Math.abs(st.sw) < 0.5 ? '0°' : `${Math.abs(st.sw).toFixed(0)}° ${st.sw > 0 ? 'L' : 'R'}`) +
+                         (st.zeroed === false ? ' (not zeroed: Set 0°)' : '');
+  $('sMove').textContent = st.move === 'MOVING' ? `${st.kind === 'SWIVEL' || st.kind === 'SWIVEL_JOG' ? 'swivel' : 'seat'} ${st.pct}%` :
                            st.move === 'REFUSED' || st.move === 'STOPPED' ? `${st.move.toLowerCase()}: ${st.reason}` :
                            st.move === 'REACHED' ? 'reached' : '–';
   $('sMove').className = 'v' + (st.move === 'REFUSED' || st.move === 'STOPPED' ? ' bad' : '');

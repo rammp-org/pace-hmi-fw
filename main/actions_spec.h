@@ -20,6 +20,8 @@
   X(PUSH_ASSIST, "Push assist", "An assistant drives from the handle", 2)                          \
   X(BASE_POSES, "Base poses", "HOLO, FWD, HOME and heights", 2)                                   \
   X(FPS_COUNTER, "FPS counter", "Show or hide the render overlay", 0)                              \
+  X(RELEASE_BRAKES, "Release brakes", "Base + seat drives on, for Drive", 0)                     \
+  X(ENGAGE_BRAKES, "Engage brakes", "Stop driving, brakes on", 0)                                 \
   X(PROTOBOB, "ProtoBOB", "Test drive screen: base + seat", 0)                                    \
   X(SEAT_WHILE_DRIVING, "Seat while driving", "ProtoBOB: the seat moves while driving", 0)        \
   X(RESTART_HMI, "Restart HMI", "Reboot this display", 0)

@@ -3408,6 +3408,8 @@ static void action_base_poses() {
   lv_async_call([](void *) { base_poses_open(); }, nullptr);
 }
 
+static void action_release_brakes(); // BaseCommand RELEASE / ENGAGE_BRAKES, defined with
+static void action_engage_brakes();  // ProtoBOB's brake handling below
 static void action_protobob(); // ProtoBOB, defined with its screen below
 static void protobob_tile_subtitle(lv_obj_t *tile);
 static void action_seat_while_driving(); // ProtoBOB's seat page while driving, same place
@@ -3426,6 +3428,8 @@ static void (*const kActionRun[])() = {
     action_push_assist, // ACTION_PUSH_ASSIST
     action_base_poses,  // ACTION_BASE_POSES
     fps_toggle,         // ACTION_FPS_COUNTER
+    action_release_brakes, // ACTION_RELEASE_BRAKES
+    action_engage_brakes,  // ACTION_ENGAGE_BRAKES
     action_protobob,    // ACTION_PROTOBOB
     action_seat_while_driving, // ACTION_SEAT_WHILE_DRIVING
     action_restart_hmi, // ACTION_RESTART_HMI
@@ -4181,6 +4185,40 @@ static void protobob_tile_subtitle(lv_obj_t *tile) {
                     protobob_on ? "ON: brakes, poses, seat on the drive screen"
                                 : "OFF: tap to use the test drive screen");
 }
+// Skunk Works > Release brakes / Engage brakes (2026-12-08, Jon): regular joystick driving
+// with ProtoBOB off. The base reports ERROR "BRAKES ON" while its brakes are on, so the
+// regular unlock (which asks for ENABLE) is refused until something releases them; until now
+// only ProtoBOB's unlock hold or the console could.
+// Release: the BaseCommand ProtoBOB's unlock hold sends, only while locked (not driving) and
+// with the same checks (protobob_ready: link, fresh base status, no e-stop, MIB idle or that
+// ERROR). The base still decides, and says why in MibStatus if it refuses. Then unlock and
+// drive as usual.
+// Engage: always: DISABLE, then ENGAGE_BRAKES (with ProtoBOB on, its own BRAKE, which also
+// confirms and resends).
+static void action_release_brakes() {
+  if (lv_subject_get_int(&locked_subject) == 0 || !protobob_ready()) {
+    refusal_feedback();
+    return;
+  }
+  base_command(rammp::BaseAction::RELEASE_BRAKES);
+  haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
+  static espp::Logger brake_logger({.tag = "brakes", .level = espp::Logger::Verbosity::INFO});
+  brake_logger.info("Skunk Works: release brakes");
+}
+static void action_engage_brakes() {
+  if (protobob_on) {
+    protobob_brake(false);
+  } else {
+    drive_wait_until_us = 0; // no ENABLE left waiting
+    drive_wait_warn_us = 0;
+    drive_ask(rammp::DriveRequest::DISABLE);
+    base_command(rammp::BaseAction::ENGAGE_BRAKES);
+    haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
+  }
+  static espp::Logger brake_logger({.tag = "brakes", .level = espp::Logger::Verbosity::INFO});
+  brake_logger.info("Skunk Works: engage brakes");
+}
+
 static void action_protobob() {
   if (lv_subject_get_int(&locked_subject) == 0) {
     refusal_feedback();
@@ -5695,12 +5733,43 @@ static void touch_refuse_disabled(const lv_indev_data_t *data) {
   was_down = down;
 }
 
+// Touch diagnostics (2026-12-08: the seat map's target jumped about and taps were lost on the
+// chair). One line per touch down and up, and one for every jump of more than 80 px between two
+// reads of the same touch: a finger cannot do that, so a JUMP line means the panel's readings
+// are noisy (a second contact, electrical noise), not the screen's logic.
+static espp::Logger logger_touch({.tag = "touch", .level = espp::Logger::Verbosity::INFO});
+static void touch_trace(const lv_indev_data_t *data) {
+  static bool was_down = false;
+  static lv_point_t last{0, 0};
+  static int64_t down_us = 0;
+  static int jumps = 0;
+  const bool down = data->state == LV_INDEV_STATE_PRESSED;
+  if (down && !was_down) {
+    down_us = esp_timer_get_time();
+    jumps = 0;
+    logger_touch.info("down at {}, {}", static_cast<int>(data->point.x), static_cast<int>(data->point.y));
+  } else if (down) {
+    const int dx = static_cast<int>(data->point.x - last.x), dy = static_cast<int>(data->point.y - last.y);
+    if ((dx * dx + dy * dy > 80 * 80) && ++jumps <= 10) {
+      logger_touch.warn("JUMP {}, {} -> {}, {}", static_cast<int>(last.x), static_cast<int>(last.y),
+                        static_cast<int>(data->point.x), static_cast<int>(data->point.y));
+    }
+  } else if (was_down) {
+    logger_touch.info("up after {} ms, {} jumps", static_cast<int>((esp_timer_get_time() - down_us) / 1000), jumps);
+  }
+  if (down) {
+    last = data->point;
+  }
+  was_down = down;
+}
+
 static void touch_read_flip_aware(lv_indev_t *indev, lv_indev_data_t *data) {
   touch_read_upright(indev, data);
   if (display_flipped.load()) {
     data->point.x = panel_w - 1 - data->point.x;
     data->point.y = panel_h - 1 - data->point.y;
   }
+  touch_trace(data);
   touch_refuse_disabled(data);
 }
 

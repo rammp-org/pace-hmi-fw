@@ -3,7 +3,7 @@
 and a browser shows the whole chair in 3D moving with the joystick, live.
 
 What it is for: trying the joystick's ProtoBOB screen end to end with no chair. Every message the
-joystick sends is answered the way the base firmware answers it (base_message.hpp Rev C and the
+joystick sends is answered the way the base firmware answers it (base_message.hpp Rev D and the
 rammp-rtps MibStatus), so the joystick's screens behave as they will on the chair:
 
   * MibStatus: INITIALIZING for 1 s, then ERROR "BRAKES ON" while the brakes are on, IDLE once
@@ -22,11 +22,16 @@ rammp-rtps MibStatus), so the joystick's screens behave as they will on the chai
     lowering straight and the wheels coming down first (four always on the ground), FWD <-> HOME
     through HOLO, heights level. Same allowed moves, refusals, 300 ms dead-man, re-plan after a
     stop part way. Without base_sim the 3D falls back to a straight blend (and says so).
-  * SeatMoveCommand: the seat to a point (inside the seat's route region) at 80 mm/s, the swivel
-    to an angle (-90 .. +90 deg) at 20 deg/s, 300 ms dead-man, with the brakes off -- driving or
-    not (base Rev L: ENABLE does not stop a seat move; DISABLE does).
+  * SeatMoveCommand (base_message.hpp Rev D): run by the BASE FIRMWARE'S OWN SeatRunner and seat
+    hooks (seat_runner.hpp, seat_hooks.hpp) in base_sim, on a simulated seat moved by the SEAT
+    FIRMWARE'S OWN planner (STEM_V3 level_trajectory.hpp: the straight line, or the route around
+    the region's edge, at the seat's speed: 24 deg/s on the fastest pair, 40 deg/s^2). The swivel
+    at 20 deg/s, -90 .. +90, with no zero after a power-on (Turn seat refused until Set 0 deg;
+    the 1 deg jogs need no zero). 300 ms dead-man, brakes off, driving or not (base Rev L: ENABLE
+    does not stop a seat move; DISABLE does). Without base_sim: a straight line at 80 mm/s and no
+    swivel zero / jog (and the log says so).
 
-Not simulated: the seat's route around the region's edges (a straight line here), CAN, the
+Not simulated: CAN, the drives' own lag behind the seat's plan, the swivel motor's ramp, the
 e-stop.
 
 It also gives the joystick its address (a small DHCP server, as the base's own does): the
@@ -96,7 +101,8 @@ MOVE_NAMES = ["IDLE", "MOVING", "REACHED", "REFUSED", "STOPPED"]
 BRAKES_UNKNOWN, BRAKES_ENGAGED, BRAKES_RELEASING, BRAKES_RELEASED = range(4)
 BRAKE_NAMES = ["UNKNOWN", "ENGAGED", "RELEASING", "RELEASED"]
 ACTION_NONE, ACTION_RELEASE, ACTION_ENGAGE = range(3)
-SEAT_STOP, SEAT_POINT, SEAT_SWIVEL = range(3)
+SEAT_STOP, SEAT_POINT, SEAT_SWIVEL, SEAT_SWIVEL_ZERO, SEAT_SWIVEL_JOG = range(5)  # Rev D
+SEAT_KIND_NAMES = ["STOP", "POINT", "SWIVEL", "SWIVEL_ZERO", "SWIVEL_JOG"]
 SEAT_POSE_VALID, SWIVEL_VALID, SEAT_PRESENT = 1, 2, 4
 ALLOW_HOLO, ALLOW_FWD = 1 << 0, 1 << 1
 
@@ -149,8 +155,9 @@ def seat_point_ok(x: float, y: float) -> bool:
 class BaseSim:
     """base_sim(.exe) (virtual_chair/base_sim/): the base firmware's BaseController + PoseRunner
     (prototype-fw/base_linkage/main, the files the board builds) on 8 simulated actuators at the
-    firmware's own profile, in real time. Lines in: pose / stop / block; a JSON status line out
-    every 100 ms with the live linkage pose ('#' lines: the runner's log)."""
+    firmware's own profile, in real time, and its SeatRunner on a simulated seat (the seat
+    firmware's own planner). Lines in: pose / stop / block / seat / seatstop / seatblock; a JSON
+    status line out every 100 ms with the live linkage pose and the seat ('#' lines: the log)."""
 
     @staticmethod
     def path() -> str:
@@ -180,6 +187,7 @@ class BaseSim:
         self.status: dict | None = None
         self.alive = True
         self.sent_block: str | None = None
+        self.sent_seat_block: str | None = None
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -214,6 +222,12 @@ class BaseSim:
             self.sent_block = why
             self.send(f"block {why}".rstrip())
 
+    def seat_block(self, why: str) -> None:
+        """Why a seat move may not start now ("" = it may): JoystickLogic::seat_blocked."""
+        if why != self.sent_seat_block:
+            self.sent_seat_block = why
+            self.send(f"seatblock {why}".rstrip())
+
     def get(self) -> dict | None:
         if not self.alive:
             return None
@@ -235,7 +249,7 @@ STICK_HOLD_S = 0.5         # DriveController::kHoldTimeout
 CENTRED = 0.05             # JoystickLogic::kCentered
 REASON_HOLD_S = 10.0       # JoystickLogic::kReasonHold
 RELEASE_S = 0.8            # every drive switching on
-SEAT_MM_S = 80.0           # 2x since 2026-12-04 (the seat's default speed doubled)
+SEAT_MM_S = 80.0           # without base_sim only (a straight line; the chair's planner is in base_sim)
 SWIVEL_DEG_S = 20.0        # seat_swivel.hpp default_speed_dps (2x since 2026-12-04)
 SWIVEL_LIMIT = 90.0
 
@@ -419,12 +433,31 @@ class Chair:
             self.pose_move = MOVE_STOPPED
             self.pose_reason = why
 
-    def stop_all(self, why: str) -> None:
-        self.stop_pose(why)
+    def seat_sim(self) -> dict | None:
+        """base_sim's seat (SeatRunner::status + the live pose), or None without base_sim."""
+        st = self.sim_status()
+        return st.get("seat") if st else None
+
+    def seat_blocked(self) -> str:
+        """JoystickLogic::seat_blocked: driving is fine (Rev L)."""
+        if not self.ready():
+            return "BASE NOT READY"
+        if self.brakes != BRAKES_RELEASED:
+            return "BRAKES ON"
+        return ""
+
+    def stop_seat(self, why: str) -> None:
+        if self.sim is not None:
+            self.sim.send(f"seatstop {why}")  # SeatRunner::stop: a no-op when idle
+            return
         if self.seat_moving:
             self.seat_moving = False
             self.seat_move = MOVE_STOPPED
             self.seat_reason = why
+
+    def stop_all(self, why: str) -> None:
+        self.stop_pose(why)
+        self.stop_seat(why)
         self.vel = [0.0, 0.0, 0.0]
 
     # ---- the joystick's messages ----
@@ -449,10 +482,8 @@ class Chair:
         name = spec.DRIVE_REQUEST_NAMES.get(request, str(request))
         # every request stops a pose move; a seat move all but ENABLE (base Rev L)
         self.stop_pose("DISABLE" if request == spec.DRIVE_REQUEST_DISABLE else "drive requested")
-        if self.seat_moving and not (request == spec.DRIVE_REQUEST_ENABLE and not push_assist):
-            self.seat_moving = False
-            self.seat_move = MOVE_STOPPED
-            self.seat_reason = "DISABLE" if request == spec.DRIVE_REQUEST_DISABLE else "DRIVE REQUESTED"
+        if not (request == spec.DRIVE_REQUEST_ENABLE and not push_assist):
+            self.stop_seat("DISABLE" if request == spec.DRIVE_REQUEST_DISABLE else "DRIVE REQUESTED")
         if request == spec.DRIVE_REQUEST_DISABLE:
             if self.enabled:
                 self.note("DriveCommand DISABLE: driving off (brakes stay as they are)")
@@ -487,7 +518,9 @@ class Chair:
             return  # a repeat of the same press (sent 3 times)
         self.last_base_cmd_seq = seq
         if action == ACTION_ENGAGE:
-            self.stop_all("brakes engaged")
+            self.stop_pose("brakes engaged")
+            self.stop_seat("BRAKES ENGAGED")
+            self.vel = [0.0, 0.0, 0.0]
             self.enabled = False
             self.brakes = BRAKES_ENGAGED
             self.note("BaseCommand ENGAGE_BRAKES: everything stopped, brakes ON")
@@ -556,6 +589,13 @@ class Chair:
     def on_seat_command(self, kind: int, seq: int, x_mm: int, y_mm: int, swivel_ddeg: int) -> None:
         now = self.now()
         self.hmi_at = now
+        if self.sim is not None:  # the base firmware's SeatRunner (base_sim)
+            self.sim.seat_block(self.seat_blocked())
+            self.sim.send(f"seat {kind} {seq & 0xFF} {x_mm} {y_mm} {swivel_ddeg}")
+            return
+        if kind in (SEAT_SWIVEL_ZERO, SEAT_SWIVEL_JOG):
+            self.note(f"SeatMoveCommand {SEAT_KIND_NAMES[kind]} ignored: needs base_sim")
+            return
         if kind == SEAT_STOP:
             if self.seat_moving:
                 self.seat_moving = False
@@ -608,6 +648,7 @@ class Chair:
             self.error = ""
         if self.sim is not None:
             self.sim.block(self.pose_blocked())
+            self.sim.seat_block(self.seat_blocked())
         # drive
         vx = vy = wz = 0.0
         mode = self.drive_mode()
@@ -648,8 +689,8 @@ class Chair:
                     self.pose_moving = False
                     self.pose_move = MOVE_REACHED
                     self.note(f"reached {self.pose_to}")
-        # seat
-        if self.seat_moving:
+        # seat (the straight line, without base_sim)
+        if self.sim is None and self.seat_moving:
             if now - self.seat_cmd_at > KEEPALIVE_S:
                 self.seat_moving = False
                 self.seat_move = MOVE_STOPPED
@@ -741,6 +782,11 @@ class Chair:
 
     def seat_fields(self) -> list:
         """SeatMoveStatus, in MSG_SEAT_MOVE_STATUS order (seq: the last one sent)."""
+        if self.sim is not None:  # SeatRunner::status()
+            q = self.seat_sim() or {}
+            return [int(q.get("flags", 0)), int(q.get("kind", 0)), int(q.get("move", MOVE_IDLE)), int(q.get("pct", 0)),
+                    int(q.get("x", 0)), int(q.get("y", 0)), int(q.get("sw", 0)), int(q.get("tx", 0)), int(q.get("ty", 0)),
+                    int(q.get("tsw", 0)), self.seat_status_seq, q.get("reason", "")]
         return [SEAT_PRESENT | SEAT_POSE_VALID | SWIVEL_VALID, self.seat_kind, self.seat_move,
                 self.seat_progress() if self.seat_move in (MOVE_MOVING, MOVE_REACHED) else 0,
                 int(round(self.seat[0])), int(round(self.seat[1])), int(round(self.swivel * 10)),
@@ -762,6 +808,23 @@ class Chair:
         return {"from": self.pose_from, "to": self.pose_to, "frac": round(self.frac, 4),
                 "move": MOVE_NAMES[self.pose_move], "target": self.pose_target, "reason": self.pose_reason,
                 "pct": 100 if self.pose_move == MOVE_REACHED else int(round(self.frac * 100)), "sim": False}
+
+    def seat_snapshot(self) -> dict:
+        """The 3D: where the seat is now (live) and the last request's state."""
+        if self.sim is not None:
+            q = self.seat_sim()
+            if not q:
+                return {"x": SEAT_START[0], "y": SEAT_START[1], "sw": 0.0, "move": "IDLE", "kind": "POINT", "pct": 0,
+                        "reason": "", "zeroed": False}
+            kind = int(q.get("kind", 0))
+            return {"x": q.get("lx", q.get("x", 0)), "y": q.get("ly", q.get("y", 0)), "sw": q.get("lsw", q.get("sw", 0) / 10),
+                    "move": MOVE_NAMES[int(q.get("move", MOVE_IDLE))], "pct": int(q.get("pct", 0)),
+                    "kind": SEAT_KIND_NAMES[kind] if 0 <= kind < len(SEAT_KIND_NAMES) else str(kind),
+                    "reason": q.get("reason", ""), "zeroed": bool(q.get("zeroed"))}
+        return {"x": round(self.seat[0], 1), "y": round(self.seat[1], 1), "sw": round(self.swivel, 2),
+                "move": MOVE_NAMES[self.seat_move], "kind": "SWIVEL" if self.seat_kind == SEAT_SWIVEL else "POINT",
+                "pct": self.seat_progress() if self.seat_move in (MOVE_MOVING, MOVE_REACHED) else 0,
+                "reason": self.seat_reason}
 
     def snapshot(self) -> dict:
         """The 3D page's frame."""
@@ -788,10 +851,7 @@ class Chair:
             "speed": round(math.hypot(self.vel[0], self.vel[1]), 3),
             "world": [round(self.world[0], 4), round(self.world[1], 4), round(self.world[2], 5)],
             "base": self.base_snapshot(),
-            "seat": {"x": round(self.seat[0], 1), "y": round(self.seat[1], 1), "sw": round(self.swivel, 2),
-                     "move": MOVE_NAMES[self.seat_move], "kind": "SWIVEL" if self.seat_kind == SEAT_SWIVEL else "POINT",
-                     "pct": self.seat_progress() if self.seat_move in (MOVE_MOVING, MOVE_REACHED) else 0,
-                     "reason": self.seat_reason},
+            "seat": self.seat_snapshot(),
             "reason": self.error,
             "log": list(self.log)[-14:],
         }

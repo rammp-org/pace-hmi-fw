@@ -1,13 +1,14 @@
 // The virtual chair inside virtual_joystick.html (no script): virtual_chair.py's Chair, ported
-// line for line for the virtual joystick (no RTPS, no real joystick), with the base linkages run
-// by base_sim.wasm -- the base firmware's own pose code (base_sim/base_rig.hpp), as base_sim.exe
-// runs it for the script. KEEP IN STEP WITH virtual_chair.py's Chair.
+// line for line for the virtual joystick (no RTPS, no real joystick), with the base linkages and the
+// seat moves run by base_sim.wasm -- the base firmware's own pose code and SeatRunner on a seat moved
+// by the seat firmware's own planner (base_sim/base_rig.hpp), as base_sim.exe runs it for the
+// script. KEEP IN STEP WITH virtual_chair.py's Chair.
 //
 // Part of the virtual joystick's worker (vjoy.js puts this text in front of vjoy.worker).
 // makeLocalChair(baseWasmBytes) -> {onVjoy(body), tick(dt), snapshot()}; body / answers as the
 // script's POST /vjoy.
 
-// rammp-rtps (rammp_rtps.py) and base_message.hpp Rev C
+// rammp-rtps (rammp_rtps.py) and base_message.hpp Rev D
 const MIB_INITIALIZING = 0, MIB_IDLE = 1, MIB_ENABLED = 2, MIB_ERROR = 3;
 const REQ_DISABLE = 0, REQ_ENABLE = 1;
 const REQ_NAMES = {0: 'DISABLE', 1: 'ENABLE', 2: 'AUTONOMOUS', 3: 'SHARED'};
@@ -19,27 +20,13 @@ const MOVE_NAMES = ['IDLE', 'MOVING', 'REACHED', 'REFUSED', 'STOPPED'];
 const BRAKES_ENGAGED = 1, BRAKES_RELEASING = 2, BRAKES_RELEASED = 3;
 const BRAKE_NAMES = ['UNKNOWN', 'ENGAGED', 'RELEASING', 'RELEASED'];
 const ACTION_RELEASE = 1, ACTION_ENGAGE = 2;
-const SEAT_STOP = 0, SEAT_POINT = 1, SEAT_SWIVEL = 2;
-const SEAT_POSE_VALID = 1, SWIVEL_VALID = 2, SEAT_PRESENT = 4;
+const SEAT_STOP = 0, SEAT_POINT = 1, SEAT_SWIVEL = 2, SEAT_SWIVEL_ZERO = 3, SEAT_SWIVEL_JOG = 4;
+const SEAT_KIND_NAMES = ['STOP', 'POINT', 'SWIVEL', 'SWIVEL_ZERO', 'SWIVEL_JOG'];
 
 // virtual_chair.py's constants (the base firmware's, 2026-12-04)
 const HOLO_CAPS = [0.15, 15.0], FWD_CAPS = [0.25, 20.0];
 const PROFILE_SCALE = {0: 0.5, 1: 0.75, 2: 1.0};
 const KEEPALIVE_S = 0.3, STICK_HOLD_S = 0.5, CENTRED = 0.05, REASON_HOLD_S = 10.0, RELEASE_S = 0.8;
-const SEAT_MM_S = 80.0, SWIVEL_DEG_S = 20.0, SWIVEL_LIMIT = 90.0;
-
-// the seat's route region (STEM_V3 operable_region.hpp kVisibility Rev E), M3 frame, mm
-const SEAT_REGION = [[-38.4, 368.3], [-39.0, 423.8], [-37.0, 427.2], [-35.0, 460.4], [-27.0, 494.2], [-13.0, 524.4], [1.8, 543.0], [25.8, 559.0], [51.7, 567.0], [86.4, 569.0], [97.8, 566.9], [101.0, 560.3], [106.6, 556.2], [152.8, 544.8], [190.3, 531.3], [220.4, 516.9], [243.2, 504.4], [246.9, 500.4], [268.9, 458.3], [285.0, 406.3], [287.0, 379.2], [289.0, 375.8], [287.0, 321.8], [279.7, 291.0], [247.2, 287.0], [208.5, 274.7], [178.1, 260.5], [140.1, 234.8], [109.2, 246.8], [88.2, 251.0], [51.8, 251.0], [39.1, 248.9], [5.5, 237.1], [-18.6, 246.8], [-23.0, 253.8], [-33.0, 307.8]];
-const SEAT_HOME_M3 = [66.0, 208.5];
-function seatPointOk(x, y) {
-  const px = x + SEAT_HOME_M3[0], py = y + SEAT_HOME_M3[1];
-  let inside = false;
-  for (let i = 0, j = SEAT_REGION.length - 1; i < SEAT_REGION.length; j = i++) {
-    const [ax, ay] = SEAT_REGION[i], [bx, by] = SEAT_REGION[j];
-    if ((ay > py) !== (by > py) && px < (bx - ax) * (py - ay) / (by - ay) + ax) inside = !inside;
-  }
-  return inside;
-}
 
 function poseWire(name) { // [BasePose, height_in]
   if (name === 'holo') return [POSE_HOLONOMIC, 0];
@@ -84,7 +71,7 @@ async function makeBaseSim(bytes, note) {
   const logs = () => { let n; while ((n = e.bs_log())) note('base: ' + read(n)); };
   if (!e.bs_init()) { logs(); throw new Error('base_sim: HOME is not reachable'); }
   logs();
-  let status = null, sentBlock = null, lastTick = 0, lastStatus = 0;
+  let status = null, sentBlock = null, sentSeatBlock = null, lastTick = 0, lastStatus = 0;
   const sim = {
     send(line) {
       const b = enc.encode(line.slice(0, 4000));
@@ -94,6 +81,7 @@ async function makeBaseSim(bytes, note) {
       logs();
     },
     block(why) { if (why !== sentBlock) { sentBlock = why; sim.send(('block ' + why).trim()); } },
+    seatBlock(why) { if (why !== sentSeatBlock) { sentSeatBlock = why; sim.send(('seatblock ' + why).trim()); } },
     get: () => status,
     tick() { // 20 Hz, the status every 100 ms (as base_sim.exe)
       const now = performance.now();
@@ -114,8 +102,6 @@ async function makeLocalChair(baseBytes) {
     stick: [0, 0, 0], button: 0, stickAt: 0, stickTimes: [],
     world: [0, 0, 0], vel: [0, 0, 0],
     poseTarget: 'h3',
-    seat: [54, 81.5], swivel: 0, seatKind: SEAT_POINT, seatMove: MOVE_IDLE, seatTarget: [54, 81.5], swivelTarget: 0, // seat at its HOME, M3 (120, 290)
-    seatReason: '', seatSeq: null, seatCmdAt: 0, seatMoving: false, seatStart: [0, 0, 0],
     baseSeq: 0, seatStatusSeq: 0, hmiAt: 0,
   };
   const now = () => (performance.now() - t0) / 1000;
@@ -132,9 +118,9 @@ async function makeLocalChair(baseBytes) {
   const atPose = () => { const s = simStatus(); return s ? s.at : 'h3'; };
   const driveMode = () => { const a = atPose(); return a === 'holo' ? MODE_HOLONOMIC : a === 'fwd' ? MODE_FORWARD : MODE_NONE; };
   const stopPose = (why) => sim.send('stop ' + why);
-  const stopSeat = (why) => {
-    if (c.seatMoving) { c.seatMoving = false; c.seatMove = MOVE_STOPPED; c.seatReason = why; }
-  };
+  // the seat: base_sim's SeatRunner (the rig's log says what happened)
+  const seatBlocked = () => !ready() ? 'BASE NOT READY' : c.brakes !== BRAKES_RELEASED ? 'BRAKES ON' : ''; // driving is fine (base Rev L)
+  const stopSeat = (why) => sim.send('seatstop ' + why);
   const stopAll = (why) => { stopPose(why); stopSeat(why); c.vel = [0, 0, 0]; };
 
   function onTwist(x, y, tw, buttons) {
@@ -151,7 +137,7 @@ async function makeLocalChair(baseBytes) {
     const name = REQ_NAMES[request] || String(request);
     // every request stops a pose move; a seat move all but ENABLE (base Rev L)
     stopPose(request === REQ_DISABLE ? 'DISABLE' : 'drive requested');
-    if (c.seatMoving && !(request === REQ_ENABLE && !pushAssist)) stopSeat(request === REQ_DISABLE ? 'DISABLE' : 'DRIVE REQUESTED');
+    if (!(request === REQ_ENABLE && !pushAssist)) stopSeat(request === REQ_DISABLE ? 'DISABLE' : 'DRIVE REQUESTED');
     if (request === REQ_DISABLE) {
       if (c.enabled) note('DriveCommand DISABLE: driving off (brakes stay as they are)');
       c.enabled = false; c.vel = [0, 0, 0];
@@ -180,7 +166,7 @@ async function makeLocalChair(baseBytes) {
     if (seq === c.lastBaseCmdSeq) return; // a repeat of the same press (sent 3 times)
     c.lastBaseCmdSeq = seq;
     if (action === ACTION_ENGAGE) {
-      stopAll('brakes engaged');
+      stopPose('brakes engaged'); stopSeat('BRAKES ENGAGED'); c.vel = [0, 0, 0];
       c.enabled = false; c.brakes = BRAKES_ENGAGED;
       note('BaseCommand ENGAGE_BRAKES: everything stopped, brakes ON');
     } else if (action === ACTION_RELEASE) {
@@ -199,28 +185,9 @@ async function makeLocalChair(baseBytes) {
     if (target) c.poseTarget = target;
   }
   function onSeatCommand(kind, seq, xmm, ymm, swddeg) {
-    const t = now();
-    c.hmiAt = t;
-    if (kind === SEAT_STOP) {
-      if (c.seatMoving) { stopSeat('released'); note('SeatMoveCommand STOP: seat stopped (GO let go)'); }
-      return;
-    }
-    if (seq === c.seatSeq && (c.seatMoving || c.seatMove === MOVE_REACHED || c.seatMove === MOVE_REFUSED)) {
-      c.seatCmdAt = t;
-      return;
-    }
-    c.seatSeq = seq; c.seatCmdAt = t; c.seatKind = kind;
-    const what = kind === SEAT_POINT ? 'seat' : 'swivel';
-    let why = '';
-    if (c.brakes !== BRAKES_RELEASED) why = 'BRAKES ON';
-    else if (kind === SEAT_POINT && !seatPointOk(xmm, ymm)) why = "OUTSIDE THE SEAT'S RANGE"; // driving is fine (base Rev L)
-    else if (kind === SEAT_SWIVEL && Math.abs(swddeg) > SWIVEL_LIMIT * 10) why = 'PAST THE SWIVEL LIMIT';
-    if (kind === SEAT_POINT) c.seatTarget = [xmm, ymm]; else c.swivelTarget = swddeg / 10;
-    if (why) { c.seatMove = MOVE_REFUSED; c.seatReason = why; note('SeatMoveCommand ' + what + ' refused: ' + why); return; }
-    c.seatStart = [c.seat[0], c.seat[1], c.swivel];
-    c.seatMoving = true; c.seatMove = MOVE_MOVING; c.seatReason = '';
-    note('SeatMoveCommand ' + what + ' to ' + (kind === SEAT_POINT ? '(' + xmm + ', ' + ymm + ') mm'
-         : Math.abs(swddeg / 10).toFixed(0) + ' deg ' + (swddeg > 0 ? 'L' : swddeg < 0 ? 'R' : '')) + ': moving (resent while it runs)');
+    c.hmiAt = now();
+    sim.seatBlock(seatBlocked());
+    sim.send(['seat', kind, seq & 0xFF, xmm, ymm, swddeg].join(' '));
   }
 
   function tick(dt) {
@@ -228,6 +195,7 @@ async function makeLocalChair(baseBytes) {
     if (c.brakes === BRAKES_RELEASING && t >= c.releaseDone) { c.brakes = BRAKES_RELEASED; note('brakes OFF: every drive holding'); }
     if (c.error && t - c.errorAt > REASON_HOLD_S) c.error = '';
     sim.block(poseBlocked());
+    sim.seatBlock(seatBlocked());
     sim.tick();
     // drive
     let vx = 0, vy = 0, wz = 0;
@@ -249,35 +217,8 @@ async function makeLocalChair(baseBytes) {
     c.world[0] += (c.vel[0] * cs - c.vel[1] * sn) * dt;
     c.world[1] += (c.vel[0] * sn + c.vel[1] * cs) * dt;
     c.world[2] += c.vel[2] * dt;
-    // seat
-    if (c.seatMoving) {
-      if (t - c.seatCmdAt > KEEPALIVE_S) {
-        stopSeat('no command for 300 ms');
-        note('seat move stopped: no command for 300 ms (released, or the link)');
-      } else if (c.seatKind === SEAT_POINT) {
-        const dx = c.seatTarget[0] - c.seat[0], dy = c.seatTarget[1] - c.seat[1], d = Math.hypot(dx, dy), step = SEAT_MM_S * dt;
-        if (d <= step) { c.seat = [...c.seatTarget]; c.seatMoving = false; c.seatMove = MOVE_REACHED; note('seat reached its target'); }
-        else { c.seat[0] += dx / d * step; c.seat[1] += dy / d * step; }
-      } else {
-        const d = c.swivelTarget - c.swivel, step = SWIVEL_DEG_S * dt;
-        if (Math.abs(d) <= step) { c.swivel = c.swivelTarget; c.seatMoving = false; c.seatMove = MOVE_REACHED; note('swivel reached its target'); }
-        else c.swivel += Math.sign(d) * step;
-      }
-    }
   }
 
-  function seatProgress() {
-    if (c.seatMove === MOVE_REACHED) return 100;
-    let total, left;
-    if (c.seatKind === SEAT_POINT) {
-      total = Math.hypot(c.seatTarget[0] - c.seatStart[0], c.seatTarget[1] - c.seatStart[1]);
-      left = Math.hypot(c.seatTarget[0] - c.seat[0], c.seatTarget[1] - c.seat[1]);
-    } else {
-      total = Math.abs(c.swivelTarget - c.seatStart[2]);
-      left = Math.abs(c.swivelTarget - c.swivel);
-    }
-    return total > 1e-6 ? Math.round(100 * (1 - left / total)) : 100;
-  }
   function mibFields() {
     let state, text;
     if (!ready()) { state = MIB_INITIALIZING; text = ''; }
@@ -300,13 +241,10 @@ async function makeLocalChair(baseBytes) {
             s.pct || 0, s.height || 0, s.allowed || 0, c.baseSeq,
             move === MOVE_REFUSED || move === MOVE_STOPPED ? (s.reason || '') : '', c.brakes];
   }
-  function seatFields() { // MSG_SEAT_MOVE_STATUS order
+  function seatFields() { // MSG_SEAT_MOVE_STATUS order, from base_sim's SeatRunner::status()
+    const q = (simStatus() || {}).seat || {flags: 0, kind: 0, move: MOVE_IDLE, pct: 0, x: 0, y: 0, sw: 0, tx: 0, ty: 0, tsw: 0, reason: ''};
     c.seatStatusSeq = (c.seatStatusSeq + 1) & 0xFF;
-    return [SEAT_PRESENT | SEAT_POSE_VALID | SWIVEL_VALID, c.seatKind, c.seatMove,
-            c.seatMove === MOVE_MOVING || c.seatMove === MOVE_REACHED ? seatProgress() : 0,
-            Math.round(c.seat[0]), Math.round(c.seat[1]), Math.round(c.swivel * 10),
-            Math.round(c.seatTarget[0]), Math.round(c.seatTarget[1]), Math.round(c.swivelTarget * 10), c.seatStatusSeq,
-            c.seatMove === MOVE_REFUSED || c.seatMove === MOVE_STOPPED ? c.seatReason : ''];
+    return [q.flags, q.kind, q.move, q.pct, q.x, q.y, q.sw, q.tx, q.ty, q.tsw, c.seatStatusSeq, q.reason];
   }
   function onVjoy(body) {
     for (const m of body.msgs || []) {
@@ -319,6 +257,11 @@ async function makeLocalChair(baseBytes) {
     const [x, y, tw, b] = (body.stick || [0, 0, 0, 0]);
     onTwist(Number(x), Number(y), Number(tw), Number(b));
     return {mib: mibFields(), base: baseFields(), seat: seatFields()};
+  }
+  function seatSnap(q) { // the 3D: where the seat is now (live), and the last request's state
+    if (!q) return {x: 54, y: 81.5, sw: 0, move: 'IDLE', kind: 'POINT', pct: 0, reason: '', zeroed: false};
+    return {x: q.lx ?? q.x, y: q.ly ?? q.y, sw: q.lsw ?? q.sw / 10, move: MOVE_NAMES[q.move] || String(q.move),
+            kind: SEAT_KIND_NAMES[q.kind] || String(q.kind), pct: q.pct, reason: q.reason, zeroed: !!q.zeroed};
   }
   function snapshot() {
     const t = now();
@@ -341,9 +284,7 @@ async function makeLocalChair(baseBytes) {
       base: {pose: s.pose || null, at, from: at || 'h3', to: at || 'h3', frac: 1,
              move: MOVE_NAMES[s.move ?? MOVE_IDLE], target: s.target || c.poseTarget,
              reason: s.reason || '', pct: s.pct || 0, sim: true},
-      seat: {x: Math.round(c.seat[0] * 10) / 10, y: Math.round(c.seat[1] * 10) / 10, sw: Math.round(c.swivel * 100) / 100,
-             move: MOVE_NAMES[c.seatMove], kind: c.seatKind === SEAT_SWIVEL ? 'SWIVEL' : 'POINT',
-             pct: c.seatMove === MOVE_MOVING || c.seatMove === MOVE_REACHED ? seatProgress() : 0, reason: c.seatReason},
+      seat: seatSnap(s.seat),
       reason: c.error,
       log: log.slice(-14),
     };

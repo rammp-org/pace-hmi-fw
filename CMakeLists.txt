@@ -57,6 +57,10 @@ set(CMAKE_CXX_STANDARD 20)
 # pulled in hal/assert.h. Toolchain header issue, not a BSP one.
 idf_component_get_property(tab5_lib m5stack-tab5 COMPONENT_LIB)
 target_compile_options(${tab5_lib} PRIVATE -Wno-error=attributes)
+# IDF v6.1 added esp_lcd_dpi_panel_event_callbacks_t::on_vsync; video.cpp's initializer
+# predates it, so -Wmissing-field-initializers fires (fatal under -Werror). The member is
+# left zero (no callback), as before. Only needed building with v6.1+ (CI uses v6.0).
+target_compile_options(${tab5_lib} PRIVATE -Wno-error=missing-field-initializers)
 
 # ThorVG's base64 decoder guards with `encoded[3] < 0` on a `const char*`.
 # `char` is unsigned on RISC-V, so that test is always false and GCC raises

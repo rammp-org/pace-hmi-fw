@@ -1,7 +1,10 @@
 #pragma once
 // The virtual chair's base: the base firmware's OWN pose code (BaseController + PoseRunner from
 // prototype-fw/base_linkage/main, the files the board builds) on 8 simulated Eyou actuators
-// (sim/eyou_motor.hpp: trapezoid moves in real time) at the firmware's own settings.
+// (sim/eyou_motor.hpp: trapezoid moves in real time) at the firmware's own settings; and its seat
+// moves (since 2026-12-08): the base's own SeatRunner + seat_hooks.hpp (the joystick's seat page)
+// on a simulated seat (sim/stem_seat.hpp: the seat firmware's own route planner, LevelTrajectory,
+// at its speeds; the swivel unzeroed after power-on, as the chair).
 // Shared by base_sim.cpp (base_sim.exe: the script's helper, stdin / stdout) and base_sim_web.cpp
 // (base_sim.wasm: the same inside virtual_joystick.html).
 //
@@ -9,9 +12,14 @@
 //   pose <holo|fwd|h3..h9|none> <press 0..255>   a BasePoseCommand (resent while it runs)
 //   stop <why>                                   PoseRunner::stop (stick, DISABLE, brakes, ...)
 //   block <why>                                  why a move may not start ("block" alone: free)
+//   seat <kind> <seq> <x_mm> <y_mm> <swivel_ddeg> a SeatMoveCommand (base_message.hpp Rev D kinds)
+//   seatstop <why>                               SeatRunner::stop (DISABLE, brakes engaged, ...)
+//   seatblock <why>                              why a seat move may not start ("seatblock": free)
 // Status (status_json): {"ready","at","move","target","pct","height","allowed","reason","active",
 //   "moving","pose":{"corner":{"FL":s,...},"mid":{"L":[d1,d2],"R":[d1,d2]}}} -- the pose in the
-//   3D page's terms (corner s; middle cranks as the change from the CAD pose).
+//   3D page's terms (corner s; middle cranks as the change from the CAD pose),
+//   "seat":{SeatMoveStatus: "flags","kind","move","pct","x","y","sw","tx","ty","tsw","reason";
+//   live, for the 3D: "lx","ly" (mm from the CAD home), "lsw" (where it faces, deg), "zeroed"}.
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -23,6 +31,7 @@
 
 #include "base_controller.hpp"
 #include "pose_runner.hpp"
+#include "seat_hooks.hpp" // includes sim/stem_seat.hpp (the simulated seat) and seat_runner.hpp
 
 namespace base_rig {
 
@@ -62,6 +71,10 @@ struct Rig {
   std::unique_ptr<BaseController> c;
   std::unique_ptr<PoseRunner> runner;
   std::string blocked;
+  stem::StemSeat seat;
+  std::unique_ptr<SeatRunner> seat_runner;
+  std::string seat_blocked;
+  int ticks{0};
   std::atomic<bool> planned{false};
   std::function<void(const std::string &)> log;
 
@@ -123,6 +136,14 @@ struct Rig {
         .log = [this](const std::string &s) { log(s); },
         .level_speed_mm_s = 40.0f, // main.cpp's: heights at 40 mm/s
     });
+    // the seat at its HOME, the swivel facing forward with no zero (as after a power-on)
+    if (!seat.controller().init()) {
+      log("seat HOME not reachable");
+      return false;
+    }
+    seat.swivel().init(0.0f);
+    seat_runner = std::make_unique<SeatRunner>(stem_seat_hooks(seat, [this] { seat.stop(); }));
+    seat_runner->set_blocked([this] { return seat_blocked; });
     return true;
   }
 
@@ -152,6 +173,26 @@ struct Rig {
       runner->stop(rest.empty() ? "stop" : rest);
     } else if (cmd == "block") {
       blocked = rest;
+    } else if (cmd == "seat") {
+      std::istringstream a(rest);
+      int kind = 0, seq = 0, x = 0, y = 0, sw = 0;
+      a >> kind >> seq >> x >> y >> sw;
+      const rammp::SeatMoveCommand m{static_cast<rammp::SeatMoveKind>(kind), static_cast<uint8_t>(seq & 0xFF),
+                                     static_cast<int16_t>(x), static_cast<int16_t>(y), static_cast<int16_t>(sw)};
+      const auto line = seat_runner->command(m);
+      if (!line.empty()) {
+        log(line);
+        if (m.kind == rammp::SeatMoveKind::POINT && seat_runner->moving()) {
+          char d[96];
+          std::snprintf(d, sizeof(d), "  seat plan: %.1f s%s", seat.controller().last_duration(),
+                        seat.controller().last_routed() ? ", routed around the region's edge" : ", straight");
+          log(d);
+        }
+      }
+    } else if (cmd == "seatstop") {
+      if (seat_runner->stop(rest.empty() ? "stop" : rest)) log("seat move stopped: " + rest);
+    } else if (cmd == "seatblock") {
+      seat_blocked = rest;
     }
   }
 
@@ -159,6 +200,10 @@ struct Rig {
   void tick() {
     if (planned) runner->tick();
     c->watchdog_tick();
+    if (++ticks % 2 == 0) { // 10 Hz, as the link's seat_moves timer
+      const auto line = seat_runner->tick();
+      if (!line.empty()) log(line);
+    }
   }
 
   std::string status_json() {
@@ -180,7 +225,19 @@ struct Rig {
     } else {
       o << ",\"pose\":null";
     }
-    o << "}";
+    const auto ss = seat_runner->status();
+    o << ",\"seat\":{\"flags\":" << static_cast<int>(ss.flags) << ",\"kind\":" << static_cast<int>(ss.kind)
+      << ",\"move\":" << static_cast<int>(ss.move) << ",\"pct\":" << static_cast<int>(ss.progress_pct)
+      << ",\"x\":" << ss.x_mm << ",\"y\":" << ss.y_mm << ",\"sw\":" << ss.swivel_ddeg << ",\"tx\":" << ss.target_x_mm
+      << ",\"ty\":" << ss.target_y_mm << ",\"tsw\":" << ss.target_swivel_ddeg << ",\"reason\":" << json_str(ss.reason);
+    auto &sc = seat.controller();
+    const auto sp = sc.snapshot(false);
+    const auto &ref = sc.config().reference;
+    o.precision(2);
+    if (sp.pose_valid) // the wire frame, as seat_hooks.hpp's pose hook
+      o << ",\"lx\":" << sp.pose_x + ref.x - 66.0f << ",\"ly\":" << sp.pose_y + ref.y - 208.5f;
+    o << ",\"lsw\":" << seat.swivel().physical_deg() << ",\"zeroed\":" << (seat.swivel().snapshot().zero_valid ? "true" : "false")
+      << "}}";
     return o.str();
   }
 };

@@ -1,6 +1,6 @@
 # Virtual chair
 
-**Rev E — 2026-12-04**
+**Rev G — 2026-12-08**
 
 | Rev | Date | Change |
 |---|---|---|
@@ -9,6 +9,8 @@
 | C | 2026-12-04 | Base poses run by the base firmware's own pose code (`base_sim.exe`): the 3D moves through the chair's real stages. Press and hold to confirm, then moves run on their own (ProtoBOB). Seat while driving (the panel's checkbox = the joystick's Skunk Works switch). |
 | D | 2026-12-04 | Speeds 2x, matching the chair firmware (base linkages 20 °/s, heights 40 mm/s, seat 80 mm/s here, swivel 20 °/s); the hold to start is 1 s; the seat map has forward on the left. |
 | E | 2026-12-04 | Two separate tools: `virtual_joystick.html` (open the file, no script: joystick + chair + base pose code all in the page) and the script + `chair3d.html` (the real joystick only). Speed buttons Slow / Fast. |
+| F | 2026-12-08 | Matched to the Dec 8 code: today's joystick screens (seat map Rev E, presets from HOME, swivel L1° / Set 0° / R1°); today's base pose code; **seat moves run by the base's own SeatRunner + seat hooks on a seat moved by the seat firmware's own planner** (`LevelTrajectory`: the straight line or the route around the region's edge, 24 °/s, 40 °/s²), replacing the 80 mm/s straight line; the swivel starts with no zero, as after a power-on (base_message.hpp Rev D SWIVEL_ZERO / SWIVEL_JOG). Both tools. |
+| G | 2026-12-08 | 3D view fixed for laptops at 150 % display scaling (the chair showed huge and off to the side). Follow keeps the chair in the middle: drag turns around it, scroll / pinch zooms; double-click the 3D to get back to Follow. Both pages. |
 
 Two tools, for the two joysticks:
 
@@ -16,7 +18,7 @@ Two tools, for the two joysticks:
   → open in the browser, like the base and STEM consoles). No script, no cable, no network. The
   joystick's own screens, the chair and the base firmware's own pose code all run in the page.
 - **Real joystick: `../virtual_chair.py` + `chair3d.html`** — the laptop stands in for the base:
-  the joystick talks to it exactly as it talks to the base (`main/base_message.hpp` Rev C + the
+  the joystick talks to it exactly as it talks to the base (`main/base_message.hpp` Rev D + the
   rammp-rtps MibStatus), over the Ethernet cable, and the page (served by the script) shows the
   chair in 3D moving with the joystick. A browser cannot do this on its own: it cannot speak the
   joystick's RTPS (UDP), give it its address (DHCP) or run `base_sim.exe`.
@@ -35,9 +37,12 @@ Files:
   `web/chair_local.worker` are the same chair: a change to how it answers goes in both.**
 - `base_sim.exe` / `base_sim.wasm` — the base's linkages, run by the base firmware's own
   `BaseController` + `PoseRunner` (prototype-fw `base_linkage/main`, the files the board builds)
-  on 8 simulated actuators at the firmware's profile (20 °/s, 40 °/s² since 2026-12-04): `.exe`
-  for the script (Windows, nothing to install), `.wasm` inside `virtual_joystick.html`. Both from
-  `base_sim/` (`base_rig.hpp` is the shared rig).
+  on 8 simulated actuators at the firmware's profile (20 °/s, 40 °/s² since 2026-12-04); and the
+  joystick's seat moves, run by the base's own `SeatRunner` + `seat_hooks.hpp` on a simulated
+  seat (`base_sim/sim/stem_seat.hpp`: STEM_V3's `LevelTrajectory` planner at the seat
+  controller's defaults, and the swivel at `SeatSwivel`'s). `.exe` for the script (Windows,
+  nothing to install), `.wasm` inside `virtual_joystick.html`. Both from `base_sim/`
+  (`base_rig.hpp` is the shared rig).
 - `hmi_screen.wasm` — the joystick's screens (~2.4 MB). Built from `hmi_web/`.
 - `web/` — the pages' source. `base_kin.js` and `stem_kin.js` are copied verbatim from
   prototype-fw `base_linkage/web/src/app.js` and `STEM_V3/web/src` (shell.html, app3d.js).
@@ -74,6 +79,10 @@ page's address skips drawing the 3D (a machine with no graphics card; the rest s
 
 ## Virtual joystick (`virtual_joystick.html`)
 
+The 3D view (both pages): **Follow** keeps the chair in the middle as it drives (drag: turn
+around it; two-finger scroll or pinch: zoom). Iso / Side / Top are fixed views (shift + drag
+pans). Lost the chair: double-click the 3D, or press Follow.
+
 The left panel is the joystick: its screen (touch it with the mouse), the stick (drag the knob;
 it springs back to centre), the stick's top button, and the twist slider (it springs back too). Keys: W A S D or the arrows = the stick, Q / E =
 twist, Space = the top button.
@@ -93,12 +102,14 @@ twist, Space = the top button.
   Works (ProtoBOB is always on; Seat while driving is the checkbox), stick focus navigation, sounds and haptics (a refusal flashes
   the screen's frame red, a completed hold green), the e-stop.
 - **The chair is in the page**: `web/chair_local.worker` (the script's `Chair`, ported) with the
-  base firmware's pose code (`base_sim.wasm`), in the joystick's own thread, so a slow 3D view
-  does not slow either. The base's stored routes are worked out as the page loads (~0.2 s).
+  base firmware's pose code and seat moves (`base_sim.wasm`), in the joystick's own thread, so a
+  slow 3D view does not slow either. The base's stored routes are worked out as the page loads
+  (~0.2 s).
 
-Rebuilding `base_sim.wasm` (with `base_sim.exe`, after a change to base_linkage's pose code):
-the same clang, then `BASE=<prototype-fw>/base_linkage ./base_sim/build_web.sh`, then rebuild the
-pages.
+Rebuilding `base_sim.wasm` (with `base_sim.exe`, after a change to base_linkage's pose code or
+seat moves, or the seat's planner): the same clang, then
+`BASE=<prototype-fw>/base_linkage ./base_sim/build_web.sh` (it finds `STEM_V3` next to
+`base_linkage`, and the rammp-rtps messages in `external/`), then rebuild the pages.
 
 Rebuilding `hmi_screen.wasm` (after a change to `protobob.cpp` or `components/ui`): Linux or
 WSL with clang 18 and the wasm32 libraries (`apt install clang lld wasi-libc
@@ -112,8 +123,20 @@ Simulated the way the base answers: MibStatus (INITIALIZING 1 s, ERROR "BRAKES O
 brakes are on, IDLE, ENABLED), release 0.8 s, ENABLE only at HOLO / FWD and only after the stick
 has been back to centre, the stick mapping and speed caps (holonomic 0.15 m/s 15°/s, forward
 0.25 m/s 20°/s, × 50/75/100 % profile), the 500 ms stick timeout, the 300 ms dead-man on every
-move, the seat region and swivel limits, seat moves while driving (base Rev L: ENABLE does not
-stop a seat move, DISABLE does).
+move, seat moves while driving (base Rev L: ENABLE does not stop a seat move, DISABLE does).
+
+**Seat moves are the firmware's own** (`base_sim`): the base's `SeatRunner` (seat_runner.hpp:
+the dead-man, one shots, "OUTSIDE THE SEAT'S RANGE", "JOG TOO LARGE", "STOPPED SHORT", the
+pose read every 500 ms, so the joystick's map dot moves in steps as on the chair) and its
+`seat_hooks.hpp` (the frames, the route-region check), on a seat moved by STEM_V3's own
+`LevelTrajectory` with `StemController`'s checks and defaults: the straight line when it stays
+inside the operable range, else the route around the region's edge; 4 rpm = 24 °/s on the
+fastest pair (cap 36), 40 °/s²; the controller's refusals ("unreachable", "outside position
+limits"). The seat starts at its HOME (M3 120, 290). The swivel as `SeatSwivel`: 20 °/s, ±90°,
+jogs at 5 °/s, and **no zero at start** (as after a power-on): Turn seat is refused ("swivel
+zero not confirmed since boot") until Set 0°; L1° / R1° work without it. The chair's log shows
+the runner's lines and the plan ("seat plan: 2.0 s, straight" / "routed around the region's
+edge").
 
 **Base poses are the firmware's own** (`base_sim.exe`): the stored routes worked out at start as
 the board does after boot (0.1 s here, ~1 min on the board), the same stages in the same order
@@ -126,12 +149,17 @@ step 2/4: ML + MR ..."). If `base_sim.exe` is missing or will not start, the log
 3D falls back to a straight blend between poses (NOT the chair's stages).
 
 Rebuilding `base_sim.exe` (after a change to base_linkage's `pose_runner`, `pose_planner`,
-`base_controller`, `base_geometry` or `base_calibration`, so the 3D keeps moving as the chair
-does): Linux or WSL with g++ 13 and `g++-mingw-w64-x86-64-posix`, then
-`BASE=<prototype-fw>/base_linkage ./base_sim/build.sh`.
+`base_controller`, `base_geometry`, `base_calibration`, `seat_runner` or `seat_hooks`, or
+STEM_V3's `level_trajectory`, `route_planner`, `operable_region` / `operable_range` or `ik_5bar`,
+so the 3D keeps moving as the chair does): Linux or WSL with g++ 13 and
+`g++-mingw-w64-x86-64-posix`, then `BASE=<prototype-fw>/base_linkage ./base_sim/build.sh`.
+`base_sim/sim/stem_seat.hpp` copies `StemController`'s and `SeatSwivel`'s defaults and refusal
+texts: check it when those change.
 
-Not simulated: the seat's route around the edge of its region (straight line here), CAN, the
-e-stop, motor torque and load (the simulated actuators always keep up).
+Not simulated: CAN, the e-stop, motor torque and load (the simulated actuators always keep up);
+for the seat, the drives' lag behind the streamed plan and the level guard (the sim follows the
+plan exactly, so a real move may take a little longer), the stop ramp (the sim stops at once),
+the swivel motor's own ramp, and where the seat was left (the sim always starts at HOME).
 
 **The seat's place on the base is a guess**: neither CAD has the mounting, so the seat stands
 centred on the linkage platform, facing forward. `?seatdx=&seatdy=&seatdz=` (mm; +x rear, +y up,
