@@ -82,6 +82,9 @@ PARENTS: dict[str, str] = {
     "ui_ModeManual": "ui_DriveContent",
     "ui_ModeAssist": "ui_DriveContent",
     "ui_ModeAuto": "ui_DriveContent",
+    # and the omni chair's two steering-mode buttons
+    "ui_ModeWheelChair1": "ui_DriveContent",
+    "ui_ModeOmni": "ui_DriveContent",
 
     # JoystickScreen: the three axis bars, the button counter, and the label
     # joystick_cal.cpp prompts in

@@ -703,6 +703,53 @@ static void drive_mode_publish_observer(lv_observer_t *, lv_subject_t *subject) 
   drive_profile_published.store(static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)));
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// DriveScreen: steering mode, for the omni chair
+//
+// Wheelchair (0) or Omni (1): how the omni chair maps the stick to its motion.
+// Not a rammp-rtps field: it rides the drive stick, as kOmniModeBit in
+// XYTwist.buttons, so every sample carries it and a lost one is replaced 33 ms
+// later. The chair has nowhere to report it back, so unlike the profile buttons
+// these highlight the selection itself. Wheelchair at boot, not remembered.
+/////////////////////////////////////////////////////////////////////////////
+
+static constexpr uint32_t kOmniModeBit = 0x100;
+static lv_subject_t steer_mode_subject;
+// Mirrored for the ADC task, which publishes the stick without the LVGL lock.
+static std::atomic<bool> steer_omni{false};
+static int32_t kSteerWheelchair = 0;
+static int32_t kSteerOmni = 1;
+
+static void steer_mode_click_cb(lv_event_t *e) {
+  const int32_t mode = *static_cast<const int32_t *>(lv_event_get_user_data(e));
+  steer_omni.store(mode == kSteerOmni);
+  lv_subject_set_int(&steer_mode_subject, mode);
+}
+
+static void steer_mode_button_observer(lv_observer_t *observer, lv_subject_t *subject) {
+  lv_obj_t *button = lv_observer_get_target_obj(observer);
+  const int32_t mine = *static_cast<const int32_t *>(lv_observer_get_user_data(observer));
+  lv_obj_set_state(button, LV_STATE_CHECKED, lv_subject_get_int(subject) == mine);
+}
+
+static void bind_steer_mode_button(lv_obj_t *button, int32_t *mode) {
+  if (button == nullptr) {
+    return;
+  }
+  lv_obj_add_event_cb(button, steer_mode_click_cb, LV_EVENT_CLICKED, mode);
+  nav_mirror_states(button);
+  lv_subject_add_observer_obj(&steer_mode_subject, steer_mode_button_observer, button, mode);
+}
+
+// The drive stick's buttons: the stick's own, plus the steering mode.
+static rammp::Buttons drive_stick_buttons() {
+  uint32_t bits = joy_button_pressed.load() ? static_cast<uint32_t>(rammp::Buttons::JOYSTICK) : 0;
+  if (steer_omni.load()) {
+    bits |= kOmniModeBit;
+  }
+  return static_cast<rammp::Buttons>(bits);
+}
+
 // MibStatus.speed is metres per second; the label shows mph to one decimal.
 // Any task: pure arithmetic, no LVGL.
 static int32_t speed_display_tenths(float mps) {
@@ -5957,10 +6004,14 @@ extern "C" void app_main(void) {
   lv_timer_create(battery_poll_cb, kBatteryPollMs, nullptr);
   lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, ui_SpeedValue, nullptr);
   lv_subject_init_int(&drive_profile_subject, static_cast<int32_t>(rammp::DriveProfile::NORMAL));
-  bind_drive_profile_button(ui_ModeManual, &kProfileHigh);
+  // Labelled Low / Normal / High, top to bottom
+  bind_drive_profile_button(ui_ModeManual, &kProfileLow);
   bind_drive_profile_button(ui_ModeAssist, &kProfileNormal);
-  bind_drive_profile_button(ui_ModeAuto, &kProfileLow);
+  bind_drive_profile_button(ui_ModeAuto, &kProfileHigh);
   lv_subject_add_observer(&drive_profile_subject, drive_mode_publish_observer, nullptr);
+  lv_subject_init_int(&steer_mode_subject, kSteerWheelchair);
+  bind_steer_mode_button(ui_ModeWheelChair1, &kSteerWheelchair);
+  bind_steer_mode_button(ui_ModeOmni, &kSteerOmni);
   // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
   // taking any observer already on it with it, and bind_mcb_lost_panel below watches
   // this one so the drive screen can show a refused exit.
@@ -6940,7 +6991,7 @@ extern "C" void app_main(void) {
                            (calibrating || !stick_drives.load() || stick_wait_centre.load());
       adc_published = rtps_comms_publish_adc(
           neutral ? 0.0f : stick_x, neutral ? 0.0f : stick_y, neutral ? 0.0f : stick.z(),
-          joy_button_pressed.load() ? rammp::Buttons::JOYSTICK : rammp::Buttons::NONE);
+          drive_stick_buttons());
 
       // On SeatControlScreen the stick goes to the seat or the swivel instead, on
       // that one's own topic, as it is. Only while it is up (stick_seat), then a
