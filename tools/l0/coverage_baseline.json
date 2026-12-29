@@ -4,6 +4,26 @@
     "components/fw_core/TOTAL": {
       "lines": 98.6,
       "branches": 85.9
+    },
+    "components/hmi_format/src/diag.cpp": {
+      "lines": 100.0,
+      "branches": null
+    },
+    "components/hmi_format/src/net.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "components/hmi_format/src/speed.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "components/hmi_format/src/stepper.cpp": {
+      "lines": 100.0,
+      "branches": 80.95
+    },
+    "components/hmi_format/src/topbar.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
     }
   }
 }

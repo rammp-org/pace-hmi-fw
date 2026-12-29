@@ -11,7 +11,6 @@
       "main/da7280.hpp": 42,
       "main/hmi_rtps_spec.hpp": 28,
       "main/lv_mem_psram.c": 1,
-      "main/main.cpp": 1,
       "main/sample_ui_home.c": 2,
       "main/sample_ui_seat_adjustment.c": 3
     },
@@ -46,7 +45,7 @@
       "main/remote_ui.hpp": 1
     },
     "lines": {
-      "main/main.cpp": 4579,
+      "main/main.cpp": 4518,
       "main/selftest.cpp": 1045
     },
     "locks": {
