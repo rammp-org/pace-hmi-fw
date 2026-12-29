@@ -113,8 +113,8 @@ void feed(char c) {
 // the next heap block (the stream's own lock). An espp line (one fwrite) that
 // filled the buffer to the byte, then an IDF line (vprintf), wrote its 'E'
 // there; the next heap walk took 0x45 for a free block of 0x44 and faulted
-// (a boot panic on 2026-10-06, on the October refactor's image). Here the only buffer is `line`, and put() never writes
-// past it.
+// (a boot panic on 2026-10-06, on the October refactor's image). Here the only buffer is `line`,
+// and put() never writes past it.
 int tee_put(char c, FILE *);
 int tee_flush(FILE *);
 
