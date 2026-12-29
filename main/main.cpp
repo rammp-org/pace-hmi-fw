@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <sys/time.h>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "m5stack-tab5.hpp"
@@ -62,6 +63,11 @@
 #include "hmi_service_link.hpp"
 #include "hmi_ui/bench_pin_view.hpp"
 #include "hmi_ui/button_grid.hpp"
+#include "hmi_ui/colours.hpp"
+#include "hmi_ui/link_state.hpp"
+#include "hmi_ui/rtps_label_view.hpp"
+#include "hmi_ui/shared_subjects.hpp"
+#include "hmi_ui/status_band_view.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
@@ -378,135 +384,31 @@ static void gpio48_panel_observer(lv_observer_t *observer, lv_subject_t *subject
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// MCB status panel
-//
-// One observer serves both labels on every DriveBand instance. It sets
-// the text (from the shared spec, so the MCB's logs and these labels use the
-// same words) and the colour — a style property, which has no built-in
-// binding, hence an observer rather than lv_label_bind_text.
+// The status band and the RTPS label (components/hmi_ui)
 /////////////////////////////////////////////////////////////////////////////
 
-// Which enum a label is showing. Passed as observer user_data; non-const
-// because lv_subject_add_observer_obj takes a void*.
-enum class StatusKind { kDriveStatus, kState };
-static StatusKind kDriveStatusKind = StatusKind::kDriveStatus;
-static StatusKind kStateKind = StatusKind::kState;
+// The views carry the link state in an enum of their own, with these values.
+static_assert(std::to_underlying(hmi::ui::LinkState::NET_FAILED) ==
+              std::to_underlying(RtpsLinkState::NET_FAILED));
+static_assert(std::to_underlying(hmi::ui::LinkState::LINK_DOWN) ==
+              std::to_underlying(RtpsLinkState::LINK_DOWN));
+static_assert(std::to_underlying(hmi::ui::LinkState::NO_IP) ==
+              std::to_underlying(RtpsLinkState::NO_IP));
+static_assert(std::to_underlying(hmi::ui::LinkState::NO_PEER) ==
+              std::to_underlying(RtpsLinkState::NO_PEER));
+static_assert(std::to_underlying(hmi::ui::LinkState::CONNECTED) ==
+              std::to_underlying(RtpsLinkState::CONNECTED));
 
-static constexpr uint32_t kStatusOrange = 0xFF8C00; // network up, nothing peering
-// Shown instead of a stale drive-status/state: the MCB has gone quiet, so the
-// last value it sent is no longer something the HMI can stand behind.
-static constexpr const char *kStatusUnknownText = "---";
-
-// Bound to both the label's own value subject and rtps_link_subject, so it is
-// re-run either when the MCB says something new or when the link changes. The
-// subject argument is therefore ignored: whichever one fired, the answer
-// depends on both.
-static void mcb_status_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const auto kind = *static_cast<const StatusKind *>(lv_observer_get_user_data(observer));
-  // Theme colours, not literals: the day theme's green and red are darker, so
-  // they still read on white. Re-run on a theme switch (rtps_poll_cb notifies).
-  const lv_color_t ok = lv_color_hex(ui_get_theme_value(_ui_theme_color_ok));
-  const lv_color_t alert = lv_color_hex(ui_get_theme_value(_ui_theme_color_alert));
-  const lv_color_t muted = lv_color_hex(ui_get_theme_value(_ui_theme_color_text_muted));
-  auto show = [label](const char *text, lv_color_t colour) {
-    lv_label_set_text(label, text);
-    lv_obj_set_style_text_color(label, colour, LV_PART_MAIN);
-  };
-
-  const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-                         RtpsLinkState::CONNECTED;
-  const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-
-  // DRIVE is two words, per spec: ACTIVE in green while the chair is driving,
-  // LOCKED in red whenever it is not -- locked here, a fault, the link down, or
-  // the MIB simply not enabled. It is the one thing the user has to act on
-  // before anything moves, and the spec gives it the alert colour for that.
-  // Locked outranks everything: the chair does not drive until it is asked to,
-  // whatever the MIB says. SHARED drives from the Drive screen like ENABLED, and
-  // in AUTONOMOUS another node drives while the HMI stays locked. The full word,
-  // not "AUTO", which is a drive mode (446 of the cell's 468 px). In PUSH_ASSIST an
-  // assistant drives from the handle, the HMI locked the same way.
-  if (kind == StatusKind::kDriveStatus) {
-    const bool unlocked = lv_subject_get_int(&locked_subject) == 0 && connected;
-    if (connected && state == rammp::MibSystemState::AUTONOMOUS) {
-      show("AUTONOMOUS", ok);
-    } else if (connected && state == rammp::MibSystemState::PUSH_ASSIST) {
-      show("PUSH ASSIST", ok);
-    } else if (unlocked && state == rammp::MibSystemState::SHARED) {
-      show("SHARED", ok);
-    } else if (unlocked && state == rammp::MibSystemState::ENABLED) {
-      show("ACTIVE", ok);
-    } else {
-      show("LOCKED", alert);
-    }
-    return;
-  }
-
-  // STATE: no live link means no current answer, whatever arrived last.
-  if (!connected) {
-    show(kStatusUnknownText, muted);
-    return;
-  }
-  // The MIB's own wording wins when it sends one ("M2 ERROR"); the colour still
-  // comes from the state, so it can say anything and still read as a fault.
-  const char *override_text = lv_subject_get_string(&state_text_subject);
-  const bool overridden = override_text != nullptr && override_text[0] != '\0';
-  switch (state) {
-  case rammp::MibSystemState::IDLE:
-  case rammp::MibSystemState::ENABLED:
-  case rammp::MibSystemState::AUTONOMOUS:
-  case rammp::MibSystemState::SHARED:
-  case rammp::MibSystemState::PUSH_ASSIST:
-    show(overridden ? override_text : "OK", ok);
-    return;
-  case rammp::MibSystemState::INITIALIZING:
-    // Not a fault and not yet OK. "STARTING" rather than the enum's name, which
-    // does not fit the cell.
-    show(overridden ? override_text : "STARTING", muted);
-    return;
-  case rammp::MibSystemState::ERROR:
-    show(overridden ? override_text : "ERROR", alert);
-    return;
-  case rammp::MibSystemState::ESTOP:
-    show(overridden ? override_text : "E-STOP", alert);
-    return;
-  default:
-    // A value this firmware does not know -- what a MIB running ahead of it
-    // sends. Neutral, per rammp-rtps#14; mcb_ready() still refuses it.
-    show(overridden ? override_text : kStatusUnknownText, muted);
-    return;
-  }
-}
-
-// Binds one DriveBand instance's two labels to the two subjects. Called once
-// per instance at startup, and again by the *_ensure function of each screen
-// built on demand, since destroying a screen takes its bindings with it.
-static void bind_status_panel(lv_obj_t *panel) {
-  if (panel == nullptr) {
-    return;
-  }
-  lv_obj_t *drive_label = ui_comp_get_child(panel, UI_COMP_DRIVEBAND_DRIVECELL_DRIVEVALUE);
-  lv_obj_t *state_label = ui_comp_get_child(panel, UI_COMP_DRIVEBAND_STATECELL_STATEVALUE);
-  lv_subject_add_observer_obj(&mib_state_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&mib_state_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  // Further observers, so losing the link or receiving a new override repaints
-  // them even though the enum said nothing new. All are object-bound and die
-  // with the label.
-  lv_subject_add_observer_obj(&rtps_link_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&rtps_link_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  lv_subject_add_observer_obj(&drive_text_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&state_text_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  // The drive cell reads LOCKED while locked, so it re-runs on that too.
-  lv_subject_add_observer_obj(&locked_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-}
+static constexpr hmi::ui::SharedSubjects shared_subjects{
+    .locked = &locked_subject,
+    .mib_state = &mib_state_subject,
+    .rtps_link = &rtps_link_subject,
+    .rtps_blink = &rtps_blink_subject,
+    .drive_text = &drive_text_subject,
+    .state_text = &state_text_subject,
+};
+static constinit hmi::ui::StatusBandView status_band({.shared = &shared_subjects});
+static constinit hmi::ui::RtpsLabelView rtps_label({.shared = &shared_subjects});
 
 /////////////////////////////////////////////////////////////////////////////
 // Joystick mapping
@@ -564,50 +466,6 @@ static void stick_apply_cal(espp::Joystick &stick, const JoystickCal &cal) {
 /////////////////////////////////////////////////////////////////////////////
 
 static constexpr uint32_t kRtpsPollMs = 250;
-
-// Bound to rtps_link_subject and rtps_blink_subject both; reads both regardless
-// of which one fired.
-static void rtps_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const auto state = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject));
-
-  uint32_t color = ui_get_theme_value(_ui_theme_color_alert);
-  bool blink = false;
-  switch (state) {
-  case RtpsLinkState::NET_FAILED: // no hardware and no link are both "there is
-  case RtpsLinkState::LINK_DOWN:  // no network", and neither is worth blinking
-    color = ui_get_theme_value(_ui_theme_color_alert);
-    break;
-  case RtpsLinkState::NO_IP:
-    color = kStatusOrange;
-    break;
-  case RtpsLinkState::NO_PEER: // link is fine, nobody is talking - the one
-    color = kStatusOrange;     // state worth drawing the eye to
-    blink = true;
-    break;
-  case RtpsLinkState::CONNECTED:
-    // The theme's green, not a literal: the day theme's is darker, so it
-    // still reads against white.
-    color = ui_get_theme_value(_ui_theme_color_ok);
-    break;
-  }
-  lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
-  // Blink on opacity rather than colour: the label keeps its size so nothing in
-  // the bar reflows, and it reads the same against either theme.
-  const bool visible = !blink || lv_subject_get_int(&rtps_blink_subject) != 0;
-  lv_obj_set_style_text_opa(label, visible ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-}
-
-static void bind_rtps_label(lv_obj_t *bar) {
-  if (bar == nullptr) {
-    return;
-  }
-  // The bar's own RTPS label. The spec's battery percentage took the old
-  // label's place, and this used to colour and blink that instead.
-  lv_obj_t *label = ui_comp_get_child(bar, UI_COMP_TOPBAR_RTPS);
-  lv_subject_add_observer_obj(&rtps_link_subject, rtps_label_observer, label, nullptr);
-  lv_subject_add_observer_obj(&rtps_blink_subject, rtps_label_observer, label, nullptr);
-}
 
 /////////////////////////////////////////////////////////////////////////////
 // DriveScreen: speed readout and the error banner
@@ -973,7 +831,7 @@ static void bind_topbar_labels(lv_obj_t *bar) {
     lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_LINK), &link_subject, nullptr);
     lv_obj_t *battery = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERY);
     lv_obj_t *battery_pct = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERYPCT);
-    const lv_color_t warn = lv_color_hex(kStatusOrange);
+    const lv_color_t warn = lv_color_hex(hmi::ui::STATUS_ORANGE);
     // part | state as a style selector (C++ will not OR two different enum types)
     const auto low = [](lv_part_t part) {
       return static_cast<lv_style_selector_t>(part) |
@@ -4425,8 +4283,8 @@ static void settings_screen_ensure() {
   // The component's own delete handler frees the child-index array it made.
   lv_obj_delete(ui_Parameter1);
   ui_Parameter1 = nullptr;
-  bind_status_panel(ui_DriveBand7);
-  bind_rtps_label(ui_TopBar8);
+  status_band.bind(ui_DriveBand7);
+  rtps_label.bind(ui_TopBar8);
   bind_topbar_labels(ui_TopBar8);
   nav_attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
   bind_to_drive_blocked_cause(ui_ErrorBanner6, setting_warning_observer);
@@ -4454,8 +4312,8 @@ static void actions_screen_ensure() {
       lv_obj_delete(child);
     }
   }
-  bind_status_panel(ui_DriveBand8);
-  bind_rtps_label(ui_TopBar9);
+  status_band.bind(ui_DriveBand8);
+  rtps_label.bind(ui_TopBar9);
   bind_topbar_labels(ui_TopBar9);
   nav_attach_chrome(ui_MenuKey8, ui_MenuOverlay8, ui_DriveBand8);
   // Its ErrorBanner stays down: an action that needs the MCB greys out
@@ -4489,8 +4347,8 @@ static void diagnostics_screen_ensure() {
        i--) {
     lv_obj_delete(lv_obj_get_child(ui_DiagnosticsFlexRows, i));
   }
-  bind_status_panel(ui_DriveBand9);
-  bind_rtps_label(ui_TopBar10);
+  status_band.bind(ui_DriveBand9);
+  rtps_label.bind(ui_TopBar10);
   bind_topbar_labels(ui_TopBar10);
   nav_attach_chrome(ui_MenuKey9, ui_MenuOverlay9, ui_DriveBand9);
   // The red, blinking readings are this screen's warning: the ErrorBanner
@@ -4536,8 +4394,8 @@ static void seat_control_screen_ensure() {
     return;
   }
   ui_SeatControlScreen_screen_init();
-  bind_status_panel(ui_DriveBand13);
-  bind_rtps_label(ui_TopBar13);
+  status_band.bind(ui_DriveBand13);
+  rtps_label.bind(ui_TopBar13);
   bind_topbar_labels(ui_TopBar13);
   nav_attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
   // The seat screen's banner: the link or the MCB lost. Losing either takes the
@@ -5289,8 +5147,8 @@ extern "C" void app_main(void) {
       {ui_TopBar12, ui_DriveBand12, ui_MenuKey12, ui_MenuOverlay12, true}, // InternetScreen
   };
   for (const ScreenChrome &c : kChrome) {
-    bind_status_panel(c.band);
-    bind_rtps_label(c.bar);
+    status_band.bind(c.band);
+    rtps_label.bind(c.bar);
     bind_topbar_labels(c.bar);
     nav_attach_chrome(c.key, c.overlay, c.band_goes_home ? c.band : nullptr);
   }
