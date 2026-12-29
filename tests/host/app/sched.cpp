@@ -294,10 +294,10 @@ int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t cloc
                            const timespec *until) {
   const int64_t at = to_us(*until) - (clock == CLOCK_REALTIME ? wall_offset_us : 0);
   pthread_mutex_unlock(m);
-  const bool woken = block(c, at);
-  pthread_mutex_lock(m);
   // cppcheck-suppress knownConditionTrueFalse ; another thread sets it while this one waits
-  return woken ? 0 : ETIMEDOUT;
+  const int result = block(c, at) ? 0 : ETIMEDOUT;
+  pthread_mutex_lock(m);
+  return result;
 }
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const timespec *until) {
   return pthread_cond_clockwait(c, m, CLOCK_REALTIME, until);
