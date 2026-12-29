@@ -51,6 +51,10 @@
 #include "boot_logo.h"
 #include "health.hpp"
 #include "hmi_estop.hpp"
+#include "hmi_format/diag.hpp"
+#include "hmi_format/speed.hpp"
+#include "hmi_format/stepper.hpp"
+#include "hmi_format/topbar.hpp"
 #include "hmi_service_link.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
@@ -703,24 +707,15 @@ static void drive_mode_publish_observer(lv_observer_t *, lv_subject_t *subject) 
   drive_profile_published.store(static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)));
 }
 
-// MibStatus.speed is metres per second; the label shows mph to one decimal.
-// Any task: pure arithmetic, no LVGL.
-static int32_t speed_display_tenths(float mps) {
-  if (!std::isfinite(mps) || mps <= 0.0f) {
-    return 0;
-  }
-  const auto tenths = std::lround(mps * rammp::kMphPerMps * 10.0f);
-  return static_cast<int32_t>(std::clamp<long>(tenths, 0, rammp::kSpeedMaxTenths));
-}
+static_assert(hmi::format::MPH_PER_MPS == rammp::kMphPerMps &&
+                  hmi::format::SPEED_MAX_TENTHS == rammp::kSpeedMaxTenths,
+              "hmi_format's speed constants must match the shared spec's");
 
-// The speed reaches the subject as tenths; the label wants "N.N". No built-in
-// binding formats an integer that way, so this does the divide itself.
+// The speed reaches the subject as tenths; the label wants "N.N".
 static void speed_label_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  // int32_t is long on this target, so narrow explicitly rather than hand a
-  // long to a "%d" that -Werror=format would reject
-  const int tenths =
-      static_cast<int>(std::clamp<int32_t>(lv_subject_get_int(subject), 0, rammp::kSpeedMaxTenths));
-  lv_label_set_text_fmt(lv_observer_get_target_obj(observer), "%d.%d", tenths / 10, tenths % 10);
+  char text[16];
+  hmi::format::speed_text(lv_subject_get_int(subject), text);
+  lv_label_set_text(lv_observer_get_target_obj(observer), text);
 }
 
 // Runs on the LVGL task, so the subject writes are already covered by the lock
@@ -924,9 +919,6 @@ static lv_subject_t clock_subject;
 static char clock_buf[8];
 static char clock_prev_buf[8];
 
-// An RTC that lost power reads 2000; anything before 2025 is not a real time.
-static bool clock_plausible(const std::tm &t) { return t.tm_year >= 125; }
-
 // Any task.
 static void clock_set(const std::tm &local) {
   std::tm copy = local;
@@ -946,7 +938,7 @@ static void clock_note_mcb_time(const rammp::MibStatus &status) {
   const time_t mcb =
       static_cast<time_t>(status.epoch_s + static_cast<int64_t>(status.utc_offset_min) * 60);
   std::tm t{};
-  if (localtime_r(&mcb, &t) == nullptr || !clock_plausible(t)) {
+  if (localtime_r(&mcb, &t) == nullptr || !hmi::format::clock_plausible(t)) {
     return;
   }
   if (clock_valid && std::llabs(static_cast<int64_t>(mcb - time(nullptr))) <= kClockMaxDriftS) {
@@ -968,7 +960,7 @@ static void clock_poll_cb(lv_timer_t *) {
     const time_t now = time(nullptr);
     std::tm t{};
     gmtime_r(&now, &t);
-    snprintf(text, sizeof(text), "%02d:%02d", t.tm_hour, t.tm_min);
+    hmi::format::clock_text(t, text);
   }
   if (strcmp(lv_subject_get_string(&clock_subject), text) != 0) {
     lv_subject_copy_string(&clock_subject, text);
@@ -983,7 +975,8 @@ static char link_buf[16];
 static char link_prev_buf[16];
 
 static const char *link_text(NetLink link) {
-  return link == NetLink::WIFI ? "BT · WI-FI" : "BT · ETH";
+  return hmi::format::link_text(link == NetLink::WIFI ? hmi::format::Link::WIFI
+                                                      : hmi::format::Link::ETHERNET);
 }
 
 // The chair's battery in the top bar, from the MIB's /base/battery_state. The Tab5 has none
@@ -2628,20 +2621,7 @@ static void rd_keypad_cb(lv_event_t *e) {
 /////////////////////////////////////////////////////////////////////////////
 
 // A row's fixed description, from either table.
-struct StepperSpec {
-  const char *short_name; // "S1", "M1"
-  const char *label;      // "Brightness"
-  int32_t min_value;
-  int32_t max_value;
-  int32_t step;
-  uint8_t decimals; // display only: 126 with 1 decimal shows "12.6"
-  const char *unit; // appended to the value; nullptr = none
-  // What each value reads, min_value first, for a row that picks between
-  // named options rather than a number; nullptr = a number.
-  const char *const *names = nullptr;
-  // Refused while the chair is driving (see setting_step).
-  bool locked_only = false;
-};
+using hmi::format::StepperSpec;
 
 // Everything needed to drive one row, so a key callback or an observer gets it
 // all from one user_data pointer.
@@ -2771,7 +2751,7 @@ static lv_subject_t motor_position[kMotorRowsMax];
 // in, and drawing it would be claiming knowledge we do not have. Both buttons
 // stay greyed while a row reads this, because commanding an actuator whose
 // position is unknown is exactly what the request/response arrangement avoids.
-static constexpr int32_t kValueUnknown = INT32_MIN;
+static constexpr int32_t kValueUnknown = hmi::format::VALUE_UNKNOWN;
 
 // The rejection flash: which actuator was refused, and why. One subject rather
 // than two, because the pair is only ever meaningful together and a single
@@ -2780,42 +2760,6 @@ static lv_subject_t actuator_reject_subject;
 static constexpr int32_t kActuatorRejectNone = -1;
 static constexpr uint32_t kActuatorRejectFlashMs = 900;
 static uint8_t actuator_reject_id(int32_t packed) { return static_cast<uint8_t>(packed & 0xFF); }
-
-// Formats a raw value the way the row draws it: 126 with decimals=1 -> "12.6",
-// then the unit. Built a digit at a time rather than with a "%.*f" style
-// format: the value is an integer and must stay one, and LVGL's own printf
-// does not promise the '*' width specifier.
-static void stepper_format(const StepperSpec &spec, int32_t raw, char *out, size_t out_size) {
-  if (spec.names != nullptr && raw >= spec.min_value && raw <= spec.max_value) {
-    lv_snprintf(out, out_size, "%s", spec.names[raw - spec.min_value]);
-    return;
-  }
-  char number[16];
-  if (spec.decimals == 0) {
-    lv_snprintf(number, sizeof(number), "%d", static_cast<int>(raw));
-  } else {
-    int32_t scale = 1;
-    for (uint8_t i = 0; i < spec.decimals; i++) {
-      scale *= 10;
-    }
-    // Split on the magnitude and put the sign back by hand, so -5 with one
-    // decimal reads "-0.5" rather than the "0.5" an integer division would give.
-    const bool negative = raw < 0;
-    const int32_t magnitude = negative ? -raw : raw;
-    char digits[12];
-    const uint8_t count =
-        spec.decimals < sizeof(digits) - 1 ? spec.decimals : (uint8_t)(sizeof(digits) - 1);
-    int32_t frac = magnitude % scale;
-    for (int i = count - 1; i >= 0; i--) {
-      digits[i] = static_cast<char>('0' + frac % 10);
-      frac /= 10;
-    }
-    digits[count] = '\0';
-    lv_snprintf(number, sizeof(number), "%s%d.%s", negative ? "-" : "",
-                static_cast<int>(magnitude / scale), digits);
-  }
-  lv_snprintf(out, out_size, "%s%s", number, spec.unit != nullptr ? spec.unit : "");
-}
 
 static void set_display_flipped(bool on); // screen flip, beside direct_flush_cb
 
@@ -2866,21 +2810,6 @@ static void setting_store_observer(lv_observer_t *observer, lv_subject_t *subjec
 // table. Static because the observers below hold a pointer into it.
 static StepperSpec seat_axis_format[rammp::kSeatAxisCount];
 
-// A seat value with its unit, e.g. 126 on a "deg" axis -> "12.6 deg". The space
-// is why this is not stepper_format alone: that appends the unit tight against
-// the number, which suits a settings row but not a number this size.
-static void seat_format(const StepperSpec &spec, int32_t raw, char *out, size_t out_size) {
-  if (raw == kValueUnknown) {
-    lv_snprintf(out, out_size, "--");
-    return;
-  }
-  char number[16];
-  const StepperSpec bare{spec.short_name, spec.label,    spec.min_value, spec.max_value,
-                         spec.step,       spec.decimals, nullptr};
-  stepper_format(bare, raw, number, sizeof(number));
-  lv_snprintf(out, out_size, "%s %s", number, spec.unit != nullptr ? spec.unit : "");
-}
-
 // The adjustment page's two numbers: where the selected axis is, and how far it
 // goes. Written here rather than bound, because which subject they show changes
 // with the function button - see seat_angle_observer.
@@ -2893,24 +2822,13 @@ static void seat_angle_refresh() {
     return;
   }
   const StepperSpec &spec = seat_axis_format[seat_selected_axis];
-  const bool degrees = spec.unit != nullptr && strcmp(spec.unit, "deg") == 0;
   const int32_t raw = lv_subject_get_int(&seat_axis_value[seat_selected_axis]);
-  const StepperSpec bare{spec.short_name, spec.label,    spec.min_value, spec.max_value,
-                         spec.step,       spec.decimals, nullptr};
-  char number[16];
   char text[32];
-  if (raw == kValueUnknown) {
-    lv_snprintf(text, sizeof(text), "--");
-  } else {
-    stepper_format(bare, raw, number, sizeof(number));
-    lv_snprintf(text, sizeof(text), "%s%s", number, degrees ? "°" : "");
-  }
+  hmi::format::seat_reading_text(spec, raw, text);
   lv_label_set_text(ui_AngleLabel, text);
 
-  stepper_format(bare, spec.max_value, number, sizeof(number));
   char footer[40];
-  lv_snprintf(footer, sizeof(footer), degrees ? "of %s°" : "of %s %s", number,
-              spec.unit != nullptr ? spec.unit : "");
+  hmi::format::seat_range_text(spec, footer);
   lv_label_set_text(ui_MaxAngleLabel, footer);
 
   // A long reading ("-42.5°") at 264 px runs into the "of": shrink it, about
@@ -2953,7 +2871,7 @@ static void seat_angle_observer(lv_observer_t *, lv_subject_t *) { seat_angle_re
 static void seat_button_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
   const auto *spec = static_cast<const StepperSpec *>(lv_observer_get_user_data(observer));
   char text[32];
-  seat_format(*spec, lv_subject_get_int(subject), text, sizeof(text));
+  hmi::format::seat_format(*spec, lv_subject_get_int(subject), text);
   lv_label_set_text(lv_observer_get_target_obj(observer), text);
 }
 
@@ -2967,7 +2885,7 @@ static void setting_value_observer(lv_observer_t *observer, lv_subject_t *subjec
     return;
   }
   char text[24];
-  stepper_format(row->spec, raw, text, sizeof(text));
+  hmi::format::stepper_format(row->spec, raw, text);
   lv_label_set_text(lv_observer_get_target_obj(observer), text);
 }
 
@@ -3720,7 +3638,7 @@ static void diag_value_observer(lv_observer_t *observer, lv_subject_t *subject) 
   const rammp::DiagSpec &spec = rammp::kDiagItems[field->item];
   const StepperSpec format{nullptr, nullptr, 0, 0, 0, spec.decimals[field->field], nullptr};
   char text[24];
-  stepper_format(format, raw, text, sizeof(text));
+  hmi::format::stepper_format(format, raw, text);
   lv_label_set_text(label, text);
 }
 
@@ -3755,9 +3673,9 @@ static void diag_freq_observer(lv_observer_t *observer, lv_subject_t *) {
   if (stale) {
     lv_label_set_text(label, "No data");
   } else {
-    const int32_t rate = lv_subject_get_int(&diag_rate_subject);
-    lv_label_set_text_fmt(label, "%d.%d Hz - Live", static_cast<int>(rate / 10),
-                          static_cast<int>(rate % 10));
+    char text[32];
+    hmi::format::diag_rate_text(lv_subject_get_int(&diag_rate_subject), text);
+    lv_label_set_text(label, text);
   }
   lv_obj_set_style_text_color(label, lv_color_hex(kDiagStaleColour), kDiagStale);
   lv_obj_set_style_text_opa(label, diag_blink_opa(), kDiagStale);
@@ -5656,7 +5574,7 @@ extern "C" void app_main(void) {
   // The RTC holds the MCB's local time (see "TopBar clock"). One that lost
   // power reads a date long gone; the clock then shows --:-- until the MCB
   // sends the time.
-  if (clock_plausible(current_time)) {
+  if (hmi::format::clock_plausible(current_time)) {
     clock_set(current_time);
     logger.info("RTC time {:%Y-%m-%d %H:%M:%S}", current_time);
   } else {
@@ -7040,7 +6958,7 @@ extern "C" void app_main(void) {
     lv_subject_set_int(&drive_profile_subject, static_cast<int32_t>(status.active_profile));
     // m/s on the wire, mph on the dial: the shared spec carries the real
     // quantity and the unit on the label is ours to pick.
-    lv_subject_set_int(&speed_tenths_subject, speed_display_tenths(status.speed));
+    lv_subject_set_int(&speed_tenths_subject, hmi::format::speed_display_tenths(status.speed));
     // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
     // stays empty: the MIB sends one wording, and the state label is where it belongs.
     lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
