@@ -188,12 +188,10 @@ bool stick_test::legacy_cycle(World &w, const hmi::stick::RawReadsMv &raw) {
   const auto &horiz_mv = raw.horizontal_mv;
   const auto &vert_mv = raw.vertical_mv;
   const auto &twist_mv = raw.twist_mv;
-  static const JoystickCal joystick_cal{{{START_CAL.horizontal.min_mv, START_CAL.horizontal.center_mv,
-                                          START_CAL.horizontal.max_mv},
-                                         {START_CAL.vertical.min_mv, START_CAL.vertical.center_mv,
-                                          START_CAL.vertical.max_mv},
-                                         {START_CAL.twist.min_mv, START_CAL.twist.center_mv,
-                                          START_CAL.twist.max_mv}}};
+  static const JoystickCal joystick_cal{
+      {{START_CAL.horizontal.min_mv, START_CAL.horizontal.center_mv, START_CAL.horizontal.max_mv},
+       {START_CAL.vertical.min_mv, START_CAL.vertical.center_mv, START_CAL.vertical.max_mv},
+       {START_CAL.twist.min_mv, START_CAL.twist.center_mv, START_CAL.twist.max_mv}}};
   // -------------------------------------------------------------------------- verbatim
   // clang-format off
   static espp::Joystick stick({.x_calibration = stick_horizontal_config(joystick_cal),
