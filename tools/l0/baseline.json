@@ -1,7 +1,7 @@
 {
   "metrics": {
     "app_main_lines": {
-      "main/main.cpp": 1026
+      "main/main.cpp": 1019
     },
     "assert": {
       "components/joystick/src/joystick.cpp": 17,
@@ -40,7 +40,7 @@
       "main/remote_ui.hpp": 1
     },
     "lines": {
-      "main/main.cpp": 4003,
+      "main/main.cpp": 3909,
       "main/selftest.cpp": 1045
     },
     "locks": {
@@ -71,7 +71,7 @@
       "main/internet_ui.cpp": 11,
       "main/joystick_cal.cpp": 15,
       "main/log_view.cpp": 7,
-      "main/main.cpp": 169,
+      "main/main.cpp": 157,
       "main/remote_ui.cpp": 9,
       "main/sample_ui_drive_mode.c": 2,
       "main/sample_ui_home.c": 2,

@@ -61,13 +61,16 @@
 #include "hmi_format/stepper.hpp"
 #include "hmi_format/topbar.hpp"
 #include "hmi_service_link.hpp"
+#include "hmi_ui/battery_view.hpp"
 #include "hmi_ui/bench_pin_view.hpp"
+#include "hmi_ui/brightness_view.hpp"
 #include "hmi_ui/button_grid.hpp"
 #include "hmi_ui/colours.hpp"
 #include "hmi_ui/link_state.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
 #include "hmi_ui/shared_subjects.hpp"
 #include "hmi_ui/status_band_view.hpp"
+#include "hmi_ui/topbar_view.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
@@ -660,40 +663,25 @@ static void rtps_poll_cb(lv_timer_t *) {
 
 static constexpr uint32_t kBrightnessSaveDelayMs = 1000;
 static lv_subject_t brightness_subject; // backlight %, kBrightnessMin..MaxPercent
-static lv_timer_t *brightness_save_timer = nullptr;
-
-static void brightness_save_cb(lv_timer_t *timer) {
-  lv_timer_pause(timer);
-  settings_set_brightness(lv_subject_get_int(&brightness_subject));
-}
-
-static void brightness_observer(lv_observer_t *, lv_subject_t *subject) {
-  espp::M5StackTab5::get().brightness(static_cast<float>(lv_subject_get_int(subject)));
-  if (brightness_save_timer != nullptr) { // null on the first run, at bind time
-    lv_timer_reset(brightness_save_timer);
-    lv_timer_resume(brightness_save_timer);
-  }
-}
+// brightness_subject stays out here: the Settings row steps it too.
+static constinit hmi::ui::BrightnessView brightness_view({
+    .subject = &brightness_subject,
+    .min_percent = kBrightnessMinPercent,
+    .max_percent = kBrightnessMaxPercent,
+    .backlight = [](float percent) { espp::M5StackTab5::get().brightness(percent); },
+    .save = settings_set_brightness,
+});
 
 // Any task. Clamped, so nothing can turn the screen fully off.
 static void brightness_set(int percent) {
   std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-  lv_subject_set_int(&brightness_subject,
-                     std::clamp(percent, kBrightnessMinPercent, kBrightnessMaxPercent));
+  brightness_view.set(percent);
 }
 
 // The Tab5's side button: the next of 25/50/75/100 % above the current level.
 static void brightness_step() {
   std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-  const int32_t now = lv_subject_get_int(&brightness_subject);
-  int32_t next = 25;
-  for (int32_t level : {25, 50, 75, 100}) {
-    if (level > now) {
-      next = level;
-      break;
-    }
-  }
-  lv_subject_set_int(&brightness_subject, next);
+  brightness_view.step();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -706,12 +694,8 @@ static void brightness_step() {
 // MIB reported and nothing converts again.
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr uint32_t kClockPollMs = 1000;
 static constexpr int64_t kClockMaxDriftS = 2; // disagree by more and the MCB wins
 static std::atomic<bool> clock_valid{false};
-static lv_subject_t clock_subject;
-static char clock_buf[8];
-static char clock_prev_buf[8];
 
 // Any task.
 static void clock_set(const std::tm &local) {
@@ -747,110 +731,21 @@ static void clock_note_mcb_time(const rammp::MibStatus &status) {
   }
 }
 
-// LVGL task.
-static void clock_poll_cb(lv_timer_t *) {
-  char text[sizeof(clock_buf)] = "--:--";
-  if (clock_valid) {
-    const time_t now = time(nullptr);
-    std::tm t{};
-    gmtime_r(&now, &t);
-    hmi::format::clock_text(t, text);
-  }
-  if (strcmp(lv_subject_get_string(&clock_subject), text) != 0) {
-    lv_subject_copy_string(&clock_subject, text);
-  }
-}
-
 // The TopBar's link label: what RTPS runs over. The design's "BT · WI-FI" is only
 // a placeholder; it is set from the setting before rtps_comms_start, then from the
 // link it brought up (WiFi with no network known runs Ethernet).
-static lv_subject_t link_subject;
-static char link_buf[16];
-static char link_prev_buf[16];
-
 static const char *link_text(NetLink link) {
   return hmi::format::link_text(link == NetLink::WIFI ? hmi::format::Link::WIFI
                                                       : hmi::format::Link::ETHERNET);
 }
 
-// The chair's battery in the top bar, from the MIB's /base/battery_state. The Tab5 has none
-// of its own (PoE powered). battery_pct_subject: 0..100, or BATTERY_NO_PERCENT while the MIB
-// sends a voltage but no percentage yet, or BATTERY_UNKNOWN with no fresh message. The text
-// is "63%", "25.1 V" or "--".
-static constexpr int64_t kBatteryStaleUs = 5'000'000; // no message for this long: "--"
-static constexpr uint32_t kBatteryPollMs = 1000;
-static constexpr lv_state_t kBatteryLowState = LV_STATE_USER_1;
-static lv_subject_t battery_pct_subject;
-static lv_subject_t battery_text_subject;
-static char battery_buf[12];
-static char battery_prev_buf[12];
-static std::atomic<int64_t> battery_rx_us{0}; // esp_timer time of the last message; 0 = never
-
-static bool battery_low() {
-  return hmi::format::battery_low(lv_subject_get_int(&battery_pct_subject));
-}
-
-// Bar and label: the level, and the warning colour (kBatteryLowState) below 20%.
-static void battery_bar_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *bar = lv_observer_get_target_obj(observer);
-  lv_bar_set_value(bar, std::max<int32_t>(lv_subject_get_int(&battery_pct_subject), 0),
-                   LV_ANIM_OFF);
-  if (battery_low()) {
-    lv_obj_add_state(bar, kBatteryLowState);
-  } else {
-    lv_obj_remove_state(bar, kBatteryLowState);
-  }
-}
-
-static void battery_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  if (battery_low()) {
-    lv_obj_add_state(label, kBatteryLowState);
-  } else {
-    lv_obj_remove_state(label, kBatteryLowState);
-  }
-}
-
-// Under lvgl_mutex.
-static void battery_show(int32_t pct, const char *text) {
-  lv_subject_copy_string(&battery_text_subject, text);
-  lv_subject_set_int(&battery_pct_subject, pct);
-}
-
-static void battery_poll_cb(lv_timer_t *) {
-  const int64_t rx = battery_rx_us.load();
-  if (lv_subject_get_int(&battery_pct_subject) != hmi::format::BATTERY_UNKNOWN &&
-      (rx == 0 || esp_timer_get_time() - rx > kBatteryStaleUs)) {
-    battery_show(hmi::format::BATTERY_UNKNOWN, "--");
-  }
-}
+// One instance of each serves every TopBar; bound from app_main and the screens built on demand.
+static constinit hmi::ui::TopBarView topbar_view({.clock_valid = &clock_valid});
+static constinit hmi::ui::BatteryView battery_view({.now_us = esp_timer_get_time});
 
 static void bind_topbar_labels(lv_obj_t *bar) {
-  if (bar != nullptr) {
-    lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_CLOCK), &clock_subject, nullptr);
-    lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_LINK), &link_subject, nullptr);
-    lv_obj_t *battery = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERY);
-    lv_obj_t *battery_pct = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERYPCT);
-    const lv_color_t warn = lv_color_hex(hmi::ui::STATUS_ORANGE);
-    // part | state as a style selector (C++ will not OR two different enum types)
-    const auto low = [](lv_part_t part) {
-      return static_cast<lv_style_selector_t>(part) |
-             static_cast<lv_style_selector_t>(kBatteryLowState);
-    };
-    lv_obj_set_style_bg_color(battery, warn, low(LV_PART_INDICATOR));
-    lv_obj_set_style_border_color(battery, warn, low(LV_PART_MAIN));
-    lv_obj_set_style_text_color(battery_pct, warn, low(LV_PART_MAIN));
-    // The generated label is right-aligned in a box ending right of the bar, so a longer
-    // text ("24.8 V") grew left over the icon. Anchor its left edge just past the bar and
-    // let it grow right instead (~100 px to the screen edge).
-    lv_obj_update_layout(bar);
-    lv_obj_set_width(battery_pct, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_align(battery_pct, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
-    lv_obj_set_x(battery_pct, lv_obj_get_x(battery) + lv_obj_get_width(battery) + 12);
-    lv_label_bind_text(battery_pct, &battery_text_subject, nullptr);
-    lv_subject_add_observer_obj(&battery_pct_subject, battery_bar_observer, battery, nullptr);
-    lv_subject_add_observer_obj(&battery_pct_subject, battery_label_observer, battery_pct, nullptr);
-  }
+  topbar_view.bind(bar);
+  battery_view.bind(bar);
 }
 
 // One edge of the stick button, from the GPIO or from the remote UI channel --
@@ -5034,8 +4929,7 @@ extern "C" void app_main(void) {
       theme != ui_theme_idx && (theme == UI_THEME_DEFAULT || theme == UI_THEME_DAY)) {
     ui_theme_set(theme);
   }
-  lv_subject_init_int(&brightness_subject, settings_brightness());
-  lv_subject_add_observer(&brightness_subject, brightness_observer, nullptr);
+  brightness_view.init(settings_brightness());
   // Theme: the row switches the UI's palette; rtps_poll_cb notices the switch
   // (however it was made) and saves it, and keeps this subject in step.
   lv_subject_init_int(&theme_subject, ui_theme_idx == UI_THEME_DAY ? 1 : 0);
@@ -5068,8 +4962,7 @@ extern "C" void app_main(void) {
     lv_subject_add_observer(subject, setting_store_observer,
                             reinterpret_cast<void *>(static_cast<intptr_t>(param)));
   }
-  brightness_save_timer = lv_timer_create(brightness_save_cb, kBrightnessSaveDelayMs, nullptr);
-  lv_timer_pause(brightness_save_timer);
+  brightness_view.start_save_timer(kBrightnessSaveDelayMs);
 
   // Bind the Settings-screen axis bars to the ADC subjects (observer pattern).
   // Bars show the calibrated joystick position as a percentage: -100..+100,
@@ -5119,12 +5012,8 @@ extern "C" void app_main(void) {
   // here. One list rather than three, because a screen whose band, TopBar and
   // chrome do not all get bound shows a frozen readout, and lining the three
   // calls up separately is how one gets forgotten.
-  lv_subject_init_string(&clock_subject, clock_buf, clock_prev_buf, sizeof(clock_buf), "--:--");
-  lv_subject_init_string(&battery_text_subject, battery_buf, battery_prev_buf, sizeof(battery_buf),
-                         "--");
-  lv_subject_init_int(&battery_pct_subject, hmi::format::BATTERY_UNKNOWN);
-  lv_subject_init_string(&link_subject, link_buf, link_prev_buf, sizeof(link_buf),
-                         link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
+  battery_view.init();
+  topbar_view.init(link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
   struct ScreenChrome {
     lv_obj_t *bar;
     lv_obj_t *band;
@@ -5156,9 +5045,8 @@ extern "C" void app_main(void) {
   // the bench tools are all useful with the chair not driving -- and without an
   // MCB at all. Locked still means nothing moves: the band reads LOCKED on every
   // screen and the stick only drives from Drive (stick_drives).
-  clock_poll_cb(nullptr); // the RTC's time, when it had one, from the first frame
-  lv_timer_create(clock_poll_cb, kClockPollMs, nullptr);
-  lv_timer_create(battery_poll_cb, kBatteryPollMs, nullptr);
+  topbar_view.start_clock();
+  battery_view.start_poll();
   lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, ui_SpeedValue, nullptr);
   lv_subject_init_int(&drive_profile_subject, static_cast<int32_t>(rammp::DriveProfile::NORMAL));
   bind_drive_profile_button(ui_ModeManual, &kProfileHigh);
@@ -5716,7 +5604,7 @@ extern "C" void app_main(void) {
   tab5.mute(false);
   tab5.volume(60.0f);
 
-  // (brightness is the saved setting, applied when brightness_subject is bound)
+  // (brightness is the saved setting, applied by brightness_view.init)
 
   // make a task to read out various data such as IMU, battery monitoring, etc.
   // and print it to screen
@@ -6205,15 +6093,15 @@ extern "C" void app_main(void) {
     }
   });
   rtps_comms_on_battery([](const rammp::BatteryState &battery) {
-    char text[sizeof(battery_buf)];
+    char text[hmi::ui::BatteryView::TEXT_SIZE];
     const std::optional<int32_t> pct =
         hmi::format::battery_text(battery.percentage, battery.voltage, text);
     if (!pct) {
       return; // nothing measured: leave it to the poll to show "--"
     }
-    battery_rx_us = esp_timer_get_time();
+    battery_view.note_received();
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    battery_show(*pct, text);
+    battery_view.show(*pct, text);
   });
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK)))) {
@@ -6223,7 +6111,7 @@ extern "C" void app_main(void) {
   }
   {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    lv_subject_copy_string(&link_subject, link_text(rtps_comms_net_link()));
+    topbar_view.set_link(link_text(rtps_comms_net_link()));
   }
 
   // The remote UI debug channel (CONFIG_HMI_REMOTE_UI, off by default). Last,
