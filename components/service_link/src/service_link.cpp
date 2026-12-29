@@ -101,8 +101,7 @@ bool ServiceLink::start() {
 
   const auto send_fn = [this](std::span<const uint8_t> f) { send(f); };
   ota_service_ = std::make_unique<espp::OtaService>(
-      ota_,
-      espp::OtaService::Config{.send = send_fn, .log_level = espp::Logger::Verbosity::INFO});
+      ota_, espp::OtaService::Config{.send = send_fn, .log_level = espp::Logger::Verbosity::INFO});
   worker_ = std::make_unique<espp::DispatcherWorker>(espp::DispatcherWorker::Config{
       .send = send_fn,
       .on_overflow = [this]() { ota_service_->on_rx_overflow(); },
