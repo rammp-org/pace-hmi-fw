@@ -31,7 +31,9 @@ set(
   # e.g.
   #
   # `idf.py add-dependency "espp/task>=1.0"`
-  "main esptool_py"
+  #
+  # fw_core is listed so it builds for the target before anything requires it.
+  "main esptool_py fw_core"
   CACHE STRING
   "List of components to include"
   )
@@ -52,9 +54,20 @@ set(
 # running it dry boot-loops the board. See that file.
 idf_build_set_property(COMPILE_DEFINITIONS "LV_USE_STDLIB_MALLOC=LV_STDLIB_CUSTOM" APPEND)
 
+# fw-standards (CS-LNG-02): fw_component_options() must exist before project(), which is
+# where every component's CMakeLists.txt runs. hmi_check_fw_options() below fails the
+# configure if a first-party component's call is missing or did nothing.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/fw_standards.cmake)
+
 project(rammp-hmi-p4)
 
 set(CMAKE_CXX_STANDARD 20)
+
+# Everything that is not first-party gets SYSTEM headers (cmake/hmi_first_party.cmake says
+# which). This needs the component list, so it runs after project().
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/hmi_first_party.cmake)
+hmi_mark_third_party_system()
+hmi_check_fw_options()
 
 # picolibc's pthread.h uses `__noreturn` in trailing position (`void f(void)
 # __noreturn;`). In C++ that macro expands to `[[noreturn]]`, which then

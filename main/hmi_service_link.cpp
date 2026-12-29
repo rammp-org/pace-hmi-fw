@@ -20,8 +20,7 @@ void hmi_service_link_start() {
       .refuse_ota = []() -> std::string {
         // Flash writes stall the cache, and the image ends in a restart: not with the
         // chair moving.
-        return rtps_comms_chair_driving() ? "the chair is being driven: stop driving first"
-                                          : "";
+        return rtps_comms_chair_driving() ? "the chair is being driven: stop driving first" : "";
       },
       .ip = [] { return rtps_comms_ip(); },
   });

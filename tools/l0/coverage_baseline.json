@@ -1,0 +1,9 @@
+{
+  "comment": "L1 coverage floor per file, percent (tools/l0/coverage_gate.py). Raised by `update`, never lowered; branches null = gcov n/a.",
+  "files": {
+    "components/fw_core/TOTAL": {
+      "lines": 98.6,
+      "branches": 85.9
+    }
+  }
+}
