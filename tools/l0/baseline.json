@@ -1,16 +1,14 @@
 {
   "metrics": {
     "app_main_lines": {
-      "main/main.cpp": 745
+      "main/main.cpp": 589
     },
     "assert": {
       "components/joystick/src/joystick.cpp": 17,
       "main/main.cpp": 1
     },
     "c_cast": {
-      "main/lv_mem_psram.c": 1,
-      "main/sample_ui_home.c": 2,
-      "main/sample_ui_seat_adjustment.c": 3
+      "main/lv_mem_psram.c": 1
     },
     "esp_error_check": {},
     "esp_timer_create": {},
@@ -23,7 +21,6 @@
       "components/service_link/src/service_link.cpp": 1,
       "main/main.cpp": 1,
       "main/remote_ui.cpp": 1,
-      "main/sample_ui_navigation.c": 1,
       "main/selftest.cpp": 2
     },
     "heap_raw": {
@@ -39,7 +36,7 @@
       "main/remote_ui.hpp": 1
     },
     "lines": {
-      "main/main.cpp": 1748,
+      "main/main.cpp": 1589,
       "main/selftest.cpp": 1045
     },
     "locks": {
@@ -49,7 +46,7 @@
       "main/internet_ui.cpp": 2,
       "main/internet_ui.hpp": 1,
       "main/joystick_cal.cpp": 11,
-      "main/main.cpp": 30,
+      "main/main.cpp": 28,
       "main/remote_ui.cpp": 15,
       "main/remote_ui.hpp": 1,
       "main/selftest.cpp": 30,
@@ -70,12 +67,6 @@
       "main/joystick_cal.cpp": 15,
       "main/main.cpp": 65,
       "main/remote_ui.cpp": 9,
-      "main/sample_ui_drive_mode.c": 2,
-      "main/sample_ui_home.c": 2,
-      "main/sample_ui_navigation.c": 1,
-      "main/sample_ui_seat_adjustment.c": 1,
-      "main/sample_ui_settings.c": 1,
-      "main/sample_ui_wellness.c": 1,
       "main/selftest.cpp": 25
     },
     "sleep_this_thread": {
@@ -84,10 +75,8 @@
       "main/remote_ui.cpp": 5
     },
     "static_state": {
-      "main/main.cpp": 33,
-      "main/remote_ui.cpp": 2,
-      "main/sample_ui_home.c": 1,
-      "main/sample_ui_navigation.c": 2
+      "main/main.cpp": 22,
+      "main/remote_ui.cpp": 2
     },
     "std_thread": {
       "components/service_link/src/service_link.cpp": 2,

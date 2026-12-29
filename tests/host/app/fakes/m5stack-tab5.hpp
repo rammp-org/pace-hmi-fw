@@ -42,7 +42,7 @@ public:
         : filter_(std::move(filter)) {}
     bool update(float dt, std::error_code &ec) {
       ec.clear();
-      if (dt > 0) {
+      if (dt > 0 && filter_) { // as the BMI270 driver
         orientation_ = filter_(dt, get_accelerometer(), get_gyroscope());
       }
       return true;
@@ -74,7 +74,7 @@ public:
   const char *get_display_controller_name() const { return "ST7123"; }
   bool initialize_display(size_t pixel_buffer_size);
   bool initialize_touch(const touch_callback_t &callback);
-  bool initialize_imu(const Imu::filter_fn &filter);
+  bool initialize_imu(const Imu::filter_fn &filter = nullptr);
   bool initialize_sdcard(const SdCardConfig &) { return false; }
   bool get_sd_card_info(uint32_t *, uint32_t *) { return false; }
   bool initialize_rtc() { return true; }

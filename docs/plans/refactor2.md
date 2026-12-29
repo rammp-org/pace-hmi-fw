@@ -60,6 +60,8 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2026-12-28 | The calibration component is October's from 3a21368, before hazard fix C2 | C2 rejects files the release accepts | Take it from `dev_ai_rc` |
 | 2026-12-29 | A whole-firmware comparison on the PC (`tests/host/app`), as a CI job of its own and not a `tests/run.py` entry (TS-DEF-03) | The bench is not isolated yet, and this lets every step be compared unattended: e-stop, stick, touch and link failures included. It compares two trees, which the runner has no form for | Remove the job and the folder |
 | 2026-12-29 | Internet Settings stays in `main/internet_ui.cpp` | It is a file of its own with a small interface already, it is tied to the network worker threads, and no test covers WiFi on hardware | Move it like the other screens |
+| 2026-12-29 | The board example's page and task are gone, and the unused `main/sample_ui_*` files | The page was never shown: a label, two lines and two orientation filters, redrawn every 20 ms. The task keeps the readings the self test uses. One line stays in its place, because the redraw kept LVGL's refresh timer awake: without it the UI's timing moves by up to 7 ms | Revert the commit |
+| 2026-12-29 | The coverage tool leaves out exception paths, and `stick` and `drive_session` are measured without the sanitizers (CI runs them both ways) | CODING_SPEC CS-SAF-05 measures branches that way. The figures above were taken before this | Revert the commit |
 
 ## Bench results
 
