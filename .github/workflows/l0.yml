@@ -27,8 +27,12 @@ jobs:
         # scripts/rammp_rtps.py (used by parity.py) reads the shared spec headers
         submodules: recursive
 
+    # tkinter: parity.py imports the MIB simulator, whose window uses it.
     - name: Install Python packages
-      run: python3 -m pip install --quiet pyyaml pre-commit numpy pillow
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends python3-tk
+        python3 -m pip install --quiet pyyaml pre-commit numpy pillow
 
     - name: Ratchet (legacy counts may only fall; new files start clean)
       run: |
