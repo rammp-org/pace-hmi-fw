@@ -31,7 +31,7 @@ void hmi::ui::SeatControlView::ensure() {
   ui_SeatControlScreen_screen_init();
   config_.bind_chrome(ui_DriveBand13, ui_TopBar13, ui_MenuKey13, ui_MenuOverlay13);
   // The seat screen's banner: the link or the MCB lost. Losing either takes the
-  // screen home anyway (main's drive_screen_follow_state), with the reason.
+  // screen home anyway (DriveSession::tick), with the reason.
   config_.bind_lost_banner(ui_ErrorBanner13);
   // The same calibrated stick the JoystickScreen draws, -100..+100.
   for (lv_obj_t *bar : {ui_SeatControlXBar, ui_SeatControlYBar, ui_SeatControlTwistBar}) {

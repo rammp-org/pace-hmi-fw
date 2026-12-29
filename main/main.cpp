@@ -50,6 +50,7 @@
 
 #include "actions_spec.h"
 #include "boot_logo.h"
+#include "drive_session/drive_session.hpp"
 #include "health.hpp"
 #include "hmi_estop.hpp"
 #include "hmi_format/battery.hpp"
@@ -153,12 +154,44 @@ static std::atomic<bool> joy_button_pressed{false};
 // to the MCB with every joystick sample. Mirrored into an atomic for the same
 // reason as the button: the ADC task must not take the LVGL lock to read it.
 static std::atomic<rammp::DriveProfile> drive_profile_published{rammp::DriveProfile::NORMAL};
-// Sends the current drive request + profile; defined with the drive gestures.
-static void drive_publish();
+
+// Locked, asking to drive, driving, asking to stop, push assist (components/drive_session), and
+// what it asks of the rest of this file. The bodies are under "Lock / unlock".
+class MainDriveHost final : public hmi::drive::DriveHost {
+public:
+  int64_t now_us() override;
+  hmi::drive::MibView mib() override;
+  hmi::drive::Screen screen() override;
+  bool menu_open() override;
+  bool locked() override;
+  bool ring_waiting() override;
+  void publish(rammp::DriveRequest request, bool ask_push_assist) override;
+  void wait_for_stick_centre() override;
+  void set_stick_gate(bool drives, bool moves_seat) override;
+  void ring_rest() override;
+  void ring_wait() override;
+  void ring_open() override;
+  void set_locked(bool locked) override;
+  void load_locked_screen() override;
+  void start_drive_screen_timer() override;
+  void cancel_drive_screen_timer() override;
+  void go_home() override;
+  void open_menu_on_arrival(bool open) override;
+  void open_menu_here() override;
+  void raise_banner(hmi::drive::Refusal why) override;
+  void refusal_feedback() override;
+
+private:
+  // One-shot, armed by the unlock and cancelled by a re-lock that beats it.
+  lv_timer_t *drive_screen_timer_ = nullptr;
+};
+static constinit MainDriveHost drive_host;
+static constinit hmi::drive::DriveSession drive_session{drive_host};
+
 // The Drive screen's speed and profile buttons (hmi_ui/drive_band_view.hpp).
 static constinit hmi::ui::DriveBandView drive_band({
     .store_profile = [](rammp::DriveProfile profile) { drive_profile_published.store(profile); },
-    .profile_clicked = drive_publish,
+    .profile_clicked = [] { drive_session.republish(); },
 });
 
 // Link health behind those two, polled from rtps_comms (RtpsLinkState). Drives
@@ -180,13 +213,26 @@ static EStopCause estop_cause() {
   return static_cast<EStopCause>(lv_subject_get_int(&estop_subject));
 }
 
+// What is known of the MIB, and what follows from it (drive_session/mib_view.hpp).
+hmi::drive::MibView MainDriveHost::mib() {
+  return {.connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
+                       RtpsLinkState::CONNECTED,
+          .estopped = estop_cause() != EStopCause::NONE,
+          .state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject))};
+}
+static bool mcb_ready() { return hmi::drive::mcb_ready(drive_host.mib()); }
+static bool seat_ready() { return hmi::drive::seat_ready(drive_host.mib()); }
+static std::optional<rammp::MibSystemState> mib_mode() {
+  return hmi::drive::mib_mode(drive_host.mib());
+}
+
 // Lock state. Declared up here with the other subjects because the unlock
 // gesture and the nav layer both read it; the rest of the lock/unlock machinery
 // lives in its own section further down, after the haptic and audio helpers it
 // needs.
 //
 // 1 = locked, 0 = unlocked. The single source of truth for both padlock images
-// and both labels, so a future "lock on request" is one set_locked(true) call
+// and both labels, so a future "lock on request" is one DriveSession call
 // and every bound widget follows.
 static lv_subject_t locked_subject;
 // Joystick -> LVGL keypad. Held at the *level* the stick is at: whichever
@@ -244,7 +290,7 @@ static std::atomic<bool> sounds_on{true};
 
 // Whether the stick may drive the chair right now: the Drive screen is up, the
 // menu is shut and drive is active. Written on the LVGL task by
-// nav_update_stick_gate, read by the ADC task, which sends the MCB a centred
+// DriveSession::update_stick_gate, read by the ADC task, which sends the MCB a centred
 // stick whenever it is false.
 static std::atomic<bool> stick_drives{false};
 
@@ -262,7 +308,7 @@ static std::atomic<bool> stick_takes_over{false};
 
 // Whether the MIB is in PUSH_ASSIST (rammp-rtps#18): an assistant drives from the push
 // handle, and the input "Start driving" names ends it -- any stick movement, or a press
-// of the button (push_assist_exit). Written by the MibStatus handler, read by the ADC
+// of the button (DriveSession::exit_push_assist). Written by the MibStatus handler, read by the ADC
 // task; cleared with the link, like stick_takes_over.
 static std::atomic<bool> push_assist{false};
 // "Start driving" is Button, for the tasks that cannot read drive_start_subject.
@@ -274,9 +320,6 @@ static std::atomic<bool> drive_start_button{false};
 // leave it and the other one is refused, so neither reaches the UI. Any task.
 static bool stick_ends_mode() { return stick_takes_over.load() || push_assist.load(); }
 static bool button_ends_mode() { return stick_takes_over.load() || push_assist.load(); }
-// An input push assist does not take, from a task that cannot sound the refusal;
-// push_assist_poll does, on the LVGL task.
-static std::atomic<bool> push_assist_refused_input{false};
 
 // What each edge of the stick button means. A press that began in a mode it ends
 // (button_ends_mode) is spent on ending it: it still reaches the MIB, but it neither
@@ -285,7 +328,7 @@ static std::atomic<bool> push_assist_refused_input{false};
 static constinit hmi::stick::ButtonEdges button_edges;
 // Which topic the stick moves the seat on right now (SeatControlScreen).
 // SeatControlScreen up, the menu shut and the MIB idle; NONE otherwise. Written by
-// nav_update_stick_gate like stick_drives, read by the ADC task.
+// DriveSession::update_stick_gate like stick_drives, read by the ADC task.
 static std::atomic<SeatStick> stick_seat{SeatStick::NONE};
 
 // The haptic motor and the click sound (components/feedback). Set by init_cues;
@@ -344,27 +387,23 @@ static constinit hmi::ui::RtpsLabelView rtps_label({.shared = &shared_subjects})
 
 // The burger menu and the stick's cursor (hmi_ui/nav_view.hpp). What it asks of the rest is
 // defined further down.
-static void nav_update_stick_gate();
-static bool nav_key_waits_for_mib();
-static bool nav_home_refused();
 static void nav_open_dest(hmi::ui::NavDest dest);
 static void nav_enter_screen(const lv_obj_t *screen);
 static void nav_arrived(const lv_obj_t *screen);
 static void nav_refuse(hmi::ui::Refused which);
 static void action_ready_observer(lv_observer_t *observer, lv_subject_t *subject);
-static bool mcb_ready();
 static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
 static constinit hmi::ui::NavView nav_view({
     .shared = &shared_subjects,
     .estop = &estop_subject,
     .menu_slide = &menu_slide_subject,
-    .gate_update = nav_update_stick_gate,
+    .gate_update = [] { drive_session.update_stick_gate(); },
     .mcb_ready = mcb_ready,
     .ready_observer = action_ready_observer,
     .refuse_seat = [] { nav_refuse(hmi::ui::Refused::SEAT); },
     .refuse_drive = [] { nav_refuse(hmi::ui::Refused::DRIVE_MENU); },
-    .key_waits_for_mib = nav_key_waits_for_mib,
-    .home_refused = nav_home_refused,
+    .key_waits_for_mib = [] { return drive_session.menu_key_waits(); },
+    .home_refused = [] { return drive_session.home_refused(); },
     .open_dest = nav_open_dest,
     .enter_screen = nav_enter_screen,
     .arrived = nav_arrived,
@@ -395,9 +434,7 @@ static constexpr uint32_t kRtpsPollMs = 250;
 // the redundant fills straight back.
 static void strip_all_overdraw();
 
-static void diag_poll();        // DiagnosticsScreen, further down
-static void drive_wait_poll();  // DriveScreen entry, further down
-static void push_assist_poll(); // push assist requests, with the burger key
+static void diag_poll(); // DiagnosticsScreen, further down
 
 // The e-stop into estop_subject, and every change into the log: the e-stop task
 // itself never logs (it must not allocate), so this is where its history is kept.
@@ -471,10 +508,9 @@ static void rtps_poll_cb(lv_timer_t *) {
   static uint32_t ticks = 0;
   // flip every other tick: a 500 ms half-period, i.e. a 1 Hz blink
   lv_subject_set_int(&rtps_blink_subject, static_cast<int32_t>((++ticks / 2) & 1u));
-  estop_poll();      // first: everything below reads estop_subject
-  diag_poll();       // diagnostics staleness rides the same 250 ms tick
-  drive_wait_poll(); // and so does the wait for the MCB to enable driving
-  push_assist_poll();
+  estop_poll();         // first: everything below reads estop_subject
+  diag_poll();          // diagnostics staleness rides the same 250 ms tick
+  drive_session.tick(); // and so does the wait for the MCB to enable driving
 
   // Defensive: if the RTPS label's text colour/opacity are registered as
   // themeable in the SquareLine project, ui_theme_set() re-applies the theme's
@@ -624,7 +660,7 @@ static void stick_button_edge(bool active) {
   const auto edge =
       active ? button_edges.press(now, button_ends_mode()) : button_edges.release(now);
   if (active && push_assist.load() && !drive_start_button.load()) {
-    push_assist_refused_input.store(true); // the stick ends it, not the button
+    drive_session.refuse_input(); // the stick ends it, not the button
   }
   if (edge.select) {
     select_key.store(true);
@@ -724,7 +760,7 @@ static bool drive_start_held() { return drive_start_stick() ? joy_up_held() : jo
 // Holding the stick forward, or the stick button (UI Settings "Start driving";
 // the legend under the padlock says which, and the spec's ACTIVATE DRIVE button
 // is gone) asks the MIB to start driving, and nothing unlocks until the MIB says
-// it has (activate_drive, lock_open). The ring round the padlock shows where
+// it has (components/drive_session). The ring round the padlock shows where
 // that stands: it fills while the hold lasts, a
 // quarter of it goes round while the MIB is asked, and it closes when the MIB
 // answers. Then the spec's 01b frame -- the shackle rises, the band flips to
@@ -732,64 +768,12 @@ static bool drive_start_held() { return drive_start_stick() ? joy_up_held() : jo
 // "ACTIVATE DRIVE").
 //
 // Locking again is the MIB's call too: the chair stops, asked (the drive-exit
-// hold) or not (a fault, the link), and drive_screen_follow_state brings the
+// hold) or not (a fault, the link), and DriveSession::tick brings the
 // Locked screen back with the reason on its banner.
 
 static constexpr uint32_t kUnlockDissolveMs = 280;
 
-// One-shot, armed by the unlock and cancelled by a re-lock that beats it. Held
-// so set_locked(true) can delete it: a re-lock inside the kUnlockAdvanceMs
-// window would otherwise be immediately undone by the advance it left running.
-static lv_timer_t *unlock_advance_timer = nullptr;
-
 static constinit hmi::ui::LockView lock_view({.locked = &locked_subject});
-
-// The Drive screen, dissolving in one second after the unlock landed.
-static void unlock_advance_cb(lv_timer_t *) {
-  unlock_advance_timer = nullptr; // repeat_count 1: LVGL deletes it after this
-  _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
-                    &ui_DriveScreen_screen_init);
-}
-
-// Locks or unlocks the HMI. Callers must hold lvgl_mutex: writing a subject runs
-// its observers synchronously on the calling task and those touch widgets.
-// Callers already on the LVGL task (timers, event callbacks) are covered by the
-// lock lv_task_handler() is called under.
-//
-// Unlocking arms unlock_advance_cb, which opens Drive. Locking goes straight
-// back to the Locked screen from wherever you were -- a hard cut, per the
-// spec's rule that the move between LOCKED and ACTIVE is instant -- so a
-// re-lock can never strand you on a screen that assumes the chair may move.
-static void set_locked(bool locked) {
-  if (unlock_advance_timer) {
-    lv_timer_delete(unlock_advance_timer);
-    unlock_advance_timer = nullptr;
-  }
-  if (locked) {
-    lock_view.rest();
-    _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_LockedScreen_screen_init);
-  } else {
-    unlock_advance_timer = lv_timer_create(unlock_advance_cb, kUnlockAdvanceMs, nullptr);
-    lv_timer_set_repeat_count(unlock_advance_timer, 1);
-  }
-  lv_subject_set_int(&locked_subject, locked ? 1 : 0);
-  nav_update_stick_gate();
-}
-
-// Defined with the drive request it makes, further down.
-static bool mcb_ready();
-static void activate_drive();
-static void lock_open();
-
-// The Locked screen's hold applies only while there is something to ask -- a
-// MIB that is not ready gets the refusal once the push is a hold instead
-// (RefusalView::poll), rather than a ring that fills for a second and then
-// says no.
-static bool unlock_applies() {
-  return lv_subject_get_int(&locked_subject) != 0 && !lock_view.waiting() &&
-         lv_screen_active() == ui_LockedScreen && !nav_view.menu_is_open() && mcb_ready();
-}
 
 // Holding the stick forward on the Locked screen: how driving is asked for by
 // default. A flick past it is the stick walking focus, so it has the same grace
@@ -797,8 +781,8 @@ static bool unlock_applies() {
 static HoldGesture unlock_stick_gesture{
     .armed = &joy_up_armed,
     .is_held = joy_up_held,
-    .applies = [] { return drive_start_stick() && unlock_applies(); },
-    .completed = [] { activate_drive(); },
+    .applies = [] { return drive_start_stick() && drive_session.can_ask_to_drive(); },
+    .completed = [] { drive_session.ask_to_drive(); },
     .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
@@ -807,8 +791,8 @@ static HoldGesture unlock_stick_gesture{
 static HoldGesture unlock_button_gesture{
     .armed = &joy_button_armed,
     .is_held = joy_button_held,
-    .applies = [] { return !drive_start_stick() && unlock_applies(); },
-    .completed = [] { activate_drive(); },
+    .applies = [] { return !drive_start_stick() && drive_session.can_ask_to_drive(); },
+    .completed = [] { drive_session.ask_to_drive(); },
     // The button doubles as select (a tap opens the menu from the key), so a
     // tap must not tick the ring.
     .grace_ms = hmi::ui::HOLD_GRACE_MS,
@@ -834,44 +818,6 @@ static void setting_page_open(int32_t page);
 static void settings_screen_ensure();
 static void actions_screen_ensure();
 static void diagnostics_screen_ensure();
-
-// Is the MCB currently telling us the chair is fit to drive, or to move the
-// seat? Requires a live
-// link as well as an OK state: if the status is stale we do not KNOW the state,
-// and "unknown" is not "known good" on a device that moves someone. SHARED is
-// driving from the Drive screen, with another node blending in.
-static bool mcb_ready() {
-  const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-  return estop_cause() == EStopCause::NONE &&
-         static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-             RtpsLinkState::CONNECTED &&
-         (state == rammp::MibSystemState::IDLE || state == rammp::MibSystemState::ENABLED ||
-          state == rammp::MibSystemState::SHARED);
-}
-
-// The MIB disables manual seat control while it is driving, so the seat screen asks for
-// more than mcb_ready(): IDLE exactly. INITIALIZING and ERROR are barred by both.
-static bool seat_ready() {
-  return estop_cause() == EStopCause::NONE &&
-         static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-             RtpsLinkState::CONNECTED &&
-         static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject)) ==
-             rammp::MibSystemState::IDLE;
-}
-
-// AUTONOMOUS or ESTOP, live: the MIB modes that stop the user driving and are not
-// faults, so they get their own banner. Empty for anything else, or with the link down.
-static std::optional<rammp::MibSystemState> mib_mode() {
-  const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-  const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-                         RtpsLinkState::CONNECTED;
-  if (connected &&
-      (state == rammp::MibSystemState::AUTONOMOUS || state == rammp::MibSystemState::ESTOP ||
-       state == rammp::MibSystemState::PUSH_ASSIST)) {
-    return state;
-  }
-  return std::nullopt;
-}
 
 // Saying why driving is not permitted (hmi_ui/refusal_view.hpp).
 using hmi::ui::Refused;
@@ -917,7 +863,7 @@ static constinit SeatControlView seat_control({
     .nav = &nav_port,
     .bind_chrome = bind_chrome,
     // The seat screen's banner: the link or the MCB lost. Losing either takes the
-    // screen home anyway (drive_screen_follow_state), with the reason.
+    // screen home anyway (DriveSession::tick), with the reason.
     .bind_lost_banner = [](lv_obj_t *panel) { refusal_view.bind_lost_panel(panel); },
     .screen_loaded = screen_loaded_cb,
     .seat_ready = seat_ready,
@@ -927,255 +873,105 @@ static constinit SeatControlView seat_control({
     .twist = joystick_view.twist(),
 });
 
-// The MIB decides whether the chair drives: the joystick asks with a DriveCommand and
-// shows the DriveScreen only once MibStatus says ENABLED. Two windows, because saying
-// "that was refused" and giving up on the request are different jobs:
-//
-//  - kDriveAnswerUs is when to speak. One MibStatus period plus a margin, so a sample
-//    already in flight when the request went out cannot be mistaken for a refusal.
-//    This is as early as a refusal can honestly be known, and waiting longer just
-//    reads as the HMI ignoring the user.
-//  - kDriveWaitUs is when to stop asking, so a silent MIB is not left with a live
-//    request. The warning is long since up by then.
-static constexpr int64_t kDriveAnswerUs =
-    std::chrono::duration_cast<std::chrono::microseconds>(rammp::kMibStatusPeriod +
-                                                          std::chrono::milliseconds{250})
-        .count();
-static constexpr int64_t kDriveWaitUs =
-    std::chrono::duration_cast<std::chrono::microseconds>(rammp::kMibStatusTimeout).count();
-static std::atomic<rammp::DriveRequest> drive_request{rammp::DriveRequest::DISABLE};
-static int64_t drive_wait_until_us; // 0 = not waiting for an answer
-static int64_t drive_wait_warn_us;  // 0 = nothing left to say about that request
-// Leaving is a request too: the MIB decides when driving stops, so the exit gesture
-// asks and this is how long to wait before telling the user it was refused.
-static int64_t drive_exit_until_us; // 0 = not waiting for the MIB to stop
-// Latched separately from the deadline: a refused exit clears the deadline when it
-// raises its warning, and the MIB granting the stop late must still read as the user
-// leaving rather than as the chair stopping on its own.
-static bool drive_exit_requested;
-// The stop was asked by the burger key, not the exit hold: once the MIB grants
-// it, the menu opens over the Locked screen, which is what the key was for.
-static bool drive_exit_then_menu;
+// What DriveSession asks of the rest. Its calls come on the LVGL task, now_us and publish on any.
+int64_t MainDriveHost::now_us() { return esp_timer_get_time(); }
 
-static void drive_publish() {
-  rtps_comms_publish_drive(drive_request.load(), drive_profile_published.load(), false);
+hmi::drive::Screen MainDriveHost::screen() {
+  using hmi::drive::Screen;
+  const lv_obj_t *const active = lv_screen_active();
+  if (active == ui_LockedScreen) {
+    return Screen::LOCKED;
+  }
+  if (active == ui_DriveScreen) {
+    return Screen::DRIVE;
+  }
+  if (active == ui_SeatScreen) {
+    return Screen::SEAT;
+  }
+  return ui_SeatControlScreen != nullptr && active == ui_SeatControlScreen ? Screen::SEAT_CONTROL
+                                                                           : Screen::OTHER;
 }
 
-static void drive_ask(rammp::DriveRequest request) {
-  drive_request.store(request);
-  drive_publish();
+bool MainDriveHost::menu_open() { return nav_view.menu_is_open(); }
+bool MainDriveHost::locked() { return lv_subject_get_int(&locked_subject) != 0; }
+bool MainDriveHost::ring_waiting() { return lock_view.waiting(); }
+
+void MainDriveHost::publish(rammp::DriveRequest request, bool ask_push_assist) {
+  rtps_comms_publish_drive(request, drive_profile_published.load(), ask_push_assist);
 }
 
-// Push assist rides DriveCommand as push_assist on a DISABLE (rammp-rtps#18: a DISABLE
-// with it set asks for PUSH_ASSIST, one without asks for IDLE). Neither request is kept
-// in drive_request, so each goes out on its own. A re-sent drive_request (a profile
-// tap, drive_wait_poll's timeout) would be a plain DISABLE and would end push assist;
-// what keeps that from happening is the screen, not the protocol: in PUSH_ASSIST the
-// HMI sits on the Locked screen's banner (drive_screen_follow_state), where neither
-// path can be reached. The e-stop's DISABLE ending push assist is wanted.
-//
-// Entering: the Skunk Works tile asks, then waits like drive_request_enter does,
-// and the Locked screen says "PUSH ASSIST REFUSED" if the MIB never enters it.
-static int64_t push_assist_wait_until_us; // 0 = not waiting for an answer
+void MainDriveHost::wait_for_stick_centre() { stick_wait_centre.store(true); }
 
-static void push_assist_ask() {
-  rtps_comms_publish_drive(rammp::DriveRequest::DISABLE, drive_profile_published.load(), true);
-  push_assist_wait_until_us = esp_timer_get_time() + kDriveAnswerUs;
+void MainDriveHost::set_stick_gate(bool drives, bool moves_seat) {
+  stick_drives.store(drives);
+  const bool swivel = seat_control.target() == SeatControlView::Target::SWIVEL;
+  stick_seat.store(!moves_seat ? SeatStick::NONE : swivel ? SeatStick::SWIVEL : SeatStick::SEAT);
 }
 
-// Leaving: the "Start driving" input while in PUSH_ASSIST (the ADC task watches it),
-// or the burger key, as on the Drive screen. Sent again every kPushAssistExitResendUs
-// for as long as the input lasts, since the MIB answers only with its next status and
-// the link is best-effort. The contract allows this (rammp-rtps#18): a request may be
-// repeated until MibStatus answers it, and this one stops the moment the MIB has left.
-// push_assist_poll sounds the refusal if the MIB is still in push assist
-// kDriveAnswerUs after the first request it has not answered. Any task.
-static constexpr int64_t kPushAssistExitResendUs = 500 * 1000;
-static std::atomic<int64_t> push_assist_exit_sent_us{0};
-static std::atomic<int64_t> push_assist_exit_since_us{0}; // 0 = nothing unanswered
-// The burger key asked: once the MIB has left, the menu opens over the Locked
-// screen, which is what the key was for. LVGL task.
-static bool push_assist_exit_then_menu = false;
-
-static void push_assist_exit() {
-  const int64_t now = esp_timer_get_time();
-  if (now - push_assist_exit_sent_us.load() < kPushAssistExitResendUs) {
-    return;
-  }
-  push_assist_exit_sent_us.store(now);
-  int64_t none = 0;
-  push_assist_exit_since_us.compare_exchange_strong(none, now);
-  rtps_comms_publish_drive(rammp::DriveRequest::DISABLE, drive_profile_published.load(), false);
-}
-
-// The burger key on the push assist screen. LVGL task.
-static void push_assist_exit_then_open_menu() {
-  push_assist_exit_then_menu = true;
-  push_assist_exit_sent_us.store(0); // a key press is always sent
-  push_assist_exit();
-}
-
-// The DriveScreen is a view of one fact: the MIB is driving. It opens whenever
-// MibStatus says ENABLED or SHARED and closes as soon as it stops saying so, whoever asked --
-// this firmware's own DriveCommand is only how it asks the MIB to get there, and the
-// MIB can enter or leave driving without being asked. Anything else lets the screen
-// disagree with the chair, which is the one thing it must never do.
-//
-// Closing wants a live link as well as a state: with the link down the last state is
-// not news, so the screen stays up and RefusalView::lost_observer says the link is
-// gone. Tipping someone off the driving screen on a blip is worse than the banner.
-static void drive_screen_follow_state() {
-  const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-                         RtpsLinkState::CONNECTED;
-  const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-  const bool driving = connected && (state == rammp::MibSystemState::ENABLED ||
-                                     state == rammp::MibSystemState::SHARED);
-  const bool locked = lv_subject_get_int(&locked_subject) != 0;
-
-  // Push assist is a screen of its own, the Locked one with the mode's banner, and it
-  // is left only through the MIB: whatever else was up goes, the menu with it.
-  if (connected && locked && state == rammp::MibSystemState::PUSH_ASSIST &&
-      (lv_screen_active() != ui_LockedScreen || nav_view.menu_is_open())) {
-    nav_view.home();
-    return;
-  }
-  if (driving && locked) {
-    // The chair drives: the HMI has to say so, asked or not. The screen stays
-    // where it is -- spec V2 keeps drive ACTIVE across the menu and the other
-    // screens, and the stick only drives from Drive (stick_drives) -- but
-    // coming from Locked, the unlock plays and Drive follows.
-    drive_wait_until_us = 0; // whatever was being waited for, it happened
-    drive_wait_warn_us = 0;  // and there is nothing to complain about
-    drive_exit_until_us = 0; // any older request to stop is stale
-    drive_exit_requested = false;
-    drive_exit_then_menu = false;
-    lock_open();
-    return;
-  }
-  if (!driving && !locked) {
-    // Stopped. Asked for, or done to us? Leaving on request needs no
-    // explanation; the MIB stopping the chair by itself does, and it has to be
-    // said on the screen the user lands on.
-    const bool asked = drive_exit_requested;
-    const bool then_menu = asked && drive_exit_then_menu;
-    drive_exit_until_us = 0;
-    drive_exit_requested = false;
-    drive_exit_then_menu = false;
-    // Before set_locked: an instant screen change loads the Locked screen, and
-    // runs nav_arrive, inside it.
-    nav_view.open_menu_on_arrival(then_menu);
-    set_locked(true);
-    if (!asked && !mib_mode()) {
-      // The link going is not the MIB deciding anything: say which it was.
-      // Refused::DRIVE_LOST reads the cause live ("RTPS LINK") and clears when
-      // the MCB is back; Refused::DRIVE_STOPPED is the MIB's own decision. A MIB
-      // mode needs neither: its own banner says why.
-      refusal_view.raise_banner(connected ? Refused::DRIVE_STOPPED : Refused::DRIVE_LOST);
-    }
-    return;
-  }
-  // The seat screen needs the MCB as much as driving does. Losing it there is
-  // a way out, not a screen left looking live: home, with the reason.
-  const lv_obj_t *const screen = lv_screen_active();
-  if ((screen == ui_SeatScreen ||
-       (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen)) &&
-      !mcb_ready()) {
-    nav_view.home();
-    refusal_view.raise_banner(Refused::SEAT);
-    return;
-  }
-  // Asked, and the answer window has passed without ENABLED: the refusal is on
-  // the banner (drive_wait_poll), so the ring stops going round.
-  if (locked && lock_view.waiting() && drive_wait_warn_us == 0) {
-    lock_view.rest();
-  }
-}
-
-static void drive_wait_poll() {
-  drive_screen_follow_state();
-  // The seat stick also hangs on the MIB's state, which no navigation
-  // event reports: re-read here, on the same tick.
-  nav_update_stick_gate();
-  const int64_t now = esp_timer_get_time();
-  if (drive_exit_until_us != 0 && now >= drive_exit_until_us) {
-    // Asked to stop and the chair is still driving. Say so and stay put: the screen
-    // has to keep agreeing with the chair, however much the user wants to leave. The
-    // request stays latched, so a stop granted later is still their doing.
-    drive_exit_until_us = 0;
-    drive_exit_then_menu = false; // refused: no menu, even if it stops later
-    refusal_view.raise_banner(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
-  }
-  if (drive_wait_warn_us != 0 && now >= drive_wait_warn_us) {
-    // A MibStatus has been and gone and the chair still is not driving. That is as
-    // much as can be known this early, and it is enough to say so.
-    drive_wait_warn_us = 0;
-    refusal_view.raise_banner(Refused::DRIVE_NOT_GRANTED);
-  }
-  if (drive_wait_until_us == 0 || now < drive_wait_until_us) {
-    return; // not waiting on a request, or still inside its window
-  }
-  // Long since told the user; this is only about not leaving a live request behind.
-  drive_wait_until_us = 0;
-  drive_ask(rammp::DriveRequest::DISABLE);
-}
-
-// Asking the MIB to start driving: the stick forward or its button held on the
-// Locked screen (unlock_stick_gesture / unlock_button_gesture, through
-// activate_drive).
-//
-// Ask, then wait: drive_screen_follow_state opens the screen when the MIB says
-// it is driving, and the deadline is only how long to wait before giving up.
-static void drive_request_enter() {
-  if (!mcb_ready()) {
-    refusal_view.raise_banner(Refused::DRIVE);
-    return;
-  }
-  const int64_t now = esp_timer_get_time();
-  drive_ask(rammp::DriveRequest::ENABLE);
-  drive_wait_warn_us = now + kDriveAnswerUs;
-  drive_wait_until_us = now + kDriveWaitUs;
-}
-
-// The unlock hold completed. Refused on the spot when the MIB
-// could not act on it; otherwise asked, with the ring going round until the MIB
-// answers (drive_screen_follow_state opens the lock on ENABLED, and stops the
-// ring if the answer window passes without one).
-static void activate_drive() {
-  if (lv_subject_get_int(&locked_subject) == 0 || lock_view.waiting()) {
-    return; // already driving, or already asked
-  }
-  if (!mcb_ready()) {
-    lock_view.rest();
-    refusal_view.raise_banner(Refused::DRIVE);
-    refusal_feedback();
-    return;
-  }
-  // Before the request: from here the stick drives only once it has been let go.
-  stick_wait_centre.store(true);
-  lock_view.wait();
-  drive_request_enter();
-}
-
-// The MIB said ENABLED: spec 01b, a hard cut. The ring closes, the shackle rises
-// with its bottom edge where it was, and
-// set_locked(false) flips the band to ACTIVE and starts the one-second hold
-// before Drive dissolves in.
-static void lock_open() {
+void MainDriveHost::ring_rest() { lock_view.rest(); }
+void MainDriveHost::ring_wait() { lock_view.wait(); }
+void MainDriveHost::ring_open() {
   lock_view.open();
   haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
-  set_locked(false);
 }
 
-// Asks the MIB to stop driving: the exit hold below, or the burger key on the
-// Drive screen (then_menu), which may open the menu only once driving has
-// stopped. drive_screen_follow_state leaves the screen when the MIB does stop;
-// drive_wait_poll says so if it does not.
-static void drive_exit_ask(bool then_menu) {
-  drive_ask(rammp::DriveRequest::DISABLE);
-  drive_exit_requested = true;
-  drive_exit_then_menu = then_menu;
-  drive_exit_until_us = esp_timer_get_time() + kDriveAnswerUs;
+void MainDriveHost::set_locked(bool locked) { lv_subject_set_int(&locked_subject, locked ? 1 : 0); }
+
+void MainDriveHost::load_locked_screen() {
+  _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_LockedScreen_screen_init);
 }
+
+// The Drive screen, dissolving in one second after the unlock landed.
+void MainDriveHost::start_drive_screen_timer() {
+  drive_screen_timer_ = lv_timer_create(
+      [](lv_timer_t *) {
+        drive_host.drive_screen_timer_ = nullptr; // repeat_count 1: LVGL deletes it after this
+        _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
+                          &ui_DriveScreen_screen_init);
+      },
+      kUnlockAdvanceMs, nullptr);
+  lv_timer_set_repeat_count(drive_screen_timer_, 1);
+}
+
+void MainDriveHost::cancel_drive_screen_timer() {
+  if (drive_screen_timer_ != nullptr) {
+    lv_timer_delete(drive_screen_timer_);
+    drive_screen_timer_ = nullptr;
+  }
+}
+
+void MainDriveHost::go_home() { nav_view.home(); }
+void MainDriveHost::open_menu_on_arrival(bool open) { nav_view.open_menu_on_arrival(open); }
+void MainDriveHost::open_menu_here() { nav_view.open_menu_here(); }
+
+void MainDriveHost::raise_banner(hmi::drive::Refusal why) {
+  using hmi::drive::Refusal;
+  switch (why) {
+  case Refusal::DRIVE:
+    refusal_view.raise_banner(Refused::DRIVE);
+    break;
+  case Refusal::DRIVE_NOT_GRANTED:
+    refusal_view.raise_banner(Refused::DRIVE_NOT_GRANTED);
+    break;
+  case Refusal::DRIVE_STOPPED:
+    refusal_view.raise_banner(Refused::DRIVE_STOPPED);
+    break;
+  case Refusal::DRIVE_LOST:
+    refusal_view.raise_banner(Refused::DRIVE_LOST);
+    break;
+  case Refusal::EXIT:
+    refusal_view.raise_banner(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
+    break;
+  case Refusal::SEAT:
+    refusal_view.raise_banner(Refused::SEAT);
+    break;
+  case Refusal::PUSH_ASSIST:
+    refusal_view.raise_banner(Refused::PUSH_ASSIST);
+    break;
+  }
+}
+
+void MainDriveHost::refusal_feedback() { ::refusal_feedback(); }
 
 // Exits on the stick BUTTON, not on pulling the stick back: pulling back is how
 // you drive in reverse, so a pull-to-exit gesture fired every time the user
@@ -1188,10 +984,7 @@ static HoldGesture drive_exit_gesture{
     .armed = &joy_button_armed,
     .is_held = joy_button_held,
     .applies = [] { return lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open(); },
-    // Ask only. drive_screen_follow_state closes the screen once the MIB actually
-    // stops driving, so a MIB that does not stop cannot leave someone looking at the
-    // main screen while the chair is still moving.
-    .completed = [] { drive_exit_ask(false); },
+    .completed = [] { drive_session.ask_to_stop(false); },
     // The button doubles as select, so a tap would visibly tick the bar and
     // snap back without this.
     .grace_ms = hmi::ui::HOLD_GRACE_MS,
@@ -1463,7 +1256,7 @@ static void action_seat_up() { seat_step(rammp::index_of(rammp::SeatAxis::ELEVAT
 // Push assist (rammp-rtps#18): asked for here until the menu has a row for it, then
 // home, where the Locked screen shows the mode or the refusal.
 static void action_push_assist() {
-  push_assist_ask();
+  drive_session.ask_for_push_assist();
   nav_view.home();
 }
 
@@ -1547,55 +1340,9 @@ static void nav_style_pin_key(lv_obj_t *key) {
   clear_click_focusable_recursive(key);
 }
 
-// Only the stick may drive, and only on the Drive screen with the menu shut:
-// everywhere else the same stick is walking focus around, and a push meant for
-// the next row must not also move the chair. The ADC task reads this and sends
-// the MCB a centred stick whenever it is false.
-static void nav_update_stick_gate() {
-  stick_drives.store(lv_subject_get_int(&locked_subject) == 0 &&
-                     lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open());
-  // The seat stick the same way, and only while the MIB would take manual seat
-  // control (seat_ready: IDLE). Re-checked on every rtps_poll tick, so a MIB that
-  // starts driving or faults cuts the seat stick within one tick.
-  const bool seat = ui_SeatControlScreen != nullptr && lv_screen_active() == ui_SeatControlScreen &&
-                    !nav_view.menu_is_open() && seat_ready();
-  const bool swivel = seat_control.target() == SeatControlView::Target::SWIVEL;
-  stick_seat.store(!seat ? SeatStick::NONE : swivel ? SeatStick::SWIVEL : SeatStick::SEAT);
-}
-
-// The burger key, with the menu shut: whether it has to wait for the MIB.
-static bool nav_key_waits_for_mib() {
-  // While driving, the menu is the way off the Drive screen, and whether
-  // driving stops is the MIB's call. So the key asks it to stop, and the menu
-  // opens over the Locked screen once it has (drive_screen_follow_state). If
-  // the MIB keeps driving, the Drive screen stays and its banner says so.
-  if (lv_screen_active() == ui_DriveScreen && lv_subject_get_int(&locked_subject) == 0) {
-    if (drive_exit_until_us == 0) {
-      drive_exit_ask(true);
-    }
-    return true;
-  }
-  // Push assist is the same: leaving its screen asks the MIB to end it, and the menu
-  // opens once it has (push_assist_poll). If the MIB keeps it, the screen stays.
-  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
-    push_assist_exit_then_open_menu();
-    return true;
-  }
-  return false;
-}
-
 static void nav_refuse(Refused which) {
   refusal_feedback();
   refusal_view.raise_banner(which);
-}
-
-static bool nav_home_refused() {
-  // The push assist screen is left only through the MIB (nav_key_waits_for_mib).
-  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
-    refusal_feedback();
-    return true;
-  }
-  return false;
 }
 
 static void nav_open_dest(hmi::ui::NavDest dest) {
@@ -1605,44 +1352,6 @@ static void nav_open_dest(hmi::ui::NavDest dest) {
     diagnostics_view.open();
   } else {
     setting_page_open(0);
-  }
-}
-
-// Push assist's requests, on the rtps poll's 250 ms tick: the Skunk Works tile's
-// answer window, the exit's, and the inputs push assist refused. Defined here, with
-// the menu it may open.
-static void push_assist_poll() {
-  const int64_t now = esp_timer_get_time();
-  const bool in_push_assist =
-      static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject)) ==
-      rammp::MibSystemState::PUSH_ASSIST;
-  if (push_assist_refused_input.exchange(false)) {
-    refusal_feedback();
-  }
-  if (push_assist_wait_until_us != 0) {
-    if (in_push_assist) {
-      push_assist_wait_until_us = 0; // granted: the mode's own banner is up
-    } else if (now >= push_assist_wait_until_us) {
-      push_assist_wait_until_us = 0;
-      refusal_view.raise_banner(Refused::PUSH_ASSIST);
-    }
-  }
-  const int64_t since = push_assist_exit_since_us.load();
-  if (since == 0) {
-    return;
-  }
-  if (!in_push_assist) {
-    // Left. The burger key asked for the menu, over the Locked screen it is on.
-    push_assist_exit_since_us.store(0);
-    if (push_assist_exit_then_menu) {
-      nav_view.open_menu_here();
-    }
-    push_assist_exit_then_menu = false;
-  } else if (now - since >= kDriveAnswerUs) {
-    // Refused: the screen stays, and says so the way any refused press does.
-    push_assist_exit_since_us.store(0);
-    push_assist_exit_then_menu = false;
-    refusal_feedback();
   }
 }
 
@@ -1788,7 +1497,7 @@ struct StickIo {
   bool ends_mode() { return stick_ends_mode(); }
   bool push_assist() { return ::push_assist.load(); }
   bool start_is_button() { return drive_start_button.load(); }
-  void refuse_push() { push_assist_refused_input.store(true); }
+  void refuse_push() { drive_session.refuse_input(); }
   uint32_t key() { return joy_key.load(); }
   uint32_t remote_key() { return ::remote_key.load(); }
   void set_key(uint32_t key) { joy_key.store(key); }
@@ -1809,7 +1518,7 @@ struct StickIo {
   }
   void centred() { stick_wait_centre.store(false); }
   bool button_pressed() { return joy_button_pressed.load(); }
-  void exit_push_assist() { push_assist_exit(); }
+  void exit_push_assist() { drive_session.exit_push_assist(); }
   bool takes_over() { return stick_takes_over.load(); }
   bool drives() { return stick_drives.load(); }
   bool wait_centre() { return stick_wait_centre.load(); }

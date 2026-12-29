@@ -1,0 +1,5 @@
+# Safety code (CS-SAF-01: it asks the MIB to drive and to stop): functions at most
+# 60 lines (CS-FIL-01). Everything else comes from the repo root's .clang-tidy.
+InheritParentConfig: true
+CheckOptions:
+  - { key: readability-function-size.LineThreshold, value: 60 }
