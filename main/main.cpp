@@ -1070,7 +1070,7 @@ static void drive_screen_follow_state() {
       // Refused::DRIVE_LOST reads the cause live ("RTPS LINK") and clears when
       // the MCB is back; Refused::DRIVE_STOPPED is the MIB's own decision. A MIB
       // mode needs neither: its own banner says why.
-      refusal_view.raise(connected ? Refused::DRIVE_STOPPED : Refused::DRIVE_LOST);
+      refusal_view.raise_banner(connected ? Refused::DRIVE_STOPPED : Refused::DRIVE_LOST);
     }
     return;
   }
@@ -1081,7 +1081,7 @@ static void drive_screen_follow_state() {
        (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen)) &&
       !mcb_ready()) {
     nav_view.home();
-    refusal_view.raise(Refused::SEAT);
+    refusal_view.raise_banner(Refused::SEAT);
     return;
   }
   // Asked, and the answer window has passed without ENABLED: the refusal is on
@@ -1103,13 +1103,13 @@ static void drive_wait_poll() {
     // request stays latched, so a stop granted later is still their doing.
     drive_exit_until_us = 0;
     drive_exit_then_menu = false; // refused: no menu, even if it stops later
-    refusal_view.raise(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
+    refusal_view.raise_banner(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
   }
   if (drive_wait_warn_us != 0 && now >= drive_wait_warn_us) {
     // A MibStatus has been and gone and the chair still is not driving. That is as
     // much as can be known this early, and it is enough to say so.
     drive_wait_warn_us = 0;
-    refusal_view.raise(Refused::DRIVE_NOT_GRANTED);
+    refusal_view.raise_banner(Refused::DRIVE_NOT_GRANTED);
   }
   if (drive_wait_until_us == 0 || now < drive_wait_until_us) {
     return; // not waiting on a request, or still inside its window
@@ -1127,7 +1127,7 @@ static void drive_wait_poll() {
 // it is driving, and the deadline is only how long to wait before giving up.
 static void drive_request_enter() {
   if (!mcb_ready()) {
-    refusal_view.raise(Refused::DRIVE);
+    refusal_view.raise_banner(Refused::DRIVE);
     return;
   }
   const int64_t now = esp_timer_get_time();
@@ -1146,7 +1146,7 @@ static void activate_drive() {
   }
   if (!mcb_ready()) {
     lock_view.rest();
-    refusal_view.raise(Refused::DRIVE);
+    refusal_view.raise_banner(Refused::DRIVE);
     refusal_feedback();
     return;
   }
@@ -1586,7 +1586,7 @@ static bool nav_key_waits_for_mib() {
 
 static void nav_refuse(Refused which) {
   refusal_feedback();
-  refusal_view.raise(which);
+  refusal_view.raise_banner(which);
 }
 
 static bool nav_home_refused() {
@@ -1624,7 +1624,7 @@ static void push_assist_poll() {
       push_assist_wait_until_us = 0; // granted: the mode's own banner is up
     } else if (now >= push_assist_wait_until_us) {
       push_assist_wait_until_us = 0;
-      refusal_view.raise(Refused::PUSH_ASSIST);
+      refusal_view.raise_banner(Refused::PUSH_ASSIST);
     }
   }
   const int64_t since = push_assist_exit_since_us.load();

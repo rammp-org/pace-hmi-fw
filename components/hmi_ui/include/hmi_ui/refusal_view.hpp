@@ -98,7 +98,7 @@ public:
   /// @param which what was refused
   /// @param show_ms how long it stays
   /// UI task, lvgl_mutex held.
-  void raise(Refused which, uint32_t show_ms = SHOW_MS);
+  void raise_banner(Refused which, uint32_t show_ms = SHOW_MS);
   /// @brief Runs with the hold gestures, on the same input and cadence as the unlock hold it
   ///        shadows: refuses a push while the MCB is not ready, and clears one whose cause went.
   /// UI task, lvgl_mutex held.
