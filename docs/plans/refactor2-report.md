@@ -7,15 +7,35 @@ For the firmware's owner. The plan, its decisions and every test run are in [ref
 `dev_refactor2` is v6.1.0-alpha (534f55f) with the October refactor's structure. `main.cpp` went
 from 7,185 lines to 2,482. `main` was not touched.
 
-RESULTS
+No difference was found that a user, the MIB or the RTPS spec would see:
+
+| Compared with the release | Result |
+| --- | --- |
+| The whole firmware on the PC, 62 sessions: every frame, message, sound and file at the same simulated microsecond | 62 of 62 the same |
+| On the Tab5 with a simulated MIB, 13 scenarios | 13 of 13 the same |
+| On the Tab5 for about 38 minutes: 6 rounds and 7 self tests | Same behaviour within the release's own spread, same memory, no reboot |
+| On the Tab5 with the real MIB, 20 steps, motors disconnected | 20 of 20 the same. One banner's text depended on when the bench let go of the stick; on the PC both change it at the same moment |
+
+espp 1.5.1, ESP-IDF 6.0, the rammp-rtps version, the partition table and the stored files' formats are
+the release's. Two things changed on purpose: the log capture fix (#56), and the board example's
+page and unused `sample_ui` files are gone (the page was never shown).
+
+The real MIB needed two bench aids. Its firmware does not finish starting when nothing on its CAN bus
+answers, so its CAN heartbeat ran at 200 ms instead of 100. It also refuses to drive without its wheel
+drive boards, so the PC stood in for them. The MIB has its unmodified firmware (47c9891) again.
 
 ## What still needs a person
 
 1. **A short check by hand**, on the chair or the bench: the physical stick, its button, the
-   e-stop switch, sound, vibration, and WiFi. No test here reaches them.
-2. **The log capture bug is still in `main`.** It can write one byte past its buffer and crash the
-   board at boot. The fix is in #56 and can be taken by itself.
-3. **The hazards below.** The release has them, so this has them too.
+   e-stop switch, sound, vibration, and WiFi. No test here reaches them, or real motors.
+2. **Draft #69, the log capture fix for `main`.** The release can write one byte past the log
+   buffer and crash the board at boot. `dev_refactor2` has the fix already (#56). #69 has nothing
+   else in it and stays a draft for your review.
+3. **The MIB's start-up.** With no drive answering on CAN, MIB firmware 47c9891 stops in INIT and never
+   starts RTPS: each heartbeat waits about 101 ms for an answer and the next is due after 100 ms, so
+   the leg start-up never gets the bus. A chair whose CAN bus is cut at power-on would
+   probably do the same (not tested).
+4. **The hazards below.** The release has them, so this has them too.
 
 ## Hazards the release still has
 

@@ -30,14 +30,14 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 
 | # | Step | State |
 | --- | --- | --- |
-| 0 | Back up both boards; HMI, MIB and simulator work on the bench | done except the MIB's own firmware |
+| 0 | Back up both boards; HMI, MIB and simulator work on the bench | done |
 | 1 | The comparison: reference against refactor. On the PC, the whole firmware (`tests/host/app`); on the bench, `parity.py` | done |
 | 2 | Host tests and CI checks from the October work | done |
 | 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | done except the board |
 | 4 | Network: RTPS, Ethernet/WiFi, service link, e-stop link | done |
 | 5 | Screens | done; Internet Settings stays in `main/internet_ui.cpp` |
 | 6 | Stick, then the drive logic, re-derived from the release | done |
-| 7 | `main.cpp` clean-up, docs, soak, real MIB, report | clean-up and docs done: `main.cpp` went from 7,185 lines to 2,482 |
+| 7 | `main.cpp` clean-up, docs, soak, real MIB, report | done: `main.cpp` went from 7,185 lines to 2,482, and [the report](refactor2-report.md) |
 
 ## Bench rules
 
@@ -45,8 +45,8 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
   MIB and the PC, no uplink. On 2026-12-28 the bench router was found bridged to a provider's
   public hotspot network; it was reset on 2026-12-29 and has no uplink since.
 - The simulator and the real MIB never run together. The MIB waits in its bootloader meanwhile.
-- No drive or seat request goes to the real MIB until the owner confirms that motor power is
-  unplugged.
+- Drive and seat requests go to the real MIB only with its motors disconnected. The owner confirmed
+  that on 2026-12-29.
 
 ## Decided unattended
 
@@ -73,11 +73,17 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2026-12-29 | a44486c (the stick), bench images, simulated MIB | 12 of 13 scenarios the same; the 13th is the twist reading above |
 | 2026-12-29 | e2d76e3 (the drive session), bench images, simulated MIB | 11 of 13 scenarios the same; the other two are the twist reading and the link-loss spread above (2,002 ms against 2,195) |
 | 2026-12-29 | 6e2d0cb (`app_main` in steps), bench images, simulated MIB | 13 of 13 scenarios the same |
+| 2026-12-29 | Soak: 6 rounds of the 13 scenarios and 7 self tests on each image, no reboot in about 38 minutes | Release 11, 12, 12, 12, 13, 11 of 13; refactor 13, 12, 12, 13, 12, 12. The misses are the twist reading and the link-loss spread above, and one missed menu tap on the release. Both images failed one self test each, on stick noise only (`joy.y_noise`, limit 30 mV: release 43, refactor 50) |
+| 2026-12-29 | Memory in the soak, steady after round 1 (release, refactor) | Internal RAM free 96 and 96 KB (lowest 88 and 87); DMA lowest 55,235 and 55,059 B; PSRAM free 26,345 and 26,347 KB; stack left: LVGL 7,828 and 7,832, ADC 6,612 and 6,588, RTPS 4,008 and 3,784 B |
+| 2026-12-29 | Real MIB (47c9891, CAN heartbeat period 200 ms instead of 100, motors disconnected, the PC standing in for the two wheel drive boards), bench images, 20 steps: driving, profiles, both ways to stop, seat, the MIB resetting mid-drive, the drive boards going silent mid-drive | 20 of 20 steps end the same, and the MIB logs the same requests. One screen differed: after the MIB's reset the release said DRIVING STOPPED and the refactor DRIVE REFUSED. That depends on when the stick is let go (next row) |
+| 2026-12-29 | On the PC: the link is lost while driving with the stick forward, and the stick is let go 1.50 to 3.00 s later, in steps of 20 ms | 76 of 76 the same. Both say DRIVING STOPPED first and DRIVE REFUSED about 60 ms later if the stick is still forward |
 
-Not covered: WiFi, the real MIB, and the physical stick, buttons, sound and vibration.
+Not covered: WiFi, real wheel drive boards and motors, and the physical stick, button, e-stop switch,
+sound and vibration.
 
 ## Found in the release
 
 | What | Evidence | State |
 | --- | --- | --- |
-| The log capture can write one byte past its heap buffer, which can crash the board at boot | `log_capture_start` uses `funopen`; `__bufio_put` in the v6.1.0-alpha image stores before it checks for room. October saw it once in 51 boots and fixed it in 9f493eb | Fixed on `dev_refactor2` in #56. `main` still has it: the owner decides |
+| The log capture can write one byte past its heap buffer, which can crash the board at boot | `log_capture_start` uses `funopen`; `__bufio_put` in the v6.1.0-alpha image stores before it checks for room. October saw it once in 51 boots and fixed it in 9f493eb | Fixed on `dev_refactor2` in #56. The same fix for `main` is draft #69, which the owner reviews and merges |
+| If the link is lost while the stick is held forward, "DRIVING STOPPED" is replaced by "DRIVE REFUSED" after about 60 ms, so the user does not see that driving stopped by itself | The sweep on the PC, above. The stick still being forward counts as a new push (`entry_refusal_poll`) | Kept as it is |
