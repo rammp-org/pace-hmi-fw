@@ -82,7 +82,7 @@ The UI follows RAMMP UI spec V2. Every screen has the same frame: the status bar
 | Sounds | touch and joystick clicks; warnings sound either way |
 | Start driving | Stick (default): push and hold the stick forward on the Locked screen; Button: hold the stick button. The stick drives only once it has been let go |
 
-Every row is one line in `main/settings_spec.h`, and every value is saved in LittleFS (`/storage`), so it survives a reboot. The stick mapping rows are refused while driving.
+Every row is one line in `components/settings/include/settings_spec.h`, and every value is saved in LittleFS (`/storage`), so it survives a reboot. The stick mapping rows are refused while driving.
 
 ## Network
 
