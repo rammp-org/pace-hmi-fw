@@ -214,7 +214,7 @@ is LVGL *subjects* (observable values) and *observers* (callbacks bound to widge
 
 ```mermaid
 flowchart LR
-  mib["MIB / MCB"] -- "MibStatus, Diagnostics<br/>(RTPS)" --> rtps["main/rtps_comms.cpp"]
+  mib["MIB / MCB"] -- "MibStatus, Diagnostics<br/>(RTPS)" --> rtps["components/net_link"]
   rtps --> subj["subjects:<br/>mib_state, rtps_link, drive_profile,<br/>seat_axis_value, error_text, ..."]
   subj --> obs["observers"]
   obs --> w["labels, bands, banners,<br/>greyed rows, mode buttons"]
@@ -244,7 +244,7 @@ flowchart LR
   and join block for seconds, so they run on a worker thread (`run_on_worker`) and post their
   result back to the LVGL task; a result for a page that was left meanwhile is dropped. The
   scan and join themselves are `rtps_comms_wifi_scan` / `rtps_comms_wifi_join` in
-  `main/rtps_comms.cpp`, which saves a network to `/storage/wifi.txt` only once it has joined.
+  `components/net_link`, which saves a network to `/storage/wifi.txt` only once it has joined.
 - **Sounds**: `play_click` for a tap, a stick select or a completed hold, and
   `play_refusal` (two quick clicks) for a greyed press or an arriving warning. The
   **Sounds** setting silences all of them except warnings.

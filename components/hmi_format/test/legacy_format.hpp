@@ -27,7 +27,7 @@ struct StepperSpec {
   bool locked_only = false;
 };
 
-// Stand-in for NetLink, main/rtps_comms.hpp:16-19.
+// Stand-in for NetLink, rtps_comms.hpp:16-19.
 enum class NetLink : uint8_t {
   ETHERNET,
   WIFI,

@@ -3,7 +3,7 @@
 
 ``messages/joystick_message.hpp`` (the shared rammp-rtps spec, a git submodule) holds
 the topics, type names, enums and tables every RAMMP device shares, and
-``main/hmi_rtps_spec.hpp`` what only this HMI adds (timing, limits, bench topics).
+``components/hmi_rtps_spec`` what only this HMI adds (timing, limits, bench topics).
 This module parses both headers at import time and mirrors its message structs,
 encoded the way espp/cdr encodes them (XCDR1).
 
@@ -25,7 +25,8 @@ import re
 import struct
 from typing import Dict, List, NamedTuple
 
-HEADER_RELATIVE_PATH = os.path.join("main", "hmi_rtps_spec.hpp")
+HEADER_RELATIVE_PATH = os.path.join("components", "hmi_rtps_spec", "include",
+                                    "hmi_rtps_spec.hpp")
 SHARED_HEADER_RELATIVE_PATH = os.path.join(
     "external", "rammp-rtps", "components", "rammp_rtps_messages", "include", "messages",
     "joystick_message.hpp")

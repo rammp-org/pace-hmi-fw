@@ -18,9 +18,9 @@ extern "C" {
 #endif
 
 /**
- * Plain-C mirror of RtpsLinkState in main/rtps_comms.hpp, which is a C++ enum
- * class in a header this C build cannot include. Same order, worst to best --
- * the TopBar indicator colours are keyed off it.
+ * Plain-C mirror of RtpsLinkState in components/net_link/include/rtps_comms.hpp, which is a C++
+ * enum class in a header this C build cannot include. Same order, worst to best -- the TopBar
+ * indicator colours are keyed off it.
  */
 typedef enum {
   SIM_LINK_ETH_FAILED = 0, /**< W5500 bring-up failed at boot */
