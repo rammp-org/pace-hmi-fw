@@ -414,11 +414,12 @@ TEST_CASE("RTPS-064 hostile corpus: both codecs agree except in the known diverg
   TEST_ASSERT_EQUAL_size_t(0, t.unexplained);
   // today's counts for the seeded corpus (parity.py SEED); each class is a divergence
   TEST_ASSERT_EQUAL_size_t(1690, std::size(py::kCorpus));
-  TEST_ASSERT_EQUAL_size_t(1574, t.agree);
+  // Python before 3.14 quiets a signalling NaN when it reads a float: 4 corpus entries
+  TEST_ASSERT_EQUAL_size_t(1574, t.agree + t.snan);
+  TEST_ASSERT_TRUE(t.snan == 0 || t.snan == 4);
   TEST_ASSERT_EQUAL_size_t(13, t.header);
   TEST_ASSERT_EQUAL_size_t(15, t.no_nul);
   TEST_ASSERT_EQUAL_size_t(87, t.text);
-  TEST_ASSERT_EQUAL_size_t(0, t.snan);
   TEST_ASSERT_EQUAL_size_t(1, t.bool_byte);
 }
 
