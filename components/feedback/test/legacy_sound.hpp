@@ -9,7 +9,7 @@
 
 namespace legacy {
 
-void reset(sound_test::Bench &bench); ///< Back to boot, playing on `bench`.
+void reset(sound_test::Bench &b); ///< Back to boot, playing on `b`.
 bool load(const std::vector<uint8_t> &wav, size_t &size, size_t &rate);
 void set_sounds(bool on);
 void click();

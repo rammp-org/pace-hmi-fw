@@ -1076,7 +1076,7 @@ static void refusal_feedback();
 
 // Brings the haptic motor up and readies the click sound. The motor's waveform
 // slots are armed per play, by haptic_play().
-static void init_cues(espp::Logger &logger, espp::I2c &i2c);
+static void init_cues(const hmi::feedback::Haptics::Config &haptics_config);
 
 /////////////////////////////////////////////////////////////////////////////
 // Push-and-hold gestures
@@ -4789,7 +4789,7 @@ static void flip_wrap_touch(lv_indev_t *touch) {
 
 // The haptic motor and the click sound (components/feedback), joined to the
 // board's speaker and to LVGL's tick and timers.
-static void init_cues(espp::Logger &logger, espp::I2c &i2c) {
+static void init_cues(const hmi::feedback::Haptics::Config &haptics_config) {
   static hmi::feedback::ClickSound sound({
       .sounds_on = sounds_on,
       .play =
@@ -4803,7 +4803,7 @@ static void init_cues(espp::Logger &logger, espp::I2c &i2c) {
           },
   });
   click_sound = &sound;
-  static hmi::feedback::Haptics motor({.i2c = i2c, .boot_log = logger});
+  static hmi::feedback::Haptics motor(haptics_config);
   haptics = &motor;
 }
 
@@ -4834,7 +4834,7 @@ extern "C" void app_main(void) {
 
   // DRV2605 haptic motor driver, armed with the 1 s waveform the HAPTIC TEST
   // settings row plays (the button is wired up after ui_init() below).
-  init_cues(logger, i2c);
+  init_cues({.i2c = i2c, .boot_log = logger});
 
   // DA7280 haptic driver bring-up test (raw register read, no driver yet)
   hmi::feedback::test_da7280(logger, i2c, found_addresses);
