@@ -76,9 +76,11 @@
 #include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/nav_view.hpp"
+#include "hmi_ui/on_demand_screens.hpp"
 #include "hmi_ui/overdraw.hpp"
 #include "hmi_ui/refusal_view.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
+#include "hmi_ui/seat_control_view.hpp"
 #include "hmi_ui/seat_view.hpp"
 #include "hmi_ui/settings_view.hpp"
 #include "hmi_ui/shared_subjects.hpp"
@@ -216,8 +218,7 @@ static std::atomic<uint32_t> joy_flick{0};
 // An indev can own exactly one group, so the joystick's group follows the
 // active screen. The swap happens on LV_EVENT_SCREEN_LOADED, so it covers
 // every route between the screens.
-static lv_group_t *rd_group = nullptr;           // the bench gate's PIN keypad
-static lv_group_t *seat_control_group = nullptr; // SeatControlScreen: its back button
+static lv_group_t *rd_group = nullptr; // the bench gate's PIN keypad
 
 // Two of the UI Settings rows; the third is brightness_subject. Up here because
 // rtps_poll_cb keeps the theme row in step and the menu reads the slide. Each
@@ -294,8 +295,6 @@ static bool button_takes_over = false;
 // SeatControlScreen up, the menu shut and the MIB idle; NONE otherwise. Written by
 // nav_update_stick_gate like stick_drives, read by the ADC task.
 static std::atomic<SeatStick> stick_seat{SeatStick::NONE};
-// What SeatControlScreen was opened for: Seat or Swivel on the Seat screen. LVGL task.
-static SeatStick seat_control_target = SeatStick::SEAT;
 
 // The haptic motor and the click sound (components/feedback). Set by init_cues;
 // until then, and on a board with no motor, haptic_play does nothing.
@@ -1037,6 +1036,41 @@ static constinit hmi::ui::RefusalView refusal_view({
     .now_us = esp_timer_get_time,
 });
 
+// Navigation, as the views see it.
+static constexpr hmi::ui::NavPort nav_port{
+    .to_key = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
+    .use_group =
+        hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{
+            [](lv_group_t *g, const lv_obj_t *screen) { nav_view.use_group(g, screen); }},
+    .focus_ring = hmi::ui::NavView::focus_ring,
+};
+static void screen_loaded_cb(lv_event_t *e) { nav_view.arrive(lv_event_get_target_obj(e)); }
+
+// One screen's chrome. One call for all of it, because a screen whose band, TopBar and
+// menu do not all get bound shows a frozen readout.
+static void bind_chrome(lv_obj_t *band, lv_obj_t *bar, lv_obj_t *key, lv_obj_t *overlay) {
+  status_band.bind(band);
+  rtps_label.bind(bar);
+  bind_topbar_labels(bar);
+  nav_view.attach_chrome(key, overlay, band);
+}
+
+// The stick straight to the seat (hmi_ui/seat_control_view.hpp).
+using hmi::ui::SeatControlView;
+static constinit SeatControlView seat_control({
+    .nav = &nav_port,
+    .bind_chrome = bind_chrome,
+    // The seat screen's banner: the link or the MCB lost. Losing either takes the
+    // screen home anyway (drive_screen_follow_state), with the reason.
+    .bind_lost_banner = [](lv_obj_t *panel) { refusal_view.bind_lost_panel(panel); },
+    .screen_loaded = screen_loaded_cb,
+    .seat_ready = seat_ready,
+    .refuse = refusal_feedback,
+    .x = &adc_x_subject,
+    .y = &adc_y_subject,
+    .twist = &adc_twist_subject,
+});
+
 // The MIB decides whether the chair drives: the joystick asks with a DriveCommand and
 // shows the DriveScreen only once MibStatus says ENABLED. Two windows, because saying
 // "that was refused" and giving up on the request are different jobs:
@@ -1307,13 +1341,6 @@ static HoldGesture drive_exit_gesture{
     .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
-// Seat and Swivel on the seat screen: SeatControlScreen. Defined with
-// the screens built on demand.
-static void seat_control_open(SeatStick target);
-// Coming back from SeatControlScreen, the seat screen's cursor goes back to the
-// button that opened it rather than to the top. Set just before the change.
-static bool seat_control_returning = false;
-
 // Calibrate is press-and-HOLD, never a tap: a run takes the stick over for the
 // best part of a minute, so it should not start from a brush of the screen or
 // a stray click of the stick button. Holding the Calibrate button, or the stick
@@ -1374,21 +1401,13 @@ static lv_subject_t seat_axis_value[rammp::kSeatAxisCount];
 static void seat_step(size_t row, int direction);
 static void seat_request(rammp::SeatAxis axis, int32_t target);
 
-static constexpr hmi::ui::NavPort nav_port{
-    .to_key = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
-    .use_group =
-        hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{
-            [](lv_group_t *g, const lv_obj_t *screen) { nav_view.use_group(g, screen); }},
-    .focus_ring = hmi::ui::NavView::focus_ring,
-};
-
 static constinit hmi::ui::SeatView seat_view({
     .nav = &nav_port,
     .values = seat_axis_value,
     .step = seat_step,
     .request = seat_request,
-    .stick_to_seat = [] { seat_control_open(SeatStick::SEAT); },
-    .stick_to_swivel = [] { seat_control_open(SeatStick::SWIVEL); },
+    .stick_to_seat = [] { seat_control.open(SeatControlView::Target::SEAT); },
+    .stick_to_swivel = [] { seat_control.open(SeatControlView::Target::SWIVEL); },
 });
 
 // BenchGateScreen: the 4-digit PIN in front of the bench tools (hmi_ui/bench_pin_view.hpp).
@@ -1684,7 +1703,8 @@ static void nav_update_stick_gate() {
   // starts driving or faults cuts the seat stick within one tick.
   const bool seat = ui_SeatControlScreen != nullptr && lv_screen_active() == ui_SeatControlScreen &&
                     !nav_view.menu_is_open() && seat_ready();
-  stick_seat.store(seat ? seat_control_target : SeatStick::NONE);
+  const bool swivel = seat_control.target() == SeatControlView::Target::SWIVEL;
+  stick_seat.store(!seat ? SeatStick::NONE : swivel ? SeatStick::SWIVEL : SeatStick::SEAT);
 }
 
 // The burger key, with the menu shut: whether it has to wait for the MIB.
@@ -1773,16 +1793,12 @@ static void push_assist_poll() {
 static void nav_enter_screen(const lv_obj_t *screen) {
   if (screen == ui_SeatScreen) {
     // Back from SeatControlScreen: on Seat or Swivel, whichever opened it.
-    const int row = seat_control_returning ? 2 : 0;
-    const int col = seat_control_returning && seat_control_target == SeatStick::SWIVEL ? 1 : 0;
-    seat_control_returning = false;
+    const bool returning = seat_control.take_returning();
+    const int row = returning ? 2 : 0;
+    const int col = returning && seat_control.target() == SeatControlView::Target::SWIVEL ? 1 : 0;
     seat_view.arrive(row, col);
   } else if (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen) {
-    // The back button is the only thing the cursor ever holds: the stick is
-    // moving the seat, and its arrows land on a button with no key handler, so
-    // they walk nothing. The stick button clicks it, which is "stop".
-    nav_view.use_group(seat_control_group, screen);
-    lv_group_focus_obj(ui_SeatControlBack);
+    seat_control.arrive(screen);
   } else if (screen == ui_BenchGateScreen) {
     nav_view.use_group(rd_group, screen);
     bench_pin.focus(0);
@@ -1808,8 +1824,6 @@ static void nav_enter_screen(const lv_obj_t *screen) {
   }
 }
 
-static void screen_loaded_cb(lv_event_t *e) { nav_view.arrive(lv_event_get_target_obj(e)); }
-
 static void nav_arrived(const lv_obj_t *screen) {
   // The PIN is asked again on every visit rather than latching once per boot.
   if (screen == ui_BenchGateScreen) {
@@ -1823,212 +1837,24 @@ static void strip_all_overdraw() {
   logger_overdraw.info("cleared {} redundant background fills", hmi::ui::strip_all_overdraw());
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// Screens built on demand
-//
-// ui_init builds every screen at boot, and every widget lands in internal RAM
-// - the DMA-capable pool the W5500's SPI bounce buffer is later allocated from,
-// with no NULL check behind it. With the Settings and Skunk Works screens both
-// resident that pool bottomed out at 415 B, after the board had already
-// boot-looped on it. So these, and Diagnostics, are destroyed right after
-// ui_init, built when opened, and destroyed again once left: at most one exists
-// at a time, and none while RTPS starts.
-//
-// Everything the firmware hangs on one of them - DriveBand, TopBar and menu
-// bindings, warning banner, load hooks - is redone by its *_ensure
-// function each time it is built. All of it is object-bound, so it goes with
-// the screen.
-/////////////////////////////////////////////////////////////////////////////
-
-// Deferred with lv_async_call: the SCREEN_UNLOADED event that asks for it is
-// the screen's own, and an object is not deleted from inside its own event.
-// Skipped if the screen was shown again in between.
-static void settings_screen_destroy_cb(void *) {
-  if (ui_SettingsScreen != nullptr && lv_screen_active() != ui_SettingsScreen) {
-    ui_SettingsScreen_screen_destroy();
-  }
-}
-
-static void setting_screen_unloaded_cb(lv_event_t *) {
-  settings_view.rows_clear(); // rows first, so the press-flash timer forgets its button
-  lv_async_call(settings_screen_destroy_cb, nullptr);
-}
-
-static void actions_screen_destroy_cb(void *) {
-  if (ui_SkunkWorksScreen != nullptr && lv_screen_active() != ui_SkunkWorksScreen) {
-    ui_SkunkWorksScreen_screen_destroy();
-  }
-}
-
-static void actions_screen_unloaded_cb(lv_event_t *) {
-  actions_view.clear();
-  lv_async_call(actions_screen_destroy_cb, nullptr);
-}
-
-static void settings_screen_ensure() {
-  if (ui_SettingsScreen != nullptr) {
-    return;
-  }
-  ui_SettingsScreen_screen_init();
-  // Parameter1 is only the row template: setting_page_open builds the rows.
-  // The component's own delete handler frees the child-index array it made.
-  lv_obj_delete(ui_Parameter1);
-  ui_Parameter1 = nullptr;
-  status_band.bind(ui_DriveBand7);
-  rtps_label.bind(ui_TopBar8);
-  bind_topbar_labels(ui_TopBar8);
-  nav_view.attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
-  refusal_view.bind_to_cause(ui_ErrorBanner6, setting_warning_observer);
-  lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer, ui_ErrorBanner6,
-                              nullptr);
-  lv_obj_add_event_cb(ui_SettingsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SettingsScreen, setting_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED,
-                      nullptr);
-  strip_screen_overdraw(ui_SettingsScreen);
-}
-
-static void actions_screen_ensure() {
-  if (ui_SkunkWorksScreen != nullptr) {
-    return;
-  }
-  ui_SkunkWorksScreen_screen_init();
-  // Everything in the flex panel but the title is a placeholder drawn in
-  // SquareLine: ActionsView::open builds one button per actions_spec.h entry.
-  // Deleted without naming them, so adding or removing placeholders in
-  // SquareLine needs no change here.
-  for (int32_t i = static_cast<int32_t>(lv_obj_get_child_count(ui_GenericActionsFlexPanel)) - 1;
-       i >= 0; i--) {
-    lv_obj_t *child = lv_obj_get_child(ui_GenericActionsFlexPanel, i);
-    if (child != ui_SkunkWorksTitle) {
-      lv_obj_delete(child);
-    }
-  }
-  status_band.bind(ui_DriveBand8);
-  rtps_label.bind(ui_TopBar9);
-  bind_topbar_labels(ui_TopBar9);
-  nav_view.attach_chrome(ui_MenuKey8, ui_MenuOverlay8, ui_DriveBand8);
-  // Its ErrorBanner stays down: an action that needs the MCB greys out
-  // instead (action_ready_observer), which keeps the local ones reachable.
-  lv_obj_set_hidden(ui_ErrorBanner7, true);
-  lv_obj_add_event_cb(ui_SkunkWorksScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SkunkWorksScreen, actions_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED,
-                      nullptr);
-  strip_screen_overdraw(ui_SkunkWorksScreen);
-}
-
-static void diagnostics_screen_destroy_cb(void *) {
-  if (ui_DiagnosticsScreen != nullptr && lv_screen_active() != ui_DiagnosticsScreen) {
-    ui_DiagnosticsScreen_screen_destroy();
-  }
-}
-
-static void diagnostics_screen_unloaded_cb(lv_event_t *) {
-  diagnostics_view.rows_clear();
-  lv_async_call(diagnostics_screen_destroy_cb, nullptr);
-}
-
-static void diagnostics_screen_ensure() {
-  if (ui_DiagnosticsScreen != nullptr) {
-    return;
-  }
-  ui_DiagnosticsScreen_screen_init();
-  // Everything in the rows panel is SquareLine's template: diagnostics_open
-  // builds one row per RAMMP_DIAG_TABLE entry instead.
-  for (int32_t i = static_cast<int32_t>(lv_obj_get_child_count(ui_DiagnosticsFlexRows)) - 1; i >= 0;
-       i--) {
-    lv_obj_delete(lv_obj_get_child(ui_DiagnosticsFlexRows, i));
-  }
-  status_band.bind(ui_DriveBand9);
-  rtps_label.bind(ui_TopBar10);
-  bind_topbar_labels(ui_TopBar10);
-  nav_view.attach_chrome(ui_MenuKey9, ui_MenuOverlay9, ui_DriveBand9);
-  // The red, blinking readings are this screen's warning: the ErrorBanner
-  // would cover exactly what someone opened the screen to look at.
-  lv_obj_set_hidden(ui_ErrorBanner8, true);
-  diagnostics_view.bind_freq(ui_DiagnosticsFreqLabel);
-  lv_obj_add_event_cb(ui_DiagnosticsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_DiagnosticsScreen, diagnostics_screen_unloaded_cb,
-                      LV_EVENT_SCREEN_UNLOADED, nullptr);
-  strip_screen_overdraw(ui_DiagnosticsScreen);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// SeatControlScreen: the stick straight to the seat
-//
-// Seat and Swivel on the seat screen open it, and
-// while it is up -- menu shut, MIB idle (nav_update_stick_gate) -- the ADC task
-// sends the stick on that one's own XYTwist topic, rammp/joystick/seat/xy_twist
-// or rammp/joystick/swivel/xy_twist, the way Drive sends it on
-// rt/rammp/joystick/xy_twist (which stays centred here). The bars show what is
-// sent. "<", or the stick button, goes back to the seat screen.
-/////////////////////////////////////////////////////////////////////////////
-
-static void seat_control_screen_destroy_cb(void *) {
-  if (ui_SeatControlScreen != nullptr && lv_screen_active() != ui_SeatControlScreen) {
-    ui_SeatControlScreen_screen_destroy();
-  }
-}
-
-static void seat_control_screen_unloaded_cb(lv_event_t *) {
-  lv_async_call(seat_control_screen_destroy_cb, nullptr);
-}
-
-static void seat_control_back_cb(lv_event_t *) {
-  seat_control_returning = true;
-  _ui_screen_change(&ui_SeatScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_SeatScreen_screen_init);
-}
-
-static void seat_control_screen_ensure() {
-  if (ui_SeatControlScreen != nullptr) {
-    return;
-  }
-  ui_SeatControlScreen_screen_init();
-  status_band.bind(ui_DriveBand13);
-  rtps_label.bind(ui_TopBar13);
-  bind_topbar_labels(ui_TopBar13);
-  nav_view.attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
-  // The seat screen's banner: the link or the MCB lost. Losing either takes the
-  // screen home anyway (drive_screen_follow_state), with the reason.
-  refusal_view.bind_lost_panel(ui_ErrorBanner13);
-  // The same calibrated stick the JoystickScreen draws, -100..+100.
-  for (lv_obj_t *bar : {ui_SeatControlXBar, ui_SeatControlYBar, ui_SeatControlTwistBar}) {
-    lv_bar_set_range(bar, -100, 100);
-    lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-  }
-  lv_bar_bind_value(ui_SeatControlXBar, &adc_x_subject);
-  lv_bar_bind_value(ui_SeatControlYBar, &adc_y_subject);
-  lv_bar_bind_value(ui_SeatControlTwistBar, &adc_twist_subject);
-  hmi::ui::NavView::claim_clicks(ui_SeatControlBack);
-  hmi::ui::NavView::focus_ring(ui_SeatControlBack);
-  mirror_states(ui_SeatControlBack);
-  lv_obj_add_event_cb(ui_SeatControlBack, seat_control_back_cb, LV_EVENT_CLICKED, nullptr);
-  lv_group_add_obj(seat_control_group, ui_SeatControlBack);
-  lv_obj_add_event_cb(ui_SeatControlScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SeatControlScreen, seat_control_screen_unloaded_cb,
-                      LV_EVENT_SCREEN_UNLOADED, nullptr);
-  strip_screen_overdraw(ui_SeatControlScreen);
-}
-
-static void seat_control_open(SeatStick target) {
-  // The MIB takes manual seat control only while idle, not while it drives: the
-  // gate's own test, refused here rather than opening a screen that sends nothing.
-  if (!seat_ready()) {
-    refusal_feedback();
-    return;
-  }
-  seat_control_target = target;
-  seat_control_screen_ensure();
-  const bool seat = target == SeatStick::SEAT;
-  lv_label_set_text(ui_SeatControlTitle, seat ? "Seat" : "Swivel");
-  lv_label_set_text(ui_SeatControlTopic, seat ? RAMMP_TOPIC_JOYSTICK_SEAT_XY_TWIST
-                                              : RAMMP_TOPIC_JOYSTICK_SWIVEL_XY_TWIST);
-  lv_label_set_text(ui_SeatControlHint, seat ? "Move the joystick to move the seat.\n"
-                                               "Press the joystick button, or <, to stop."
-                                             : "Move the joystick to turn the swivel.\n"
-                                               "Press the joystick button, or <, to stop.");
-  _ui_screen_change(&ui_SeatControlScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SeatControlScreen_screen_init);
-}
+// The screens built when opened and destroyed once left (hmi_ui/on_demand_screens.hpp).
+static constinit hmi::ui::OnDemandScreens on_demand({
+    .bind_chrome = bind_chrome,
+    .settings_built =
+        [] {
+          refusal_view.bind_to_cause(ui_ErrorBanner6, setting_warning_observer);
+          lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer,
+                                      ui_ErrorBanner6, nullptr);
+        },
+    .diagnostics_built = [] { diagnostics_view.bind_freq(ui_DiagnosticsFreqLabel); },
+    .settings_left = [] { settings_view.rows_clear(); },
+    .actions_left = [] { actions_view.clear(); },
+    .diagnostics_left = [] { diagnostics_view.rows_clear(); },
+    .screen_loaded = screen_loaded_cb,
+});
+static void settings_screen_ensure() { on_demand.ensure_settings(); }
+static void actions_screen_ensure() { on_demand.ensure_actions(); }
+static void diagnostics_screen_ensure() { on_demand.ensure_diagnostics(); }
 
 static espp::Logger logger_flip({.tag = "flip", .level = espp::Logger::Verbosity::INFO});
 
@@ -2520,11 +2346,8 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&speed_tenths_subject, 0);
   refusal_view.init_texts();
   // Every screen ui_init built, in the screen order of the header list above.
-  // The three built on demand bind their own chrome in *_screen_ensure(), and
-  // BenchMotorsScreen is destroyed a few lines after ui_init, so neither is
-  // here. One list rather than three, because a screen whose band, TopBar and
-  // chrome do not all get bound shows a frozen readout, and lining the three
-  // calls up separately is how one gets forgotten.
+  // The ones built on demand bind their own chrome (OnDemandScreens, SeatControlView), and
+  // BenchMotorsScreen is destroyed a few lines after ui_init, so none of them is here.
   battery_view.init();
   topbar_view.init(link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
   struct ScreenChrome {
@@ -2532,27 +2355,23 @@ extern "C" void app_main(void) {
     lv_obj_t *band;
     lv_obj_t *key;
     lv_obj_t *overlay;
-    bool band_goes_home;
   };
   const ScreenChrome kChrome[] = {
       // DRIVE goes "home", which while locked IS this screen; on it, the cell
       // only closes the menu. The unlock hold, or the menu's Drive row, is the way in.
-      {ui_TopBar1, ui_DriveBand1, ui_MenuKey1, ui_MenuOverlay1, true},
+      {ui_TopBar1, ui_DriveBand1, ui_MenuKey1, ui_MenuOverlay1},
       // DriveScreen too: DRIVE is how you back out of the menu without
       // picking a row, and it has to do that on the screen it goes back to.
-      {ui_TopBar2, ui_DriveBand2, ui_MenuKey2, ui_MenuOverlay2, true},
-      {ui_TopBar3, ui_DriveBand4, ui_MenuKey3, ui_MenuOverlay3, true},     // JoystickScreen
-      {ui_TopBar4, ui_DriveBand3, ui_MenuKey4, ui_MenuOverlay4, true},     // SeatScreen
-      {ui_TopBar5, ui_DriveBand11, ui_MenuKey11, ui_MenuOverlay11, true},  // BenchGateScreen
-      {ui_TopBar6, ui_DriveBand5, ui_MenuKey6, ui_MenuOverlay6, true},     // LogScreen
-      {ui_TopBar11, ui_DriveBand10, ui_MenuKey10, ui_MenuOverlay10, true}, // UpdateScreen
-      {ui_TopBar12, ui_DriveBand12, ui_MenuKey12, ui_MenuOverlay12, true}, // InternetScreen
+      {ui_TopBar2, ui_DriveBand2, ui_MenuKey2, ui_MenuOverlay2},
+      {ui_TopBar3, ui_DriveBand4, ui_MenuKey3, ui_MenuOverlay3},     // JoystickScreen
+      {ui_TopBar4, ui_DriveBand3, ui_MenuKey4, ui_MenuOverlay4},     // SeatScreen
+      {ui_TopBar5, ui_DriveBand11, ui_MenuKey11, ui_MenuOverlay11},  // BenchGateScreen
+      {ui_TopBar6, ui_DriveBand5, ui_MenuKey6, ui_MenuOverlay6},     // LogScreen
+      {ui_TopBar11, ui_DriveBand10, ui_MenuKey10, ui_MenuOverlay10}, // UpdateScreen
+      {ui_TopBar12, ui_DriveBand12, ui_MenuKey12, ui_MenuOverlay12}, // InternetScreen
   };
   for (const ScreenChrome &c : kChrome) {
-    status_band.bind(c.band);
-    rtps_label.bind(c.bar);
-    bind_topbar_labels(c.bar);
-    nav_view.attach_chrome(c.key, c.overlay, c.band_goes_home ? c.band : nullptr);
+    bind_chrome(c.band, c.bar, c.key, c.overlay);
   }
   // The menu stays reachable while locked: Log, Diagnostics, UI Settings and
   // the bench tools are all useful with the chair not driving -- and without an
@@ -2709,8 +2528,7 @@ extern "C" void app_main(void) {
   log_view_set_escape([] { nav_view.to_key(); });
 
   seat_view.init_pages();
-  // SeatControlScreen's: only its back button, added each time the screen is built.
-  seat_control_group = lv_group_create();
+  seat_control.init_group();
 
   // InternetScreen: Ethernet or WiFi, the network list and the password page.
   // Its two pages cover the body, so their fill is what hides it.
@@ -2730,7 +2548,7 @@ extern "C" void app_main(void) {
 
   // Hand the joystick between groups as the screen changes. Every screen
   // ui_init builds, so each route in and out is covered; the ones built on
-  // demand register it in their own *_screen_ensure().
+  // demand register it when they are built.
   for (lv_obj_t *screen : {ui_LockedScreen, ui_DriveScreen, ui_SeatScreen, ui_BenchGateScreen,
                            ui_JoystickScreen, ui_LogScreen, ui_UpdateScreen, ui_InternetScreen}) {
     lv_obj_add_event_cb(screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
