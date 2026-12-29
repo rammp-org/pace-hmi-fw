@@ -52,12 +52,12 @@ constexpr lv_style_selector_t sel(lv_part_t part, lv_state_t state) {
 template <class Result> struct Posted {
   uint32_t generation;
   Result result;
-  void (*deliver)(Result &);
+  void (*deliver)(Result);
 };
 
 // `work` runs on its own thread; `deliver` then runs on the LVGL task with what
 // it returned, unless the page was left meanwhile.
-template <class Result, class Work> void run_on_worker(Work work, void (*deliver)(Result &)) {
+template <class Result, class Work> void run_on_worker(Work work, void (*deliver)(Result)) {
   busy = true;
   const uint32_t started = generation;
   esp_pthread_cfg_t thread_cfg = esp_pthread_get_default_config();
@@ -72,7 +72,7 @@ template <class Result, class Work> void run_on_worker(Work work, void (*deliver
           std::unique_ptr<Posted<Result>> p(static_cast<Posted<Result> *>(data));
           busy = false;
           if (p->generation == generation) {
-            p->deliver(p->result);
+            p->deliver(std::move(p->result));
           }
         },
         posted);
@@ -257,7 +257,7 @@ void networks_key_cb(lv_event_t *e) {
   }
 }
 
-void networks_fill(std::optional<std::vector<WifiNetworkFound>> &found) {
+void networks_fill(std::optional<std::vector<WifiNetworkFound>> found) {
   if (page != Page::NETWORKS) {
     return;
   }
@@ -320,7 +320,7 @@ void password_back() {
   show_networks();
 }
 
-void join_done(WifiJoin &result) {
+void join_done(WifiJoin result) {
   if (result == WifiJoin::JOINED) {
     password_close();
     networks_clear();
