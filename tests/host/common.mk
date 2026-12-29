@@ -45,6 +45,12 @@ endif
 
 WARN_FLAGS := -Wall -Wextra -Werror -Wshadow -Wconversion -Wsign-conversion
 SAN_FLAGS  := -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+# COVERAGE_PLAIN := 1 in an app: its coverage build goes without the sanitizers. They add branches
+# of their own ("is this bool 0 or 1?") that only undefined behaviour takes, and gcov counts them
+# as the code's. The plain build always has them, so CI must run such an app both ways.
+ifeq ($(COVERAGE)$(COVERAGE_PLAIN),11)
+SAN_FLAGS  :=
+endif
 BASE_FLAGS := -O0 -g $(SAN_FLAGS) -MMD -MP
 
 ifeq ($(COVERAGE),1)

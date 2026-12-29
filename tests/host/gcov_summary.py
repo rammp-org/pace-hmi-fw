@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Print `COVERAGE <file> lines <pct> branches <pct>` for each source under test.
 
-Used by tests/host/common.mk (`make coverage`). Parses the summary of `gcov -b -c` (no gcovr
-in WSL). The branch figure is gcov's "Taken at least once" (TS-COV-02).
+Used by tests/host/common.mk (`make coverage`). Reads gcov's JSON. The branch figure is gcov's
+"Taken at least once" (TS-COV-02) without the paths an exception would take out of a call: the
+standard leaves them out too (CS-SAF-05, gcovr's --exclude-throw-branches).
 
 usage: gcov_summary.py [--root DIR] OBJ_DIR SRC...
 OBJ_DIR mirrors absolute source paths: SRC=/a/b.cpp has its object at OBJ_DIR/a/b.cpp.o.
@@ -20,43 +21,9 @@ import glob
 import gzip
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
-
-FILE_RE = re.compile(r"^File '(.*)'$")
-LINES_RE = re.compile(r"^Lines executed:\s*([0-9.]+)% of (\d+)")
-TAKEN_RE = re.compile(r"^Taken at least once:\s*([0-9.]+)% of (\d+)")
-
-
-def summarise(obj_dir: str, src: str) -> tuple[str, str]:
-    obj = os.path.join(obj_dir, src.lstrip("/") + ".o")
-    if not os.path.exists(obj):
-        sys.exit(f"gcov_summary: no object for {src} at {obj}")
-    with tempfile.TemporaryDirectory() as tmp:
-        out = subprocess.run(
-            ["gcov", "-b", "-c", "-n", "-o", obj, src],
-            cwd=tmp, capture_output=True, text=True, check=False,
-        )
-    if out.returncode != 0:
-        sys.exit(f"gcov_summary: gcov failed for {src}: {out.stderr.strip()}")
-    lines, branches, current = "0.00", "n/a", None
-    for line in out.stdout.splitlines():
-        m = FILE_RE.match(line)
-        if m:
-            current = os.path.realpath(m.group(1))
-            continue
-        if current != os.path.realpath(src):
-            continue
-        m = LINES_RE.match(line)
-        if m:
-            lines = f"{float(m.group(1)):.2f}"
-        m = TAKEN_RE.match(line)
-        if m:
-            branches = f"{float(m.group(1)):.2f}"
-    return lines, branches
-
 
 def alternates(obj_dir: str, src: str) -> list[str]:
     """The extra objects holding `src`'s counters (OBJ_DIR/<src>.altN.o), in order."""
@@ -90,12 +57,14 @@ def counts(obj: str, src: str) -> tuple[dict[Line, int], dict[tuple[str, int, in
                     key = (ln.get("function_name", ""), ln["line_number"])
                     lines[key] = lines.get(key, 0) + ln["count"]
                     for i, br in enumerate(ln.get("branches", [])):
+                        if br["throw"]:
+                            continue
                         bkey = (*key, i)
                         branches[bkey] = branches.get(bkey, 0) + br["count"]
     return lines, branches
 
 
-def summarise_union(objs: list[str], src: str) -> tuple[str, str]:
+def summarise(objs: list[str], src: str) -> tuple[str, str]:
     lines: dict[Line, int] = {}
     branches: dict[tuple[str, int, int], int] = {}
     for obj in objs:
@@ -118,12 +87,10 @@ def main() -> int:
     args = ap.parse_args()
     for src in args.srcs:
         src = os.path.abspath(src)
-        alts = alternates(args.obj_dir, src)
-        if alts:
-            primary = os.path.join(args.obj_dir, src.lstrip("/") + ".o")
-            lines, branches = summarise_union([primary, *alts], src)
-        else:
-            lines, branches = summarise(args.obj_dir, src)
+        primary = os.path.join(args.obj_dir, src.lstrip("/") + ".o")
+        if not os.path.exists(primary):
+            sys.exit(f"gcov_summary: no object for {src} at {primary}")
+        lines, branches = summarise([primary, *alternates(args.obj_dir, src)], src)
         shown = os.path.relpath(src, args.root) if args.root else src
         print(f"COVERAGE {shown} lines {lines} branches {branches}")
     return 0
