@@ -31,10 +31,10 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | # | Step | State |
 | --- | --- | --- |
 | 0 | Back up both boards; HMI, MIB and simulator work on the bench | in progress |
-| 1 | The comparison: reference against refactor on RTPS, screens, settings, updates | in progress |
-| 2 | Host tests and CI checks from the October work | in review |
-| 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | in progress |
-| 4 | Network: RTPS, Ethernet/WiFi, service link, e-stop link | |
+| 1 | The comparison: reference against refactor. On the PC, the whole firmware (`tests/host/app`); on the bench, `parity.py` | PC done; bench waits for an isolated network |
+| 2 | Host tests and CI checks from the October work | done |
+| 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | done except the board |
+| 4 | Network: RTPS, Ethernet/WiFi, service link, e-stop link | done, not run on a board |
 | 5 | Screens | |
 | 6 | Stick, then the drive logic, re-derived from the release | |
 | 7 | `main.cpp` clean-up, docs, soak, real MIB, report | |
@@ -58,9 +58,10 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2026-12-28 | `settings.cpp` enters the coverage baseline at 67.9 % of branches; new code needs 70 % | Old code, moved unchanged | Add cases |
 | 2026-12-28 | The calibration files enter the coverage baseline below the 100 % of branches that safety code needs: `cal_record.cpp` 73.75, `cal_run.cpp` 93.55, `main/joystick_cal.cpp` 62.88 | In the component, every branch missed is an exception path or a `switch` on a value outside its enum. The view in `main` is old code: 12 of its 95 other branches have no case | Add cases for the view |
 | 2026-12-28 | The calibration component is October's from 3a21368, before hazard fix C2 | C2 rejects files the release accepts | Take it from `dev_ai_rc` |
+| 2026-12-29 | A whole-firmware comparison on the PC (`tests/host/app`), as a CI job of its own and not a `tests/run.py` entry (TS-DEF-03) | The bench is not isolated yet, and this lets every step be compared unattended: e-stop, stick, touch and link failures included. It compares two trees, which the runner has no form for | Remove the job and the folder |
 
 ## Found in the release
 
 | What | Evidence | State |
 | --- | --- | --- |
-| The log capture can write one byte past its heap buffer, which can crash the board at boot | `log_capture_start` uses `funopen`; `__bufio_put` in the v6.1.0-alpha image stores before it checks for room. October saw it once in 51 boots and fixed it in 9f493eb | The move keeps it as it is. The fix is a separate PR |
+| The log capture can write one byte past its heap buffer, which can crash the board at boot | `log_capture_start` uses `funopen`; `__bufio_put` in the v6.1.0-alpha image stores before it checks for room. October saw it once in 51 boots and fixed it in 9f493eb | Fixed on `dev_refactor2` in #56. `main` still has it: the owner decides |
