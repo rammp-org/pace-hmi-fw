@@ -92,6 +92,34 @@ jobs:
           && python3 tests/run.py run --all --seed 1 -j 2 --coverage
           && python3 tools/l0/coverage_gate.py check
 
+  app-compare:
+    # The whole firmware on the PC, played the same sessions as the release it must behave like
+    # (REFERENCE in compare.py). See tests/host/app/README.md.
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Fetch the reference release
+      run: git fetch --depth 1 origin tag "$(sed -n 's/^REFERENCE = "\(.*\)"/\1/p' tests/host/app/compare.py)"
+
+    - name: Fetch the managed components
+      uses: espressif/esp-idf-ci-action@v1
+      with:
+        esp_idf_version: ${{ env.IDF_VERSION }}
+        path: "."
+        target: ${{ env.IDF_TARGET }}
+        command: idf.py reconfigure
+
+    # Not in the IDF image: its GCC 13 cannot build main.cpp's C++23 for the PC.
+    - name: Compare with the release
+      run: python3 tests/host/app/compare.py --jobs 4
+      env:
+        CC: gcc-14
+        CXX: g++-14
+
   bench-build:
     runs-on: ubuntu-latest
     steps:
