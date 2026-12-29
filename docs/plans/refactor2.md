@@ -56,6 +56,8 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2026-12-28 | October's tests for the About and Firmware update texts are left out | Those screens never shipped | Take them from `dev_ai_rc` |
 | 2026-12-28 | SET-054's expected value was recorded again, from the release's `settings.cpp` | The test builds its input from the setting names, and the release has 13, not 11 | |
 | 2026-12-28 | `settings.cpp` enters the coverage baseline at 67.9 % of branches; new code needs 70 % | Old code, moved unchanged | Add cases |
+| 2026-12-28 | The calibration files enter the coverage baseline below the 100 % of branches that safety code needs: `cal_record.cpp` 73.75, `cal_run.cpp` 93.55, `main/joystick_cal.cpp` 62.88 | In the component, every branch missed is an exception path or a `switch` on a value outside its enum. The view in `main` is old code: 12 of its 95 other branches have no case | Add cases for the view |
+| 2026-12-28 | The calibration component is October's from 3a21368, before hazard fix C2 | C2 rejects files the release accepts | Take it from `dev_ai_rc` |
 
 ## Found in the release
 
