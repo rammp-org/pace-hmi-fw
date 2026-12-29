@@ -96,7 +96,7 @@ def find_header(relative: str = HEADER_RELATIVE_PATH) -> str:
         directory = parent
 
 
-#: this HMI's additions (timing, display limits, bench topics), beside selftest_spec.h
+#: this HMI's additions (timing, display limits, bench topics)
 HEADER_PATH = find_header()
 #: the shared messages, topics and tables (the rammp-rtps submodule)
 SHARED_HEADER_PATH = find_header(SHARED_HEADER_RELATIVE_PATH)
