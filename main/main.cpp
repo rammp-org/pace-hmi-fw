@@ -75,6 +75,7 @@
 #include "hmi_ui/joystick_view.hpp"
 #include "hmi_ui/link_state.hpp"
 #include "hmi_ui/lock_view.hpp"
+#include "hmi_ui/log_view.hpp"
 #include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/nav_view.hpp"
@@ -92,7 +93,6 @@
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
-#include "log_view.hpp"
 #include "remote_ui.hpp"
 #include "rtps_comms.hpp"
 #include "selftest.hpp"
@@ -209,11 +209,6 @@ static std::atomic<uint32_t> remote_key{0};
 // and the read would then only ever see joy_key at rest -- a flick the stick
 // felt and the UI never did.
 static std::atomic<uint32_t> joy_flick{0};
-
-// An indev can own exactly one group, so the joystick's group follows the
-// active screen. The swap happens on LV_EVENT_SCREEN_LOADED, so it covers
-// every route between the screens.
-static lv_group_t *rd_group = nullptr; // the bench gate's PIN keypad
 
 // Two of the UI Settings rows; the third is brightness_subject. Up here because
 // rtps_poll_cb keeps the theme row in step and the menu reads the slide. Each
@@ -1707,6 +1702,8 @@ static void push_assist_poll() {
   }
 }
 
+static constinit hmi::ui::LogView log_view;
+
 static void nav_enter_screen(const lv_obj_t *screen) {
   if (screen == ui_SeatScreen) {
     // Back from SeatControlScreen: on Seat or Swivel, whichever opened it.
@@ -1717,7 +1714,7 @@ static void nav_enter_screen(const lv_obj_t *screen) {
   } else if (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen) {
     seat_control.arrive(screen);
   } else if (screen == ui_BenchGateScreen) {
-    nav_view.use_group(rd_group, screen);
+    nav_view.use_group(bench_pin.group(), screen);
     bench_pin.focus(0);
   } else if (screen == ui_SettingsScreen) {
     settings_view.arrive(screen);
@@ -1727,9 +1724,9 @@ static void nav_enter_screen(const lv_obj_t *screen) {
     diagnostics_view.arrive(screen);
   } else if (screen == ui_InternetScreen) {
     internet_ui_on_load(); // its own groups, one per page
-  } else if (screen == ui_LogScreen && log_view_group() != nullptr) {
-    nav_view.use_group(log_view_group(), screen);
-    log_view_on_load();
+  } else if (screen == ui_LogScreen && log_view.group() != nullptr) {
+    nav_view.use_group(log_view.group(), screen);
+    log_view.on_load();
   } else {
     // The screens with at most a button or two of their own share one group,
     // refilled for whichever is up.
@@ -2417,9 +2414,9 @@ extern "C" void app_main(void) {
   // LogScreen: TextArea1 shows the serial output log_capture has kept. Its
   // ErrorBanner5 is left for menu refusals only: a link-lost
   // banner would cover the log at exactly the moment someone wants to read it.
-  log_view_init();
+  log_view.init();
   // Down at the newest line leaves the log for the burger key.
-  log_view_set_escape([] { nav_view.to_key(); });
+  log_view.set_escape([] { nav_view.to_key(); });
 
   seat_view.init_pages();
   seat_control.init_group();
@@ -2533,7 +2530,7 @@ extern "C" void app_main(void) {
       },
   });
 
-  rd_group = bench_pin.init();
+  bench_pin.init();
 
   // SettingsScreen: what outlives the screen, which is built on demand
   // (settings_screen_ensure). The seat values it steps are initialised further

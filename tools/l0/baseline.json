@@ -28,7 +28,6 @@
     },
     "heap_raw": {
       "main/internet_ui.cpp": 1,
-      "main/log_view.cpp": 1,
       "main/lv_mem_psram.c": 4,
       "main/main.cpp": 1,
       "main/remote_ui.cpp": 2,
@@ -69,7 +68,6 @@
       "main/health.cpp": 1,
       "main/internet_ui.cpp": 11,
       "main/joystick_cal.cpp": 15,
-      "main/log_view.cpp": 7,
       "main/main.cpp": 75,
       "main/remote_ui.cpp": 9,
       "main/sample_ui_drive_mode.c": 2,
@@ -208,6 +206,13 @@
       "sleep_this_thread": {
         "main/main.cpp@27f47c80ece5ec0dd5f14e551b6f7b0f5f603d9f": [
           "3c30b477fff3fdf4933bb42884869c32c8587518"
+        ]
+      }
+    },
+    "components/hmi_ui/src/log_view.cpp": {
+      "heap_raw": {
+        "main/log_view.cpp@003e1c212a8eb4d9a356119852e1479264fcaf6f": [
+          "980f7edc6fa9815899a42de89a9a96040abbb9b6"
         ]
       }
     },
