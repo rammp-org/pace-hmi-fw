@@ -56,6 +56,8 @@
 #include "hmi_format/stepper.hpp"
 #include "hmi_format/topbar.hpp"
 #include "hmi_service_link.hpp"
+#include "hmi_ui/bench_pin_view.hpp"
+#include "hmi_ui/button_grid.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
@@ -2268,23 +2270,16 @@ static void hold_poll_cb(lv_timer_t *) {
 // hides it again. The page's buttons step the motion or send it to a preset.
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr int kGridMaxRows = 4; // the PIN pad's bottom row is the fourth
-static constexpr int kGridMaxCols = 3;
+using hmi::ui::ButtonGrid;
+using hmi::ui::grid_key_cb;
+using hmi::ui::grid_sync_cursor;
 
-// A page's focusable buttons in visual order, plus where the cursor is. Cells
-// are filled in at wiring time: the ui_* globals are null until ui_init runs.
-// A cell may be null where the layout has a hole -- the PIN pad's bottom row
-// starts at the middle column -- and the cursor steps over those.
-struct ButtonGrid {
-  lv_obj_t *cell[kGridMaxRows][kGridMaxCols];
-  int cols[kGridMaxRows]; // buttons in each row; rows may differ in length
-  int rows;
-  int row; // cursor
-  int col;
-};
-
-static ButtonGrid seat_buttons_grid;
-static ButtonGrid seat_adjust_grid;
+// Below either page's bottom row is the burger key. Left off the adjustment page's left edge
+// is "back", as "<" is.
+static ButtonGrid seat_buttons_grid{.off_bottom = hmi::ui::Fn<void()>{nav_to_key}};
+static ButtonGrid seat_adjust_grid{.left_edge_is_back = true,
+                                   .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
+                                   .off_left = hmi::ui::Fn<void()>{seat_show_buttons_page}};
 
 // Which seat function the SeatAdjustmentPanel is showing. A subject rather than
 // an lv_label_set_text from the click handler, so the label is reached the same
@@ -2312,84 +2307,6 @@ static int seat_selected_axis = -1;
 static void seat_step(size_t row, int direction);
 static void seat_request(rammp::SeatAxis axis, int32_t target);
 static void seat_angle_refresh();
-
-// Arrow keys arrive here as LV_EVENT_KEY on the focused button: lv_indev only
-// consumes NEXT/PREV/ENTER/ESC itself and passes everything else through
-// lv_group_send_data. That is what lets a grid do its own 2D movement.
-//
-// user_data is the grid the button belongs to, so one callback serves both
-// pages. Leaving the screen is a menu row now, so LV_KEY_LEFT only moves the
-// cursor.
-static void grid_key_cb(lv_event_t *e) {
-  auto *g = static_cast<ButtonGrid *>(lv_event_get_user_data(e));
-  // The cursor is whichever cell holds focus, not wherever it was last left:
-  // coming back up from the burger key, the group put focus on a cell without
-  // telling the grid.
-  const lv_obj_t *here = lv_event_get_target_obj(e);
-  for (int r = 0; r < g->rows; r++) {
-    for (int c = 0; c < g->cols[r]; c++) {
-      if (g->cell[r][c] == here) {
-        g->row = r;
-        g->col = c;
-      }
-    }
-  }
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    g->row--;
-    break;
-  case LV_KEY_DOWN:
-    if (g->row + 1 >= g->rows) {
-      nav_to_key(); // below the bottom row is the burger key
-      return;
-    }
-    g->row++;
-    break;
-  case LV_KEY_LEFT:
-    // Left off the adjustment page's left edge is "back", as "<" is.
-    if (g == &seat_adjust_grid && g->col == 0) {
-      seat_show_buttons_page();
-      return;
-    }
-    g->col--;
-    break;
-  case LV_KEY_RIGHT:
-    g->col++;
-    break;
-  default:
-    return;
-  }
-  // Clamp rather than wrap. On a control surface you steer by feel, and running
-  // off one edge to reappear at the opposite one is disorienting. The column is
-  // re-clamped after a row change too, since rows can be different lengths.
-  g->row = std::clamp(g->row, 0, g->rows - 1);
-  g->col = std::clamp(g->col, 0, g->cols[g->row] - 1);
-  // Step over a hole in the row, outward first and then back, so the cursor
-  // lands on the nearest real button whichever edge it came from.
-  while (g->cell[g->row][g->col] == nullptr && g->col < g->cols[g->row] - 1) {
-    g->col++;
-  }
-  while (g->cell[g->row][g->col] == nullptr && g->col > 0) {
-    g->col--;
-  }
-  if (g->cell[g->row][g->col] != nullptr) {
-    lv_group_focus_obj(g->cell[g->row][g->col]);
-  }
-}
-
-// Puts the cursor on `button`, so joystick movement carries on from wherever a
-// finger last landed instead of from where the joystick left off.
-static void grid_sync_cursor(ButtonGrid *g, lv_obj_t *button) {
-  for (int r = 0; r < g->rows; r++) {
-    for (int c = 0; c < g->cols[r]; c++) {
-      if (g->cell[r][c] != nullptr && g->cell[r][c] == button) {
-        g->row = r;
-        g->col = c;
-      }
-    }
-  }
-  lv_group_focus_obj(button);
-}
 
 // A press on the adjustment page. "-" and "+" move the selected axis one step
 // from where the MCB last said it is; the three presets send the angle written
@@ -2490,110 +2407,15 @@ static void seat_show_buttons_page() {
   lv_group_focus_obj(seat_buttons_grid.cell[seat_buttons_grid.row][seat_buttons_grid.col]);
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// BenchGateScreen: the 4-digit PIN
-//
-// Spec V2 draws the pad as eleven discrete buttons (1-9, 0, backspace) rather
-// than the one lv_keyboard the old screen used, so LVGL brings neither the key
-// text nor the 2D arrow walk with it: each button carries its digit in
-// user_data, and the joystick walks them through the same ButtonGrid the seat
-// pages use. The bottom row has no left-hand key, which is the hole
-// grid_key_cb steps over.
-//
-// The four dots above are the only readout. They are not clickable, they just
-// show how many digits are in; the export gives them no CHECKED look, so the
-// wiring adds one in the theme's text colour.
-//
-// The PIN is a build-time constant. It gates a bench screen, not anything
-// safety-related, so it is a "not by accident" barrier rather than a secret:
-// anyone holding the firmware image has it either way.
-/////////////////////////////////////////////////////////////////////////////
-
-static constexpr char kRdPin[] = "1234";
-static constexpr int kRdPinLen = sizeof(kRdPin) - 1;
-static_assert(kRdPinLen == 4, "the bench gate draws exactly four PIN dots");
-
-// The keypad, in the order it is drawn. The last row starts at the middle
-// column, so its left cell is a hole. kRdBack is the backspace key's marker.
-static constexpr int kRdBack = -1;
-static ButtonGrid rd_grid;
-
-// The digits typed so far, NUL-terminated so a full entry is one comparison.
-// The length lives in the subject rather than here, because that is what the
-// dots are bound to; this array is only ever read to judge a full entry.
-static char rd_pin_entry[kRdPinLen + 1];
-static lv_subject_t rd_pin_len_subject;
-
-// The line above the dots, which doubles as the rejection notice. A
-// subject rather than an lv_label_set_text from the keypad handler, for the
-// reason in CLAUDE.md; the buffers are static because the subject stores its
-// copy in them and both have to outlive the label bound to them.
-// Arrays rather than pointers, so the static_assert below measures the string
-// and not the pointer to it.
-static constexpr char kRdPinPromptText[] = "Enter PIN to proceed";
-static constexpr char kRdPinWrongText[] = "Incorrect PIN - try again";
-static char rd_pin_message_buf[32];
-static char rd_pin_message_prev_buf[32];
-static_assert(sizeof(rd_pin_message_buf) > sizeof(kRdPinWrongText), "label buffer too small");
-static lv_subject_t rd_pin_message_subject;
-
-// Empties the entry and puts the prompt back. Runs on every BenchGateScreen
-// load, so the PIN is asked again on every visit rather than latching once per
-// boot.
-static void rd_pin_reset() {
-  rd_pin_entry[0] = '\0';
-  lv_subject_set_int(&rd_pin_len_subject, 0);
-  lv_subject_copy_string(&rd_pin_message_subject, kRdPinPromptText);
-}
-
-// Puts the cursor and the focus on one key, by grid index. Used on load so the
-// first joystick nudge moves between keys instead of being spent picking one.
-static void rd_focus(int index) {
-  rd_grid.row = index / kGridMaxCols;
-  rd_grid.col = index % kGridMaxCols;
-  if (rd_grid.cell[rd_grid.row][rd_grid.col] != nullptr) {
-    lv_group_focus_obj(rd_grid.cell[rd_grid.row][rd_grid.col]);
-  }
-}
-
-// A key on the PIN pad. user_data carries the digit, or kRdBack for backspace;
-// nothing else can reach here, so there is no key this has to ignore.
-static void rd_keypad_cb(lv_event_t *e) {
-  const int digit = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  // Touch moves the cursor too, so the joystick carries on from where a finger
-  // last landed rather than from where the stick left off.
-  grid_sync_cursor(&rd_grid, lv_event_get_target_obj(e));
-  int len = lv_subject_get_int(&rd_pin_len_subject);
-
-  if (digit == kRdBack) {
-    if (len > 0) {
-      rd_pin_entry[--len] = '\0';
-      lv_subject_set_int(&rd_pin_len_subject, len);
-    }
-    return;
-  }
-
-  rd_pin_entry[len++] = static_cast<char>('0' + digit);
-  rd_pin_entry[len] = '\0';
-  lv_subject_set_int(&rd_pin_len_subject, len);
-  // Typing clears a previous rejection, so the line reads as a prompt for the
-  // entry in progress rather than a verdict on the last one.
-  lv_subject_copy_string(&rd_pin_message_subject, kRdPinPromptText);
-  if (len < kRdPinLen) {
-    return;
-  }
-
-  // Judged on the fourth digit rather than on an OK key: the row of dots makes
-  // the length obvious, so a confirm step would add nothing. Either branch
-  // empties the entry, which is what keeps `len` below kRdPinLen above.
-  const bool correct = lv_strcmp(rd_pin_entry, kRdPin) == 0;
-  rd_pin_reset();
-  if (correct) {
-    setting_page_open(kActuatorsPage);
-    return;
-  }
-  lv_subject_copy_string(&rd_pin_message_subject, kRdPinWrongText);
-}
+// BenchGateScreen: the 4-digit PIN in front of the bench tools (hmi_ui/bench_pin_view.hpp).
+// A "not by accident" barrier rather than a secret: anyone holding the firmware image has it.
+static void nav_style_pin_key(lv_obj_t *key);
+static hmi::ui::BenchPinView bench_pin{{
+    .pin = "1234",
+    .accepted = hmi::ui::Fn<void()>{[] { setting_page_open(kActuatorsPage); }},
+    .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
+    .style_key = nav_style_pin_key,
+}};
 
 /////////////////////////////////////////////////////////////////////////////
 // SettingsScreen: pages of -/+ rows
@@ -3915,6 +3737,14 @@ static void nav_ring_style(lv_obj_t *obj, int32_t width, int32_t pad) {
 
 static void nav_focus_ring(lv_obj_t *obj) { nav_ring_style(obj, 4, 6); }
 
+// A key of the PIN pad: the same focus ring as every other button, and a press is the key's
+// negative (the export's PRESSED style), carried to its label.
+static void nav_style_pin_key(lv_obj_t *key) {
+  nav_focus_ring(key);
+  nav_mirror_states(key);
+  clear_click_focusable_recursive(key);
+}
+
 // The burger key spans the screen edge to edge, so an outside ring would be
 // off-screen and an inside one on the key itself would be painted over by its
 // Ground. The ring goes on the Ground, inset -- the Ground sees the key's
@@ -4433,7 +4263,7 @@ static void nav_enter_screen(const lv_obj_t *screen) {
     lv_group_focus_obj(ui_SeatControlBack);
   } else if (screen == ui_BenchGateScreen) {
     nav_use_group(rd_group, screen);
-    rd_focus(0);
+    bench_pin.focus(0);
   } else if (screen == ui_SettingsScreen) {
     nav_use_group(setting_group, screen);
     setting_focus(0);
@@ -4524,7 +4354,7 @@ static void nav_arrive(const lv_obj_t *screen) {
   nav_update_stick_gate();
   // The PIN is asked again on every visit rather than latching once per boot.
   if (screen == ui_BenchGateScreen) {
-    rd_pin_reset();
+    bench_pin.reset();
   }
 }
 
@@ -6301,68 +6131,7 @@ extern "C" void app_main(void) {
       },
   });
 
-  // BenchGateScreen: the PIN pad and its four dots.
-  //
-  // The checkboxes need no observer of their own - each one is CHECKED exactly
-  // when the entry has reached it, which lv_obj_bind_state_if_ge says directly.
-  lv_subject_init_int(&rd_pin_len_subject, 0);
-  lv_subject_init_string(&rd_pin_message_subject, rd_pin_message_buf, rd_pin_message_prev_buf,
-                         sizeof(rd_pin_message_buf), kRdPinPromptText);
-  lv_label_bind_text(ui_BenchIntro, &rd_pin_message_subject, nullptr);
-
-  // The dots. The export draws them as an empty outline with no CHECKED look of
-  // its own, so a filled one is added here in the theme's text colour -- and
-  // themeable rather than a literal, so it follows a day/dark switch.
-  lv_obj_t *rd_dots[kRdPinLen] = {ui_BenchPinDot1, ui_BenchPinDot2, ui_BenchPinDot3,
-                                  ui_BenchPinDot4};
-  static constexpr lv_style_selector_t kMainChecked =
-      static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-      static_cast<lv_style_selector_t>(LV_STATE_CHECKED);
-  for (int i = 0; i < kRdPinLen; i++) {
-    ui_object_set_themeable_style_property(rd_dots[i], kMainChecked, LV_STYLE_BG_COLOR,
-                                           _ui_theme_color_text);
-    ui_object_set_themeable_style_property(rd_dots[i], kMainChecked, LV_STYLE_BG_OPA,
-                                           _ui_theme_alpha_text);
-    lv_obj_bind_state_if_ge(rd_dots[i], &rd_pin_len_subject, LV_STATE_CHECKED, i + 1);
-  }
-
-  // The pad, in the order it is drawn: three rows of three, then 0 and
-  // backspace under the middle and right columns. Each button carries its digit
-  // as user_data, and the grid gives the joystick the 2D walk the buttonmatrix
-  // used to bring with it.
-  rd_grid.rows = 4;
-  lv_obj_t *rd_keys[4][kGridMaxCols] = {
-      {ui_BenchKey1, ui_BenchKey2, ui_BenchKey3},
-      {ui_BenchKey4, ui_BenchKey5, ui_BenchKey6},
-      {ui_BenchKey7, ui_BenchKey8, ui_BenchKey9},
-      {nullptr, ui_BenchKey0, ui_BenchKeyBack},
-  };
-  const int rd_digits[4][kGridMaxCols] = {
-      {1, 2, 3},
-      {4, 5, 6},
-      {7, 8, 9},
-      {0, 0, kRdBack},
-  };
-  rd_group = lv_group_create();
-  for (int r = 0; r < rd_grid.rows; r++) {
-    rd_grid.cols[r] = kGridMaxCols;
-    for (int c = 0; c < kGridMaxCols; c++) {
-      lv_obj_t *key = rd_keys[r][c];
-      rd_grid.cell[r][c] = key;
-      if (key == nullptr) {
-        continue; // the hole under "7"
-      }
-      lv_group_add_obj(rd_group, key);
-      lv_obj_add_event_cb(key, rd_keypad_cb, LV_EVENT_CLICKED,
-                          reinterpret_cast<void *>(static_cast<intptr_t>(rd_digits[r][c])));
-      lv_obj_add_event_cb(key, grid_key_cb, LV_EVENT_KEY, &rd_grid);
-      // The cursor is the same focus ring as every other button; a press is
-      // the key's negative (the export's PRESSED style), carried to its label.
-      nav_focus_ring(key);
-      nav_mirror_states(key);
-      clear_click_focusable_recursive(key);
-    }
-  }
+  rd_group = bench_pin.init();
 
   // SettingsScreen: what outlives the screen, which is built on demand
   // (settings_screen_ensure). The seat values it steps are initialised further
