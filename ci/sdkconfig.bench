@@ -1,0 +1,5 @@
+# Overlay for the bench image: SDKCONFIG_DEFAULTS="sdkconfig.defaults;ci/sdkconfig.bench".
+# The remote UI (TCP 3333) and its STICK verb: this build COMMANDS MOTION from the network.
+# Bench only, with a simulated MIB or one with no motor power. Never in sdkconfig.defaults.
+CONFIG_HMI_REMOTE_UI=y
+CONFIG_HMI_BENCH_STICK_INJECT=y

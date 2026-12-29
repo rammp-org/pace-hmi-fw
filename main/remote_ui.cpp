@@ -3,6 +3,7 @@
 #if CONFIG_HMI_REMOTE_UI
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -33,6 +34,18 @@ constexpr int kSwipeStepMs = 20;
 constexpr size_t kStackBytes = 16 * 1024;
 
 RemoteUiConfig cfg;
+
+// The injected stick and when it was sent. The server task writes, the stick task reads;
+// held only for the copy.
+std::mutex stick_mutex;
+std::optional<StickMv> stick_mv;
+std::chrono::steady_clock::time_point stick_sent;
+
+void set_stick(std::optional<StickMv> mv) {
+  std::lock_guard<std::mutex> lock(stick_mutex);
+  stick_mv = mv;
+  stick_sent = std::chrono::steady_clock::now();
+}
 
 // Written by the server task, read by the LVGL task through the indev. Plain
 // atomics rather than a lock: the read callback runs inside lv_timer_handler
@@ -302,6 +315,22 @@ bool handle(int sock, const std::string &line) {
     }
     return send_line(sock, "OK");
   }
+  if (verb == "STICK") {
+    if (!kBenchStickInject) {
+      return send_line(sock, "ERR STICK needs CONFIG_HMI_BENCH_STICK_INJECT");
+    }
+    if (words.size() == 2 && words[1] == "OFF") {
+      set_stick({});
+      return send_line(sock, "OK");
+    }
+    if (words.size() != 4) {
+      return send_line(sock, "ERR usage: STICK h v t | STICK OFF");
+    }
+    set_stick(StickMv{.horizontal = static_cast<float>(arg(words, 1)),
+                      .vertical = static_cast<float>(arg(words, 2)),
+                      .twist = static_cast<float>(arg(words, 3))});
+    return send_line(sock, "OK");
+  }
   if (verb == "THEME") {
     std::lock_guard<std::recursive_mutex> lock(*cfg.lvgl_mutex);
     ui_theme_set(static_cast<uint8_t>(arg(words, 1) != 0 ? UI_THEME_DAY : UI_THEME_DEFAULT));
@@ -376,11 +405,20 @@ void server_task() {
     if (cfg.set_button) {
       cfg.set_button(false);
     }
+    set_stick({});
     ::close(client);
   }
 }
 
 } // namespace
+
+std::optional<StickMv> remote_ui_stick() {
+  std::lock_guard<std::mutex> lock(stick_mutex);
+  if (std::chrono::steady_clock::now() - stick_sent >= std::chrono::milliseconds(kStickInjectMs)) {
+    stick_mv.reset();
+  }
+  return stick_mv;
+}
 
 void remote_ui_start(const RemoteUiConfig &config) {
   cfg = config;
@@ -406,5 +444,7 @@ void remote_ui_start(const RemoteUiConfig &config) {
 #else // CONFIG_HMI_REMOTE_UI
 
 void remote_ui_start(const RemoteUiConfig &) {}
+
+std::optional<StickMv> remote_ui_stick() { return {}; }
 
 #endif
