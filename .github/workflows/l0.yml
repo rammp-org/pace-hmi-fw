@@ -105,15 +105,20 @@ jobs:
     - name: Fetch the reference release
       run: git fetch --depth 1 origin tag "$(sed -n 's/^REFERENCE = "\(.*\)"/\1/p' tests/host/app/compare.py)"
 
-    - name: Compare with the release
+    - name: Fetch the managed components
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ env.IDF_VERSION }}
         path: "."
         target: ${{ env.IDF_TARGET }}
-        command: >-
-          idf.py reconfigure
-          && python3 tests/host/app/compare.py --jobs 4
+        command: idf.py reconfigure
+
+    # Not in the IDF image: its GCC 13 cannot build main.cpp's C++23 for the PC.
+    - name: Compare with the release
+      run: python3 tests/host/app/compare.py --jobs 4
+      env:
+        CC: gcc-14
+        CXX: g++-14
 
   bench-build:
     runs-on: ubuntu-latest
