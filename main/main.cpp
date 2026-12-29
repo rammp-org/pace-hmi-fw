@@ -686,28 +686,6 @@ static void speed_label_observer(lv_observer_t *observer, lv_subject_t *subject)
 // the redundant fills straight back.
 static void strip_all_overdraw();
 
-// Every change of the link state goes to the serial log, and so to the
-// LogScreen: the TopBar shows where the link is now, the log keeps when it
-// changed. Warnings on the way down, info on the way up.
-static void log_link_change(RtpsLinkState state) {
-  static espp::Logger link_logger({.tag = "rtps_link", .level = espp::Logger::Verbosity::INFO});
-  static std::optional<RtpsLinkState> last;
-  if (last == state) {
-    return;
-  }
-  const std::string meaning = rtps_comms_link_state_meaning(state);
-  if (!last) {
-    link_logger.info("{} ({})", rtps_comms_link_state_name(state), meaning);
-  } else if (state > *last) {
-    link_logger.info("{} -> {} ({})", rtps_comms_link_state_name(*last),
-                     rtps_comms_link_state_name(state), meaning);
-  } else {
-    link_logger.warn("{} -> {} ({})", rtps_comms_link_state_name(*last),
-                     rtps_comms_link_state_name(state), meaning);
-  }
-  last = state;
-}
-
 static void diag_poll();        // DiagnosticsScreen, further down
 static void drive_wait_poll();  // DriveScreen entry, further down
 static void push_assist_poll(); // push assist requests, with the burger key
@@ -773,7 +751,7 @@ static void estop_poll() {
 
 static void rtps_poll_cb(lv_timer_t *) {
   const RtpsLinkState state = rtps_comms_link_state();
-  log_link_change(state);
+  rtps_comms_log_link_change(state);
   lv_subject_set_int(&rtps_link_subject, static_cast<int32_t>(state));
   // A MIB that has gone quiet is not known to be in AUTONOMOUS any more (mib_mode
   // drops its banner too), so the stick and the button go back to the HMI's own use.

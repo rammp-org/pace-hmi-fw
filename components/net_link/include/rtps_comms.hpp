@@ -65,6 +65,8 @@ enum class RtpsLinkState {
 RtpsLinkState rtps_comms_link_state();                          ///< any task
 const char *rtps_comms_link_state_name(RtpsLinkState state);    ///< "NO_PEER"
 std::string rtps_comms_link_state_meaning(RtpsLinkState state); ///< the likely cause
+/// Logs `state` when it differs from the last call's: one task only (main's poll timer).
+void rtps_comms_log_link_change(RtpsLinkState state);
 
 /// The participant and every endpoint are up (a peer may not have matched yet). Any task.
 bool rtps_comms_up();

@@ -538,6 +538,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 outcomes.append(o)
                 extra = f" ({o.reason})" if o.reason else ""
                 print(f"  {o.verdict:<7} {o.key:<12} {o.duration_s:7.1f} s{extra}")
+                for c in o.cases:
+                    if c["result"] == "FAIL":
+                        print(f"          {c['file']}:{c['line']} {c['name']}: {c['message']}")
                 for c in o.coverage:
                     print(f"          COVERAGE {c['file']} lines {c['lines_pct']} "
                           f"branches {c['branches_pct']}")
@@ -710,7 +713,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         rc, text = bash(f"cd {shlex.quote(to_unix(SELFTEST_FIXTURE))} && timeout -k 10 300 "
                         f"make --no-print-directory -j{MAX_MAKE_JOBS} test "
                         f"REPO={shlex.quote(to_unix(REPO))} BUILD_DIR=\"{build_dir}\" "
-                        f"TEST_FILTER={case}", timeout=360)
+                        f"UNITY_DIR={shlex.quote(UNITY_DIR)} TEST_FILTER={case}", timeout=360)
         v = judge(rc, text)
         good = v["pass"] == want_pass and want_reason in v["reason"]
         failures += not good

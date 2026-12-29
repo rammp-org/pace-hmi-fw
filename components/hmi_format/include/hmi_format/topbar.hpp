@@ -22,7 +22,7 @@ inline constexpr int CLOCK_MIN_TM_YEAR = 125;
 /// @param out the buffer the text goes into, always terminated (unless it is empty)
 void clock_text(const std::tm &t, std::span<char> out) noexcept;
 
-/// What RTPS runs over, in NetLink's order (main/rtps_comms.hpp).
+/// What RTPS runs over, in NetLink's order (components/net_link).
 enum class Link : uint8_t {
   ETHERNET, ///< the W5500
   WIFI,     ///< the ESP32-C6

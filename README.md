@@ -110,7 +110,7 @@ The serial log says which link came up (`Network: WiFi`), the C6's firmware, the
 
 - The shared spec is [rammp-rtps](https://github.com/rammp-org/rammp-rtps), the git submodule `external/rammp-rtps`. It follows rtps `main`: Dependabot opens a PR whenever `main` moves, and CI builds it. Before a release, merge the open bump, or bump by hand with `git submodule update --remote external/rammp-rtps`.
 - `messages/joystick_message.hpp` there holds the joystick's commands, the shared tables and Diagnostics; `messages/mib_message.hpp` holds `rammp::MibStatus`, the chair's own state. Between them they are everything the MIB and the HMI share, and the first has an espp example at the top.
-- `main/hmi_rtps_spec.hpp` adds what only this HMI needs: timing, display limits, the bench self-test topics.
+- `components/hmi_rtps_spec/include/hmi_rtps_spec.hpp` adds what only this HMI needs: timing, display limits, the bench self-test topics.
 - Messages are plain C++ structs serialized by espp/cdr as **XCDR1** (classic CDR), so any DDS / ROS 2 stack can talk to it.
 - Every topic is best-effort; the MCB resends its state periodically. The four `rt/` topics are ROS 2 facing: the Jetson reads `MibStatus`, the stick and the e-stop, and sends `DriveCommand`, with no bridge. The others are espp-only.
 - The MCB owns the chair's state; the HMI shows it and asks for changes.

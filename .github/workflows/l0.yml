@@ -88,6 +88,7 @@ jobs:
         command: >-
           idf.py reconfigure
           && pip install --quiet pyyaml
+          && python3 tests/run.py selftest
           && python3 tests/run.py run --all --seed 1 -j 2 --coverage
           && python3 tools/l0/coverage_gate.py check
 
