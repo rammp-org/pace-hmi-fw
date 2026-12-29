@@ -1,11 +1,6 @@
-/**
- * @file m5stack_tab5_example.cpp
- * @brief M5Stack Tab5 BSP Example
- *
- * This example demonstrates the comprehensive functionality of the M5Stack Tab5
- * development board including display, touch, audio, camera, IMU, power management,
- * and communication interfaces.
- */
+// The HMI's application: the state every part shares, what joins the parts to each other, and
+// app_main, which starts them in order. What a part does by itself is in components/
+// (docs/ui-architecture.md says which).
 
 #include <algorithm>
 #include <array>
@@ -17,7 +12,6 @@
 #include <ctime>
 #include <mutex>
 #include <optional>
-#include <stdlib.h>
 #include <tuple>
 #include <utility>
 #include <vector>
