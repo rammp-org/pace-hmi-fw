@@ -68,8 +68,10 @@
 #include "hmi_ui/display_flip.hpp"
 #include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/link_state.hpp"
+#include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/overdraw.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
+#include "hmi_ui/seat_view.hpp"
 #include "hmi_ui/shared_subjects.hpp"
 #include "hmi_ui/status_band_view.hpp"
 #include "hmi_ui/topbar_view.hpp"
@@ -218,8 +220,6 @@ static std::atomic<uint32_t> joy_flick{0};
 static lv_indev_t *joystick_indev = nullptr;
 static lv_group_t *joystick_group = nullptr;
 static lv_group_t *menu_group = nullptr;         // the menu overlay's rows
-static lv_group_t *seat_group = nullptr;         // seat screen, function buttons page
-static lv_group_t *seat_adjust_group = nullptr;  // seat screen, adjustment page
 static lv_group_t *rd_group = nullptr;           // the bench gate's PIN keypad
 static lv_group_t *seat_control_group = nullptr; // SeatControlScreen: its back button
 
@@ -1805,14 +1805,6 @@ static HoldGesture drive_exit_gesture{
     .grace_ms = kBarGraceMs,
 };
 
-// Which page of the seat screen is showing: 0 = the function buttons, 1 = the
-// adjustment panel over them (spec 04b).
-static int seat_page = 0;
-
-// Defined with the rest of the seat navigation below, which is where the button
-// grid it restores focus into is declared.
-static void seat_show_buttons_page();
-
 // Seat and Swivel on the seat screen: SeatControlScreen. Defined with
 // the screens built on demand.
 static void seat_control_open(SeatStick target);
@@ -1895,163 +1887,28 @@ static void hold_poll_cb(lv_timer_t *) {
   }
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// SeatScreen: joystick navigation of both pages
-//
-// The joystick walks each page as the grid the user sees rather than as the
-// flat list LVGL's own focus_next would give. Each page has its own group and
-// its own cursor:
-//
-//   function buttons                adjustment page (spec 04b)
-//   [ FB Tilt   ] [ Side Tilt   ]   [ < ]
-//   [ Elevation ] [ Translation ]   [     -     ] [     +     ]
-//   [ Static    ] [ Dynamic     ]   [ 0deg ] [ 15deg ] [ 25deg ]
-//
-// The rows are different lengths, which is why a grid carries a per-row count
-// rather than one column total. The ButtonGrid also serves the bench gate's
-// PIN pad.
-//
-// Picking one of the four function buttons names its motion on the adjustment
-// page and shows it over the buttons; "<", or left from the first column,
-// hides it again. The page's buttons step the motion or send it to a preset.
-/////////////////////////////////////////////////////////////////////////////
-
-using hmi::ui::ButtonGrid;
-using hmi::ui::grid_key_cb;
-using hmi::ui::grid_sync_cursor;
-
-// Below either page's bottom row is the burger key. Left off the adjustment page's left edge
-// is "back", as "<" is.
-static ButtonGrid seat_buttons_grid{.off_bottom = hmi::ui::Fn<void()>{nav_to_key}};
-static ButtonGrid seat_adjust_grid{.left_edge_is_back = true,
-                                   .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
-                                   .off_left = hmi::ui::Fn<void()>{seat_show_buttons_page}};
-
-// Which seat function the SeatAdjustmentPanel is showing. A subject rather than
-// an lv_label_set_text from the click handler, so the label is reached the same
-// way as every other piece of UI state (see CLAUDE.md). Buffers are static for
-// the same reason the subject is — the subject stores its copy in them, and both
-// have to outlive the label bound to them.
-static char seat_function_buf[24];
-static char seat_function_prev_buf[24];
-static_assert(sizeof(seat_function_buf) > sizeof("Elevation"), "label buffer too small");
-static lv_subject_t seat_function_subject;
-
-// Which seat axis each function button adjusts. The buttons take the rows of
-// RAMMP_SEAT_AXIS_TABLE in order, so adding a row to the table is all it takes
-// to give the next button a job; -1 is a button with no row behind it, which
-// today is the Static/Dynamic pair on the third row.
-static constexpr int seat_button_axis(int row, int col) {
-  const int index = row * 2 + col;
-  return row < 2 && index < static_cast<int>(rammp::kSeatAxisCount) ? index : -1;
-}
-// The axis the adjustment page is showing; -1 until a function button is pressed.
-static int seat_selected_axis = -1;
-
-// All three defined with the settings rows further down, which own the seat
-// values and the path that asks the MCB to move one.
+// SeatScreen (hmi_ui/seat_view.hpp). The seat values and the path that asks the MIB to move
+// one are defined with the settings rows further down.
+// Raw value per actuator, in the table's units. Static: the rows' observers
+// point at them, and the MCB keeps them current with no page up.
+static lv_subject_t seat_axis_value[rammp::kSeatAxisCount];
 static void seat_step(size_t row, int direction);
 static void seat_request(rammp::SeatAxis axis, int32_t target);
-static void seat_angle_refresh();
 
-// A press on the adjustment page. "-" and "+" move the selected axis one step
-// from where the MCB last said it is; the three presets send the angle written
-// on their own label. Every one of them is an absolute target, so a preset and a
-// step are the same message and a lost one cannot leave the seat drifting.
-//
-// The preset reads its number off the label rather than from a table here, so
-// relabelling the button in SquareLine changes what it asks for with nothing in
-// the firmware to keep in step. The number is in the axis' display units - "15"
-// on a one-decimal axis is 15.0 degrees, raw 150.
-static int32_t seat_preset_target(size_t row, const lv_obj_t *label) {
-  const rammp::SeatAxisSpec &spec = rammp::kSeatAxes[row];
-  const char *text = lv_label_get_text(label);
-  int32_t whole = 0;
-  const bool negative = text != nullptr && *text == '-';
-  for (const char *c = negative ? text + 1 : text; c != nullptr && *c >= '0' && *c <= '9'; c++) {
-    whole = whole * 10 + (*c - '0');
-  }
-  for (uint8_t i = 0; i < spec.decimals; i++) {
-    whole *= 10;
-  }
-  return negative ? -whole : whole;
-}
+static constexpr hmi::ui::NavPort nav_port{
+    .to_key = hmi::ui::Fn<void()>{nav_to_key},
+    .use_group = hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{nav_use_group},
+    .focus_ring = nav_focus_ring,
+};
 
-// Takes focus, then acts. Nothing happens before a function button has picked an
-// axis: the page can only be reached through one, but the cursor is not proof of
-// that on its own.
-static void grid_click_cb(lv_event_t *e) {
-  auto *button = lv_event_get_target_obj(e);
-  grid_sync_cursor(static_cast<ButtonGrid *>(lv_event_get_user_data(e)), button);
-  if (seat_selected_axis < 0) {
-    return;
-  }
-  const auto row = static_cast<size_t>(seat_selected_axis);
-  if (button == ui_SeatAdjustmentButton1 || button == ui_SeatAdjustmentButton2) {
-    seat_step(row, button == ui_SeatAdjustmentButton1 ? -1 : +1);
-    return;
-  }
-  // Named rather than reached with lv_obj_get_child: each button holds a
-  // container, and the label is inside that.
-  const lv_obj_t *label = button == ui_SeatAdjustmentButton3   ? ui_SeatAdjustmentButtonLabel3
-                          : button == ui_SeatAdjustmentButton4 ? ui_SeatAdjustmentButtonLabel4
-                          : button == ui_SeatAdjustmentButton5 ? ui_SeatAdjustmentButtonLabel5
-                                                               : nullptr;
-  if (label == nullptr) {
-    return; // a preset button the export no longer has
-  }
-  seat_request(rammp::kSeatAxes[row].id, seat_preset_target(row, label));
-}
-
-// Both a tap and the joystick button land here: with seat_group owning the
-// indev, LVGL raises LV_EVENT_CLICKED on the focused button for an ENTER key
-// exactly as it does for a touch release.
-//
-// user_data is the button's own label for the four live buttons and null for the
-// inert pair, so those only take focus.
-static void seat_click_cb(lv_event_t *e) {
-  lv_obj_t *button = lv_event_get_target_obj(e);
-  grid_sync_cursor(&seat_buttons_grid, button);
-
-  // The third row, Seat and Swivel: the stick straight to the seat.
-  if (button == ui_SeatButton5 || button == ui_SeatButton6) {
-    seat_control_open(button == ui_SeatButton5 ? SeatStick::SEAT : SeatStick::SWIVEL);
-    return;
-  }
-  auto *label = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
-  const int axis = seat_button_axis(seat_buttons_grid.row, seat_buttons_grid.col);
-  if (!label || axis < 0) {
-    return; // any button with no row in the table
-  }
-  lv_subject_copy_string(&seat_function_subject, lv_label_get_text(label));
-  // What the adjustment page's buttons and its two numbers now refer to.
-  seat_selected_axis = axis;
-  seat_angle_refresh();
-
-  // Spec 04b: the motion's own page, over the function buttons. The joystick
-  // moves across with it -- its own group -- onto "-" rather than the back
-  // button above, since adjusting is what the page is for.
-  lv_obj_set_hidden(ui_SeatAdjustmentPanel, false);
-  nav_use_group(seat_adjust_group, ui_SeatScreen);
-  seat_adjust_grid.row = 1;
-  seat_adjust_grid.col = 0;
-  lv_group_focus_obj(seat_adjust_grid.cell[1][0]);
-  seat_page = 1;
-}
-
-// Declared up with the seat grids, which are what call it. Also the back
-// button's, and the screen's arrival: the page left up on the last visit must
-// not greet the next one, or the stick's cursor sits on the function buttons
-// hidden underneath it.
-static void seat_show_buttons_page() {
-  lv_obj_set_hidden(ui_SeatAdjustmentPanel, true);
-  seat_page = 0;
-  nav_use_group(seat_group, ui_SeatScreen);
-  // Back to the button the user selected rather than the top-left one: the
-  // grid's cursor still holds it, and returning to where you were is less
-  // jarring than being bounced to the corner.
-  lv_group_focus_obj(seat_buttons_grid.cell[seat_buttons_grid.row][seat_buttons_grid.col]);
-}
+static constinit hmi::ui::SeatView seat_view({
+    .nav = &nav_port,
+    .values = seat_axis_value,
+    .step = seat_step,
+    .request = seat_request,
+    .stick_to_seat = [] { seat_control_open(SeatStick::SEAT); },
+    .stick_to_swivel = [] { seat_control_open(SeatStick::SWIVEL); },
+});
 
 // BenchGateScreen: the 4-digit PIN in front of the bench tools (hmi_ui/bench_pin_view.hpp).
 // A "not by accident" barrier rather than a secret: anyone holding the firmware image has it.
@@ -2193,10 +2050,7 @@ static lv_group_t *setting_group = nullptr;
 // warning panel depends on it.
 static lv_subject_t setting_page_subject;
 
-// Raw value per actuator, in the table's units. Static: the rows' observers
-// point at them, and the MCB keeps them current with no page up.
-static lv_subject_t seat_axis_value[rammp::kSeatAxisCount];
-static uint8_t seat_axis_count; // actuators in the table
+static constexpr uint8_t seat_axis_count = rammp::kSeatAxisCount; // actuators in the table
 
 // Motor debug rows: the motors come from the MIB's Motors message at run time, not
 // from a table compiled in here, so a motor added to or removed from the MIB's axis
@@ -2272,75 +2126,6 @@ static void setting_store_observer(lv_observer_t *observer, lv_subject_t *subjec
   default:
     break; // MENU_SLIDE: read where it is used, nothing to apply
   }
-}
-
-// How each seat axis' number is drawn, filled in at startup from the shared
-// table. Static because the observers below hold a pointer into it.
-static StepperSpec seat_axis_format[rammp::kSeatAxisCount];
-
-// The adjustment page's two numbers: where the selected axis is, and how far it
-// goes. Written here rather than bound, because which subject they show changes
-// with the function button - see seat_angle_observer.
-//
-// Spec 04b: the big one is the number, with "°" on an angle -- the word "deg"
-// at 264 px was most of the screen -- and the small one says "of 25°", or
-// "of 50.0 mm" on a length, where the unit has no symbol to shrink to.
-static void seat_angle_refresh() {
-  if (seat_selected_axis < 0) {
-    return;
-  }
-  const StepperSpec &spec = seat_axis_format[seat_selected_axis];
-  const int32_t raw = lv_subject_get_int(&seat_axis_value[seat_selected_axis]);
-  char text[32];
-  hmi::format::seat_reading_text(spec, raw, text);
-  lv_label_set_text(ui_AngleLabel, text);
-
-  char footer[40];
-  hmi::format::seat_range_text(spec, footer);
-  lv_label_set_text(ui_MaxAngleLabel, footer);
-
-  // A long reading ("-42.5°") at 264 px runs into the "of": shrink it, about
-  // its bottom-left corner, to fit what the "of" leaves.
-  const lv_font_t *font = lv_obj_get_style_text_font(ui_AngleLabel, LV_PART_MAIN);
-  const lv_font_t *small = lv_obj_get_style_text_font(ui_MaxAngleLabel, LV_PART_MAIN);
-  auto width_of = [](const char *s, const lv_font_t *f) {
-    lv_point_t size;
-    lv_text_get_size(&size, s, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    return size.x;
-  };
-  const int32_t wide = width_of(text, font);
-  const int32_t room = 660 - width_of(footer, small) - 24;
-  const int32_t scale =
-      wide > room && wide > 0 ? LV_SCALE_NONE * std::max<int32_t>(room, 1) / wide : LV_SCALE_NONE;
-  lv_obj_set_style_transform_pivot_x(ui_AngleLabel, 0, LV_PART_MAIN);
-  lv_obj_set_style_transform_pivot_y(ui_AngleLabel, lv_pct(100), LV_PART_MAIN);
-  lv_obj_set_style_transform_scale(ui_AngleLabel, scale, LV_PART_MAIN);
-
-  // The preset the motion sits at is the selected one: the negative (spec
-  // 04b, "15°" filled).
-  for (lv_obj_t *preset :
-       {ui_SeatAdjustmentButton3, ui_SeatAdjustmentButton4, ui_SeatAdjustmentButton5}) {
-    const lv_obj_t *label = preset == ui_SeatAdjustmentButton3   ? ui_SeatAdjustmentButtonLabel3
-                            : preset == ui_SeatAdjustmentButton4 ? ui_SeatAdjustmentButtonLabel4
-                                                                 : ui_SeatAdjustmentButtonLabel5;
-    lv_obj_set_state(preset, LV_STATE_CHECKED,
-                     raw != kValueUnknown &&
-                         seat_preset_target(static_cast<size_t>(seat_selected_axis), label) == raw);
-  }
-}
-
-// One per axis, all pointed at ui_AngleLabel: whichever axis moves, the page
-// redraws the one it is showing. Cheaper than it looks - a sample only arrives
-// twice a second, and refreshing costs two lv_label_set_text.
-static void seat_angle_observer(lv_observer_t *, lv_subject_t *) { seat_angle_refresh(); }
-
-// The number under a function button. An observer for the same reason
-// setting_value_observer is one: the value is scaled by its decimals.
-static void seat_button_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *spec = static_cast<const StepperSpec *>(lv_observer_get_user_data(observer));
-  char text[32];
-  hmi::format::seat_format(*spec, lv_subject_get_int(subject), text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
 }
 
 // The row's number. An observer rather than lv_label_bind_text because the
@@ -3826,11 +3611,10 @@ static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) 
 static void nav_enter_screen(const lv_obj_t *screen) {
   if (screen == ui_SeatScreen) {
     // Back from SeatControlScreen: on Seat or Swivel, whichever opened it.
-    seat_buttons_grid.row = seat_control_returning ? 2 : 0;
-    seat_buttons_grid.col =
-        seat_control_returning && seat_control_target == SeatStick::SWIVEL ? 1 : 0;
+    const int row = seat_control_returning ? 2 : 0;
+    const int col = seat_control_returning && seat_control_target == SeatStick::SWIVEL ? 1 : 0;
     seat_control_returning = false;
-    seat_show_buttons_page();
+    seat_view.arrive(row, col);
   } else if (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen) {
     // The back button is the only thing the cursor ever holds: the stick is
     // moving the seat, and its arrows land on a button with no key handler, so
@@ -4883,96 +4667,7 @@ extern "C" void app_main(void) {
   // Down at the newest line leaves the log for the burger key.
   log_view_set_escape(nav_to_key);
 
-  // SeatScreen. Both grids are built here rather than declared with
-  // initialisers because the ui_* globals only exist once ui_init has run.
-  //
-  // The numbers skip 3 and jump to 7: SquareLine renumbered these when the
-  // screen was renamed, and re-lettering them would be a permutation that a
-  // name-keyed rename pass cannot apply twice. Phase 5 rebuilds this screen
-  // from a SeatTile component and settles the names then; until it does, the
-  // grid below is the only place the visual order is written down.
-  seat_buttons_grid.rows = 3;
-  seat_buttons_grid.cols[0] = 2;
-  seat_buttons_grid.cell[0][0] = ui_SeatButton1; // Elevation
-  seat_buttons_grid.cell[0][1] = ui_SeatButton2; // Backseat
-  seat_buttons_grid.cols[1] = 2;
-  seat_buttons_grid.cell[1][0] = ui_SeatButton4; // Side Tilt
-  seat_buttons_grid.cell[1][1] = ui_SeatButton7; // Setback
-  seat_buttons_grid.cols[2] = 2;
-  seat_buttons_grid.cell[2][0] = ui_SeatButton5; // Static
-  seat_buttons_grid.cell[2][1] = ui_SeatButton6; // Dynamic
-
-  // Spec 04b, top to bottom: the back button, "-" and "+", the three presets.
-  seat_adjust_grid.rows = 3;
-  seat_adjust_grid.cols[0] = 1;
-  seat_adjust_grid.cell[0][0] = ui_SeatBackButton;
-  seat_adjust_grid.cols[1] = 2;
-  seat_adjust_grid.cell[1][0] = ui_SeatAdjustmentButton1;
-  seat_adjust_grid.cell[1][1] = ui_SeatAdjustmentButton2;
-  seat_adjust_grid.cols[2] = 3;
-  seat_adjust_grid.cell[2][0] = ui_SeatAdjustmentButton3;
-  seat_adjust_grid.cell[2][1] = ui_SeatAdjustmentButton4;
-  seat_adjust_grid.cell[2][2] = ui_SeatAdjustmentButton5;
-
-  // Neither page's buttons carry a FOCUSED style in the export, so joystick
-  // focus would be invisible. Recolour the 2 px border they already have, the
-  // same way the settings rows do, so it tracks the day/dark theme instead of
-  // being a hardcoded accent.
-  //
-  // The selector is spelled out rather than written `LV_PART_MAIN |
-  // LV_STATE_FOCUSED` as the C export does: C++ deprecates a bitwise OR between
-  // two different enum types, and -Werror turns that into a build failure.
-  auto style_focus = [](lv_obj_t *button) {
-    static constexpr lv_style_selector_t kFocused =
-        static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-        static_cast<lv_style_selector_t>(LV_STATE_FOCUSED);
-    ui_object_set_themeable_style_property(button, kFocused, LV_STYLE_BORDER_COLOR,
-                                           _ui_theme_color_focused);
-    ui_object_set_themeable_style_property(button, kFocused, LV_STYLE_BORDER_OPA,
-                                           _ui_theme_alpha_focused);
-  };
-
-  // The label each function button names on the adjustment page, or null for the
-  // two inert ones. Indexed to match seat_buttons_grid.
-  lv_obj_t *seat_labels[3][2] = {
-      {ui_SeatButtonLabel1, ui_SeatButtonLabel2},
-      {ui_SeatButtonLabel4, ui_SeatButtonLabel7},
-      {nullptr, nullptr},
-  };
-
-  seat_group = lv_group_create();
-  for (int r = 0; r < seat_buttons_grid.rows; r++) {
-    for (int c = 0; c < seat_buttons_grid.cols[r]; c++) {
-      lv_obj_t *button = seat_buttons_grid.cell[r][c];
-      lv_group_add_obj(seat_group, button);
-      lv_obj_add_event_cb(button, grid_key_cb, LV_EVENT_KEY, &seat_buttons_grid);
-      lv_obj_add_event_cb(button, seat_click_cb, LV_EVENT_CLICKED, seat_labels[r][c]);
-      style_focus(button);
-    }
-  }
-
-  // The adjustment page: "-"/"+" and the three presets, handled by
-  // grid_click_cb against whichever axis the function button picked, and the
-  // back button, which closes the page. The design draws them in the negative
-  // when pressed or checked; the ring is the cursor, as everywhere else.
-  seat_adjust_group = lv_group_create();
-  for (int r = 0; r < seat_adjust_grid.rows; r++) {
-    for (int c = 0; c < seat_adjust_grid.cols[r]; c++) {
-      lv_obj_t *button = seat_adjust_grid.cell[r][c];
-      lv_group_add_obj(seat_adjust_group, button);
-      lv_obj_add_event_cb(button, grid_key_cb, LV_EVENT_KEY, &seat_adjust_grid);
-      if (button == ui_SeatBackButton) {
-        lv_obj_add_event_cb(
-            button, [](lv_event_t *) { seat_show_buttons_page(); }, LV_EVENT_CLICKED, nullptr);
-      } else {
-        lv_obj_add_event_cb(button, grid_click_cb, LV_EVENT_CLICKED, &seat_adjust_grid);
-      }
-      nav_focus_ring(button);
-      mirror_states(button);
-    }
-  }
-  // It covers the function buttons: its fill is what hides them.
-  keep_overlay_fill(ui_SeatAdjustmentPanel);
+  seat_view.init_pages();
   // SeatControlScreen's: only its back button, added each time the screen is built.
   seat_control_group = lv_group_create();
 
@@ -4990,33 +4685,7 @@ extern "C" void app_main(void) {
       .refuse = refusal_feedback,
   });
 
-  lv_subject_init_string(&seat_function_subject, seat_function_buf, seat_function_prev_buf,
-                         sizeof(seat_function_buf), lv_label_get_text(ui_AngleSettingLabel));
-  lv_label_bind_text(ui_AngleSettingLabel, &seat_function_subject, nullptr);
-
-  // The seat values, shared by this screen and the DEBUG ACTUATORS page. These come
-  // first because binding to an lv_subject_t means storing a pointer into it: every
-  // observer below, and the settings rows built on demand later, read these.
-  seat_axis_count = static_cast<uint8_t>(rammp::kSeatAxisCount);
-  for (uint8_t i = 0; i < seat_axis_count; i++) {
-    lv_subject_init_int(&seat_axis_value[i], kValueUnknown);
-    const rammp::SeatAxisSpec &axis = rammp::kSeatAxes[i];
-    seat_axis_format[i] = {axis.short_name, axis.label,    axis.min_value, axis.max_value,
-                           axis.step,       axis.decimals, axis.unit};
-  }
-
-  // The number under each function button, and the pair on the adjustment page,
-  // read the values the MCB reports and nothing else: a press asks, and the
-  // screen moves when SeatState says the seat did. The export's placeholders
-  // ("4.0 in", "12°") are replaced the moment the first sample lands, and read
-  // "--" until then.
-  lv_obj_t *seat_values[] = {ui_SeatButtonValue1, ui_SeatButtonValue2, ui_SeatButtonValue4,
-                             ui_SeatButtonValue5};
-  for (uint8_t i = 0; i < seat_axis_count && i < std::size(seat_values); i++) {
-    lv_subject_add_observer_obj(&seat_axis_value[i], seat_button_value_observer, seat_values[i],
-                                &seat_axis_format[i]);
-    lv_subject_add_observer_obj(&seat_axis_value[i], seat_angle_observer, ui_AngleLabel, nullptr);
-  }
+  seat_view.init_values();
 
   // Hand the joystick between groups as the screen changes. Every screen
   // ui_init builds, so each route in and out is covered; the ones built on
