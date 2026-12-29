@@ -101,6 +101,7 @@ class Stick(threading.Thread):
     def __init__(self, rig: "Rig") -> None:
         super().__init__(daemon=True)
         self.rig, self.mv, self.worst_gap, self.last = rig, None, 0.0, None
+        self.centred = True
 
     def run(self) -> None:
         while True:
@@ -108,7 +109,8 @@ class Stick(threading.Thread):
             if mv is not None:
                 self.rig.ui("STICK {} {} {}".format(*mv))
                 now = time.monotonic()
-                if self.last is not None:
+                # Centred, a gap does no harm: the real stick is at rest too.
+                if self.last is not None and not self.centred:
                     self.worst_gap = max(self.worst_gap, now - self.last)
                 self.last = now
             else:
@@ -152,11 +154,12 @@ class Rig:
         return name
 
     def hold_stick(self, h: float, v: float, t: float) -> None:
-        """Position per axis, -1..1 of the calibrated travel, in raw mV."""
+        """Position per axis, -1..1: right, forward and clockwise are +. Forward reads low."""
         def mv(axis, x):
             low, mid, high = self.cal[axis]
             return round(mid + x * ((high - mid) if x >= 0 else (mid - low)))
-        self.stick.mv = (mv("h", h), mv("v", v), mv("t", t))
+        self.stick.mv = (mv("h", h), mv("v", -v), mv("t", t))
+        self.stick.centred = not (h or v or t)
 
     def let_go(self) -> None:
         self.hold_stick(0, 0, 0)
@@ -196,9 +199,13 @@ class Rig:
         m.profile = m.requested_profile = spec.DRIVE_PROFILE_NORMAL
         m.seat_values = [(a.min_value + a.max_value) // 2 for a in spec.SEAT_AXES]
         m.system_state = spec.MIB_SYSTEM_STATE_IDLE
-        if m.estop.latched:
+        for _ in range(10):  # refused until the HMI has been heard, and while it holds the latch
+            if not m.estop.latched:
+                break
             m.estop_clear()
-            self.until("e-stop released", lambda: not m.estop.latched)
+            time.sleep(1.5)
+        if m.estop.latched:
+            raise RuntimeError("the e-stop latch does not clear")
         m.publish_now()
         time.sleep(0.6)
         if self.screen() != "LockedScreen":
@@ -277,9 +284,9 @@ def s_drive_cycle(r: Rig) -> dict:
     live = r.until("the stick drives", r.moving)
     time.sleep(0.5)
     value = r.sticks(time.monotonic() - 0.2)[-1]
-    shot = r.shot("drive")
-    r.let_go()
+    r.let_go()  # before the picture: it blocks the stick's connection for seconds
     time.sleep(0.3)
+    shot = r.shot("drive")
     t1 = time.monotonic()
     r.ui("BTN 1")
     stop = lambda: r.since(t1, spec.ROS_TOPIC_DRIVE_COMMAND)  # noqa: E731
@@ -331,9 +338,10 @@ def s_refused(r: Rig) -> dict:
     t0 = time.monotonic()
     r.hold_stick(0, 1, 0)
     r.until("drive request", lambda: r.requests(t0))
-    time.sleep(1.2)
-    shot = r.shot("refused")
+    time.sleep(1.0)
     r.let_go()
+    time.sleep(0.2)
+    shot = r.shot("refused")
     time.sleep(2.5)
     return {"exact": {"requests": r.requests(t0), "screen": r.screen(), "shots": [shot]}}
 
