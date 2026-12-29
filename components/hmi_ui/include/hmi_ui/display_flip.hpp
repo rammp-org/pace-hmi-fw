@@ -25,6 +25,7 @@ public:
   struct Config {
     espp::Logger *log;                     ///< The flip's log (tag "flip").
     void (*present)(const uint8_t *frame); ///< The board's vsync-gated swap to `frame`.
+    uint8_t *(*alloc_frame)(size_t bytes); ///< A PSRAM frame, 128-byte aligned; null if none.
     void (*refuse)();                      ///< A press on a greyed control: the refusal.
   };
 

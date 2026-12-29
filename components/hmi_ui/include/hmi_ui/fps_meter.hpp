@@ -23,7 +23,7 @@ public:
   /// app_main, before lv_task starts.
   void attach(lv_display_t *display);
 
-  /// @brief Once a second, prints the frames, the average and the worst render time
+  /// @brief Once a second, logs the frames, the average and the worst render time
   /// since the last report, and starts counting again. The first call only starts the clock.
   /// lv_task, after lv_task_handler.
   void report_if_due();

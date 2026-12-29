@@ -12,6 +12,6 @@ idf_component_register(SRCS "src/battery_view.cpp"
                             "src/widget_tree.cpp"
                        INCLUDE_DIRS "include"
                        REQUIRES esp_driver_ppa hmi_models logger lvgl
-                       PRIV_REQUIRES esp_mm esp_timer format hmi_format rammp_rtps_messages ui)
+                       PRIV_REQUIRES esp_mm esp_timer hmi_format rammp_rtps_messages ui)
 
 fw_component_options(${COMPONENT_LIB})

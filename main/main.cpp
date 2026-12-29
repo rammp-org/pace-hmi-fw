@@ -4155,6 +4155,10 @@ static espp::Logger logger_flip({.tag = "flip", .level = espp::Logger::Verbosity
 static hmi::ui::DisplayFlip display_flip({
     .log = &logger_flip,
     .present = [](const uint8_t *frame) { espp::M5StackTab5::get().present_frame(frame); },
+    .alloc_frame =
+        [](size_t bytes) {
+          return static_cast<uint8_t *>(heap_caps_aligned_alloc(128, bytes, MALLOC_CAP_SPIRAM));
+        },
     .refuse = refusal_feedback,
 });
 static void set_display_flipped(bool on) { display_flip.set_flipped(on); }

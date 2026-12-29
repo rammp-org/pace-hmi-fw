@@ -2,7 +2,6 @@
 #include "hmi_ui/display_flip.hpp"
 
 #include "esp_cache.h"
-#include "esp_heap_caps.h"
 
 /////////////////////////////////////////////////////////////////////////////
 // Screen flip (UI Settings "Flip screen")
@@ -131,8 +130,7 @@ void DisplayFlip::set_flipped(bool on) {
   const int back = active != nullptr && active->data == panel_fb_[1] ? 1 : 0;
   if (on) {
     if (flip_frame_ == nullptr) {
-      flip_frame_ =
-          static_cast<uint8_t *>(heap_caps_aligned_alloc(128, panel_fb_bytes_, MALLOC_CAP_SPIRAM));
+      flip_frame_ = config_.alloc_frame(panel_fb_bytes_);
       if (flip_frame_ == nullptr) {
         config_.log->error("no PSRAM for the flipped frame; staying upright");
         return;

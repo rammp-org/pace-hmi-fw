@@ -3,7 +3,7 @@
 #include "hmi_ui/fps_meter.hpp"
 
 #include "esp_timer.h"
-#include "format.hpp"
+#include "logger.hpp"
 
 namespace hmi::ui {
 
@@ -24,11 +24,11 @@ void FpsMeter::report_if_due() {
     const uint32_t max_us = render_us_max_.exchange(0);
     const float secs = static_cast<float>(now_us - last_report_us_) / 1e6f;
     last_report_us_ = now_us;
-    fmt::print("[FPS] {:.1f} fps | render avg {:.2f} ms | max {:.2f} ms\n",
-               static_cast<float>(frames) / secs,
-               frames ? (static_cast<float>(total_us) / 1000.0f) / static_cast<float>(frames)
-                      : 0.0f,
-               static_cast<float>(max_us) / 1000.0f);
+    const espp::Logger log({.tag = "fps", .level = espp::Logger::Verbosity::INFO});
+    log.info("[FPS] {:.1f} fps | render avg {:.2f} ms | max {:.2f} ms",
+             static_cast<float>(frames) / secs,
+             frames ? (static_cast<float>(total_us) / 1000.0f) / static_cast<float>(frames) : 0.0f,
+             static_cast<float>(max_us) / 1000.0f);
   }
 }
 
