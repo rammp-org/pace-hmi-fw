@@ -154,10 +154,10 @@ void vTaskNotifyGiveFromISR(TaskHandle_t task, BaseType_t *woken);
 uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks);
 QueueHandle_t xQueueCreateStatic(UBaseType_t length, UBaseType_t item, uint8_t *storage,
                                  StaticQueue_t *queue);
-BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t ticks);
-BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t ticks);
-BaseType_t xQueuePeek(QueueHandle_t q, void *item, TickType_t ticks);
-BaseType_t xQueueOverwrite(QueueHandle_t q, const void *item);
+BaseType_t xQueueSend(QueueHandle_t handle, const void *item, TickType_t ticks);
+BaseType_t xQueueReceive(QueueHandle_t handle, void *item, TickType_t ticks);
+BaseType_t xQueuePeek(QueueHandle_t handle, void *item, TickType_t ticks);
+BaseType_t xQueueOverwrite(QueueHandle_t handle, const void *item);
 
 // ---- the panel and the PPA
 typedef void *esp_lcd_panel_handle_t;

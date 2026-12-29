@@ -19,13 +19,14 @@ struct Notify {
 };
 Notify notify[16];
 Notify &notify_of(void *task) {
-  for (Notify &n : notify) {
-    if (n.handle == nullptr || n.handle == task) {
-      n.handle = task;
-      return n;
-    }
+  auto *n = std::find_if(std::begin(notify), std::end(notify), [task](const Notify &x) {
+    return x.handle == nullptr || x.handle == task;
+  });
+  if (n == std::end(notify)) {
+    std::abort();
   }
-  std::abort();
+  n->handle = task;
+  return *n;
 }
 struct Queue {
   UBaseType_t length, item, used, first;
@@ -194,7 +195,7 @@ BaseType_t xQueueSend(QueueHandle_t handle, const void *item, TickType_t ticks) 
   return pdTRUE;
 }
 BaseType_t xQueuePeek(QueueHandle_t handle, void *item, TickType_t ticks) {
-  auto *q = static_cast<Queue *>(handle);
+  const auto *q = static_cast<Queue *>(handle);
   const int64_t end = until(ticks);
   while (q->used == 0) {
     if (ticks == 0 || !sched::wait_on(q, end)) {

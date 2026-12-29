@@ -19,7 +19,7 @@ Stick &stick();
 
 void touch(int x, int y);
 void touch_release();
-void set_gpio(int pin, int level); ///< runs the pin's interrupt, as an edge does
+void set_gpio(int pin, int value); ///< runs the pin's interrupt, as an edge does
 int gpio(int pin);
 void press_side_button(bool down);
 

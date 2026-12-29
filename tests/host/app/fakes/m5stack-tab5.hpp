@@ -82,7 +82,7 @@ public:
   bool set_rtc_time(const std::tm &time);
   bool initialize_battery_monitoring() { return true; }
   void set_charging_enabled(bool) {}
-  BatteryStatus read_battery_status() { return get_battery_status(); }
+  BatteryStatus read_battery_status() const { return get_battery_status(); }
   BatteryStatus get_battery_status() const { return {7.9f, 120.0f, 948.0f, 71.0f, true, true}; }
   bool initialize_audio() { return true; }
   bool initialize_button(const button_callback_t &callback);

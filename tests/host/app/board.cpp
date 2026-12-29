@@ -1,5 +1,6 @@
 #include "board.hpp"
 
+#include <algorithm>
 #include <unistd.h>
 
 #include <array>
@@ -258,9 +259,7 @@ std::string storage_path(std::string_view name) {
 }
 bool storage_write(std::string_view name, std::string_view contents) {
   std::string flat(contents);
-  for (char &c : flat) {
-    c = c == '\n' ? '|' : c;
-  }
+  std::replace(flat.begin(), flat.end(), '\n', '|');
   trace::event("FILE", "{} {}", name, flat);
   std::ofstream out(storage_path(name), std::ios::binary);
   out << contents;
@@ -280,7 +279,7 @@ std::vector<LogLine> &log_lines() {
 }
 std::mutex log_mutex;
 
-void log_commit(std::string raw) {
+void log_commit(const std::string &raw) {
   LogLine line{LogLevel::Plain, {}};
   for (size_t i = 0; i < raw.size(); ++i) {
     if (raw[i] == '\x1b') {

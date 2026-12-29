@@ -111,8 +111,7 @@ jobs:
         path: "."
         target: ${{ env.IDF_TARGET }}
         command: >-
-          git config --global --add safe.directory '*'
-          && idf.py reconfigure
+          idf.py reconfigure
           && python3 tests/host/app/compare.py --jobs 4
 
   bench-build:
