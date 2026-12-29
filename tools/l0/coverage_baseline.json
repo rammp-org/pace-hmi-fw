@@ -24,6 +24,14 @@
     "components/hmi_format/src/topbar.cpp": {
       "lines": 100.0,
       "branches": 100.0
+    },
+    "components/hmi_models/src/grid.cpp": {
+      "lines": 100.0,
+      "branches": 88.89
+    },
+    "components/hmi_models/src/pin.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
     }
   }
 }
