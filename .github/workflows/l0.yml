@@ -70,6 +70,7 @@ jobs:
         ! grep -Eq '^CONFIG_HMI_BENCH_STICK_INJECT=y' sdkconfig.defaults
 
   host-tests:
+    # L1-STK first, plain: its coverage build has no sanitizers (COVERAGE_PLAIN, common.mk).
     # tests/run.py --coverage runs the same cases as a plain run, with gcov on; then the
     # coverage ratchet. The tests need headers the component manager fetches in a reconfigure.
     runs-on: ubuntu-latest
@@ -89,6 +90,7 @@ jobs:
           idf.py reconfigure
           && pip install --quiet pyyaml
           && python3 tests/run.py selftest
+          && python3 tests/run.py run L1-STK --seed 1
           && python3 tests/run.py run --all --seed 1 -j 2 --coverage
           && python3 tools/l0/coverage_gate.py check
 

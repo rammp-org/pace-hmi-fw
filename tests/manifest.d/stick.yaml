@@ -1,0 +1,17 @@
+# L1 host app for components/stick (cases STK-xxx in components/stick/test/test_stick.cpp): the
+# release's stick code, copied verbatim, beside the component on the same inputs.
+# spec-deviation(TS-UNIT-01): host-native g++, not the IDF linux target (owner, 2026-10-06).
+# safety: true -- it makes the drive command.
+- id: L1-STK
+  title: stick pipeline and button edges, bit for bit the release's, and their requirements
+  level: L1
+  path: components/stick/test
+  requirements: [REQ-STK-01, REQ-STK-02, REQ-STK-03, REQ-STK-04, REQ-STK-05, REQ-STK-06,
+                 REQ-STK-07, REQ-STK-08, REQ-STK-09]
+  resources: [host]
+  timeout_s: 300
+  expected_s: 60
+  repeat: 1
+  pass_threshold: 1
+  safety: true
+  artifact: test
