@@ -68,9 +68,11 @@
 #include "hmi_ui/colours.hpp"
 #include "hmi_ui/diagnostics_view.hpp"
 #include "hmi_ui/display_flip.hpp"
+#include "hmi_ui/drive_band_view.hpp"
 #include "hmi_ui/estop_cause.hpp"
 #include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/hold_gesture.hpp"
+#include "hmi_ui/joystick_view.hpp"
 #include "hmi_ui/link_state.hpp"
 #include "hmi_ui/lock_view.hpp"
 #include "hmi_ui/motor_rows.hpp"
@@ -121,11 +123,9 @@ static constexpr bool kFpsInstrument = false;
 static constexpr bool kFpsStress = false;
 static constinit hmi::ui::FpsMeter fps_meter;
 
-// Subjects (observer pattern) feeding the Settings-screen axis bars; static
-// lifetime because the bound observers keep pointers to them
-static lv_subject_t adc_x_subject;
-static lv_subject_t adc_y_subject;
-static lv_subject_t adc_twist_subject;
+// The Joystick screen's readouts: the axis bars and the button's count.
+static constinit hmi::ui::JoystickView joystick_view;
+
 // The MIB's state, as reported over RTPS. The joystick is a slave here: this holds
 // whatever the MIB last said, and every DriveBand on every screen follows it. One
 // subject, because MibSystemState answers both of a panel's labels - where the message
@@ -143,10 +143,6 @@ static char drive_text_prev_buf[rammp::kMcbTextLen];
 static char state_text_buf[rammp::kMcbTextLen];
 static char state_text_prev_buf[rammp::kMcbTextLen];
 
-// The big speed number on the Drive screen, which the MCB owns. Carried as tenths so the
-// wire stays integer; the label formats it as N.N.
-static lv_subject_t speed_tenths_subject;
-
 // Joystick button, mirrored out of the LVGL world so the ADC task can publish
 // it alongside the stick position without taking the LVGL lock.
 static std::atomic<bool> joy_button_pressed{false};
@@ -155,10 +151,14 @@ static std::atomic<bool> joy_button_pressed{false};
 // is a question about what the person wants the stick to mean - and reports it
 // to the MCB with every joystick sample. Mirrored into an atomic for the same
 // reason as the button: the ADC task must not take the LVGL lock to read it.
-static lv_subject_t drive_profile_subject;
 static std::atomic<rammp::DriveProfile> drive_profile_published{rammp::DriveProfile::NORMAL};
 // Sends the current drive request + profile; defined with the drive gestures.
 static void drive_publish();
+// The Drive screen's speed and profile buttons (hmi_ui/drive_band_view.hpp).
+static constinit hmi::ui::DriveBandView drive_band({
+    .store_profile = [](rammp::DriveProfile profile) { drive_profile_published.store(profile); },
+    .profile_clicked = drive_publish,
+});
 
 // Link health behind those two, polled from rtps_comms (RtpsLinkState). Drives
 // the TopBar's RTPS indicator, and greys the status labels when it is not
@@ -178,11 +178,6 @@ using hmi::ui::EStopCause;
 static EStopCause estop_cause() {
   return static_cast<EStopCause>(lv_subject_get_int(&estop_subject));
 }
-
-// GPIO48 test button: press count (bound to the ButtonCounter label) and
-// current pressed state (drives the ButtonPanel background via an observer)
-static lv_subject_t button_count_subject;
-static lv_subject_t button_pressed_subject;
 
 // Lock state. Declared up here with the other subjects because the unlock
 // gesture and the nav layer both read it; the rest of the lock/unlock machinery
@@ -323,21 +318,6 @@ static void fps_toggle() {
   }
 }
 
-// Observer for the button counter's colour. There's no built-in binding for a
-// style property, so the widget work happens here; the observer is bound to the
-// object, so it dies with it.
-static void gpio48_panel_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  // "not pressed" is the *current theme's* text colour, not a hardcoded white —
-  // SquareLine registered this property as themeable, so reading the theme keeps
-  // the count correct after a dark/day switch.
-  lv_obj_set_style_text_color(label,
-                              lv_subject_get_int(subject)
-                                  ? lv_palette_main(LV_PALETTE_BLUE)
-                                  : lv_color_hex(ui_get_theme_value(_ui_theme_color_text)),
-                              LV_PART_MAIN);
-}
-
 /////////////////////////////////////////////////////////////////////////////
 // The status band and the RTPS label (components/hmi_ui)
 /////////////////////////////////////////////////////////////////////////////
@@ -458,69 +438,6 @@ static constexpr uint32_t kRtpsPollMs = 250;
 /////////////////////////////////////////////////////////////////////////////
 // DriveScreen: speed readout and the error banner
 /////////////////////////////////////////////////////////////////////////////
-
-/////////////////////////////////////////////////////////////////////////////
-// DriveScreen: drive-mode selection
-//
-// Three plain LVGL buttons, so they are already touch-clickable; all this adds
-// is what a tap means and which one looks selected. Deliberately touch-only:
-// the joystick is busy driving on this screen, and stealing left/right for menu
-// navigation is exactly the class of bug that made pulling back exit the
-// screen.
-/////////////////////////////////////////////////////////////////////////////
-
-// Paired with the button that selects it, so one callback serves all three.
-static rammp::DriveProfile kProfileHigh = rammp::DriveProfile::HIGH;
-static rammp::DriveProfile kProfileNormal = rammp::DriveProfile::NORMAL;
-static rammp::DriveProfile kProfileLow = rammp::DriveProfile::LOW;
-
-static void drive_profile_click_cb(lv_event_t *e) {
-  const auto *mode = static_cast<const rammp::DriveProfile *>(lv_event_get_user_data(e));
-  // Ask, do not assume: drive_profile_subject is what the MIB reports, and it is fed
-  // from MibStatus.active_profile. Setting it here would highlight a button the chair
-  // may refuse, which is the one thing these three must not do.
-  drive_profile_published.store(*mode);
-  drive_publish();
-}
-
-// Highlights the button whose mode the MIB reports: CHECKED, which the design
-// draws as the negative of the resting button (spec: Button states), themed
-// both ways. All three are drawn at rest, so nothing is lit until the MIB says.
-static void drive_mode_button_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  lv_obj_t *button = lv_observer_get_target_obj(observer);
-  const auto mine = *static_cast<const rammp::DriveProfile *>(lv_observer_get_user_data(observer));
-  const bool selected = static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)) == mine;
-  lv_obj_set_state(button, LV_STATE_CHECKED, selected);
-}
-
-static void bind_drive_profile_button(lv_obj_t *button, rammp::DriveProfile *mode) {
-  if (button == nullptr) {
-    return;
-  }
-  lv_obj_add_event_cb(button, drive_profile_click_cb, LV_EVENT_CLICKED, mode);
-  // The label takes the inverted colour with the button (pressed and checked).
-  mirror_states(button);
-  lv_subject_add_observer_obj(&drive_profile_subject, drive_mode_button_observer, button, mode);
-}
-
-// Mirrors what the MIB reports out to the ADC task, which cannot take the LVGL lock,
-// so the next DriveCommand carries the profile the chair actually took. It does not
-// publish: the subject is fed from MibStatus now, and republishing on every sample
-// would put a DriveCommand on the wire twice a second.
-static void drive_mode_publish_observer(lv_observer_t *, lv_subject_t *subject) {
-  drive_profile_published.store(static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)));
-}
-
-static_assert(hmi::format::MPH_PER_MPS == rammp::kMphPerMps &&
-                  hmi::format::SPEED_MAX_TENTHS == rammp::kSpeedMaxTenths,
-              "hmi_format's speed constants must match the shared spec's");
-
-// The speed reaches the subject as tenths; the label wants "N.N".
-static void speed_label_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  char text[16];
-  hmi::format::speed_text(lv_subject_get_int(subject), text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
-}
 
 // Runs on the LVGL task, so the subject writes are already covered by the lock
 // lv_task_handler() is called under. Staleness has to be polled - nothing
@@ -752,7 +669,7 @@ static void stick_button_edge(bool active) {
 
   // the panel follows every edge, so contact bounce can't strand it blue: the
   // last edge always wins
-  lv_subject_set_int(&button_pressed_subject, active);
+  lv_subject_set_int(joystick_view.pressed(), active);
   // undebounced on purpose: the MCB wants the raw line state, and this is the
   // same every-edge signal the panel follows
   joy_button_pressed.store(active);
@@ -774,7 +691,7 @@ static void stick_button_edge(bool active) {
   static int64_t last_press_us = 0;
   if (active && (now - last_press_us) > 30000) {
     last_press_us = now;
-    lv_subject_set_int(&button_count_subject, lv_subject_get_int(&button_count_subject) + 1);
+    lv_subject_set_int(joystick_view.count(), lv_subject_get_int(joystick_view.count()) + 1);
   }
 }
 
@@ -1066,9 +983,9 @@ static constinit SeatControlView seat_control({
     .screen_loaded = screen_loaded_cb,
     .seat_ready = seat_ready,
     .refuse = refusal_feedback,
-    .x = &adc_x_subject,
-    .y = &adc_y_subject,
-    .twist = &adc_twist_subject,
+    .x = joystick_view.x(),
+    .y = joystick_view.y(),
+    .twist = joystick_view.twist(),
 });
 
 // The MIB decides whether the chair drives: the joystick asks with a DriveCommand and
@@ -2306,18 +2223,7 @@ extern "C" void app_main(void) {
   }
   brightness_view.start_save_timer(kBrightnessSaveDelayMs);
 
-  // Bind the Settings-screen axis bars to the ADC subjects (observer pattern).
-  // Bars show the calibrated joystick position as a percentage: -100..+100,
-  // centered at 0; RTPS carries the same values as -1..+1 (see the ADC task).
-  lv_subject_init_int(&adc_x_subject, 0);
-  lv_subject_init_int(&adc_y_subject, 0);
-  lv_subject_init_int(&adc_twist_subject, 0);
-  lv_bar_set_range(ui_XAxisBar, -100, 100);
-  lv_bar_set_range(ui_YAxisBar, -100, 100);
-  lv_bar_set_range(ui_TwistBar, -100, 100);
-  lv_bar_bind_value(ui_XAxisBar, &adc_x_subject);
-  lv_bar_bind_value(ui_YAxisBar, &adc_y_subject);
-  lv_bar_bind_value(ui_TwistBar, &adc_twist_subject);
+  joystick_view.init_bars();
 
   // MCB status labels. The joystick is a slave: until the MCB says otherwise
   // the chair is not accepting drive commands, so INACTIVE/OK is the honest
@@ -2343,7 +2249,7 @@ extern "C" void app_main(void) {
                          sizeof(drive_text_buf), "");
   lv_subject_init_string(&state_text_subject, state_text_buf, state_text_prev_buf,
                          sizeof(state_text_buf), "");
-  lv_subject_init_int(&speed_tenths_subject, 0);
+  drive_band.init_speed();
   refusal_view.init_texts();
   // Every screen ui_init built, in the screen order of the header list above.
   // The ones built on demand bind their own chrome (OnDemandScreens, SeatControlView), and
@@ -2379,12 +2285,7 @@ extern "C" void app_main(void) {
   // screen and the stick only drives from Drive (stick_drives).
   topbar_view.start_clock();
   battery_view.start_poll();
-  lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, ui_SpeedValue, nullptr);
-  lv_subject_init_int(&drive_profile_subject, static_cast<int32_t>(rammp::DriveProfile::NORMAL));
-  bind_drive_profile_button(ui_ModeManual, &kProfileHigh);
-  bind_drive_profile_button(ui_ModeAssist, &kProfileNormal);
-  bind_drive_profile_button(ui_ModeAuto, &kProfileLow);
-  lv_subject_add_observer(&drive_profile_subject, drive_mode_publish_observer, nullptr);
+  drive_band.bind();
   // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
   // taking any observer already on it with it, and bind_mcb_lost_panel below watches
   // this one so the drive screen can show a refused exit.
@@ -2425,14 +2326,7 @@ extern "C" void app_main(void) {
                           play_click();
                         }});
 
-  // GPIO48 test button. The count has a built-in binding; the tint the press
-  // used to show went with the panel behind it, so the observer paints the
-  // count's own text colour instead (torn down with the object).
-  lv_subject_init_int(&button_count_subject, 0);
-  lv_subject_init_int(&button_pressed_subject, 0);
-  lv_label_bind_text(ui_ButtonCounter, &button_count_subject, "%d");
-  lv_subject_add_observer_obj(&button_pressed_subject, gpio48_panel_observer, ui_ButtonCounter,
-                              nullptr);
+  joystick_view.init_button();
 
   // GPIO48, pulled up and shorted to ground on press (board-wide convention),
   // so active LOW. Constructed after the subjects are initialized, because the
@@ -3085,9 +2979,9 @@ extern "C" void app_main(void) {
         // one cycle later.
         std::unique_lock<std::recursive_mutex> lock(lvgl_mutex, std::try_to_lock);
         if (lock.owns_lock()) {
-          lv_subject_set_int(&adc_x_subject, static_cast<int32_t>(stick_x * 100.0f));
-          lv_subject_set_int(&adc_y_subject, static_cast<int32_t>(stick_y * 100.0f));
-          lv_subject_set_int(&adc_twist_subject, static_cast<int32_t>(stick.z() * 100.0f));
+          lv_subject_set_int(joystick_view.x(), static_cast<int32_t>(stick_x * 100.0f));
+          lv_subject_set_int(joystick_view.y(), static_cast<int32_t>(stick_y * 100.0f));
+          lv_subject_set_int(joystick_view.twist(), static_cast<int32_t>(stick.z() * 100.0f));
         }
       }
 
@@ -3211,10 +3105,10 @@ extern "C" void app_main(void) {
     lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
     // What the MIB is actually driving with: the three profile buttons highlight from
     // this, so they follow the chair even when something else changed it.
-    lv_subject_set_int(&drive_profile_subject, static_cast<int32_t>(status.active_profile));
+    drive_band.set_profile(status.active_profile);
     // m/s on the wire, mph on the dial: the shared spec carries the real
     // quantity and the unit on the label is ours to pick.
-    lv_subject_set_int(&speed_tenths_subject, hmi::format::speed_display_tenths(status.speed));
+    drive_band.set_speed_tenths(hmi::format::speed_display_tenths(status.speed));
     // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
     // stays empty: the MIB sends one wording, and the state label is where it belongs.
     lv_subject_copy_string(&state_text_subject, status.status_text.c_str());

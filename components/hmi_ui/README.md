@@ -18,6 +18,8 @@ and are tested on the host.
 | `hmi_ui/diagnostics_view.hpp` | `DiagnosticsView`: the MIB's live readings, and marking them stale |
 | `hmi_ui/hold_gesture.hpp` | `HoldGesture`, `HoldEngine`: hold an input until it fills, and something happens |
 | `hmi_ui/lock_view.hpp` | `LockView`: the padlock and the ring round it |
+| `hmi_ui/drive_band_view.hpp` | `DriveBandView`: the Drive screen's speed and drive-profile buttons |
+| `hmi_ui/joystick_view.hpp` | `JoystickView`: the Joystick screen's axis bars and button count |
 | `hmi_ui/refusal_view.hpp` | `RefusalView`: the banners that say why driving or the seat is not permitted |
 | `hmi_ui/estop_cause.hpp` | `EStopCause`: what the e-stop subject holds |
 | `hmi_ui/bench_pin_view.hpp` | `BenchPinView`: the PIN screen in front of the bench tools. The entry is `PinModel` in `hmi_models` |
