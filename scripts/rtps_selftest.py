@@ -42,7 +42,7 @@ import rammp_rtps as spec  # noqa: E402  (path setup must run first)
 import rtps_host  # noqa: E402
 import rtps_mcb_sim  # noqa: E402
 
-SELFTEST_SPEC_PATH = os.path.join(os.path.dirname(spec.HEADER_PATH), "selftest_spec.h")
+SELFTEST_SPEC_PATH = spec.find_header(os.path.join("main", "selftest_spec.h"))
 # X(ID, "name", "unit", lo, hi, need, "what it proves")
 _ROW_RE = re.compile(
     r'^\s*X\(\s*([A-Z0-9_]+)\s*,\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*,'

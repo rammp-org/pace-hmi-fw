@@ -54,6 +54,10 @@ jobs:
     - name: UI contract (SquareLine export vs what main.cpp assumes)
       run: python3 scripts/ui_contract.py
 
+    # It reads main/selftest_spec.h from the PC, where no build notices that a file moved.
+    - name: The self test script finds its table
+      run: cd scripts && python3 -c "import rtps_selftest; assert rtps_selftest.load_spec()"
+
     - name: Test manifest and requirement IDs (TS-DEF-02, TS-COV-01)
       run: |
         python3 tests/run.py selftest --matrix

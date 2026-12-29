@@ -5,7 +5,17 @@ the screens come from, how the burger menu is built and wired, how touch and the
 move around it, and how the chair's state reaches the screen. It is written for someone who
 knows the spec and wants to know where each part of it lives in the code.
 
-Everything below lives in `main/main.cpp` unless a file is named.
+Where the code is:
+
+| Part | Where |
+| --- | --- |
+| The screens' views, one class each: menu, seat, settings, banners, holds | `components/hmi_ui` ([its README](../components/hmi_ui/README.md) lists them) |
+| What the views decide, with no LVGL in it | `components/hmi_models`, `components/hmi_format` |
+| When the HMI asks to drive or to stop, and what it says when refused | `components/drive_session` |
+| From the stick's voltages to a position, a key and what the MIB is sent | `components/stick` |
+| What joins them: the subjects, each view's `Config`, the RTPS handlers, the start-up order | `main/main.cpp` |
+
+Below, a function with no file named is in `main/main.cpp`.
 
 ## 1. From the spec to pixels
 
@@ -19,7 +29,7 @@ flowchart LR
   build -->|writes| spj["pace-hmi-ui.spj<br/>SquareLine project"]
   spj -->|SquareLine CLI export| cfiles["ui_c_files/<br/>generated C"]
   cfiles -->|import_ui.ps1| ui["components/ui/<br/>(this repo, never edited)"]
-  ui -->|ui_* widgets, bound by name| fw["main/main.cpp<br/>behaviour"]
+  ui -->|ui_* widgets, bound by name| fw["components/hmi_ui<br/>and main/<br/>behaviour"]
 ```
 
 - **`tools/build_ui.py`** is the design. Every screen, component, size, font and colour is a
@@ -28,17 +38,17 @@ flowchart LR
   and, with `--export-to ../ui_c_files`, exports the C.
 - **`import_ui.ps1`** (this repo) mirrors that export into `components/ui/`, converts the
   images the software renderer cannot draw, and runs **`scripts/ui_contract.py`**, which
-  checks that every widget `main.cpp` reaches for still exists with the parent and text it
+  checks that every widget the firmware reaches for still exists with the parent and text it
   expects. A menu row that moved, or a widget that was renamed, fails the import instead of
   silently binding to the wrong thing.
 - **`components/ui/`** is generated. Editing it by hand is lost on the next import.
-- **`main.cpp`** gives the widgets their behaviour. It finds them by name: a screen widget
+- **`components/hmi_ui`** and **`main/`** give the widgets their behaviour. They find them by name: a screen widget
   is a global `ui_<Name>` (`ui_SeatBackButton`), a widget inside a component is reached with
   `ui_comp_get_child(instance, UI_COMP_<COMPONENT>_<CHILD>)`.
 
 The design is decoupled from the code in one direction only: `build_ui.py` can move, resize
 and restyle anything freely, but renaming or removing a widget the firmware binds to needs
-a matching change in `main.cpp` and in `ui_contract.py`.
+a matching change in the firmware and in `ui_contract.py`.
 
 ## 2. What is on the panel
 
@@ -58,7 +68,7 @@ ErrorBanner, MenuKey and MenuOverlay, are the *chrome*.
 | screen | spec | reached from |
 | --- | --- | --- |
 | LockedScreen | 01 | boot; Drive row while locked; DRIVE in the band |
-| DriveScreen | 02 | holding the stick button on Locked, once the MIB grants it |
+| DriveScreen | 02 | a hold on Locked (the stick forward, or its button), once the MIB grants it |
 | SeatScreen | 04, 04b | menu: Seat Functions |
 | BenchGateScreen | - | menu: Bench (the PIN, then DEBUG ACTUATORS) |
 | DiagnosticsScreen | - | menu: Diagnostics |
@@ -69,7 +79,7 @@ ErrorBanner, MenuKey and MenuOverlay, are the *chrome*.
 | SettingsScreen | - | menu: UI Settings; after the PIN, DEBUG ACTUATORS |
 
 SettingsScreen, SkunkWorksScreen and DiagnosticsScreen are built when first opened and
-destroyed on the way out ("Screens built on demand" in `main.cpp`): their rows are
+destroyed on the way out (`OnDemandScreens`): their rows are
 generated at runtime, and keeping them all resident ran internal RAM out.
 
 ## 3. The burger menu
@@ -82,16 +92,16 @@ holding a `RowGround<n>` with a `RowLabel<n>` and a chevron.
 
 LVGL screens are separate object trees, so a widget cannot appear on two of them. Every
 screen therefore has its own instance of all the chrome, `MenuOverlay1` ... `MenuOverlay12`,
-each with its own nine rows. The firmware treats them as one menu:
+each with its own nine rows. The firmware treats them as one menu, `NavView`:
 
-- **`kChrome`** (in `app_main`) lists every screen's TopBar, DriveBand, MenuKey and
+- **`kChrome`** (in `bind_screens`) lists every screen's TopBar, DriveBand, MenuKey and
   MenuOverlay.
-- **`nav_attach_chrome`** wires one screen's set: the key's click and key events, and for
+- **`NavView::attach_chrome`** wires one screen's set: the key's click and key events, and for
   each of the nine rows the click, the stick's arrows, the cursor and pressed looks, and,
   on Drive and Seat Functions, the observers that grey the row while the MCB could not act
   on it.
-- **`nav_chrome[]`** remembers which key and overlay belong to which screen, so "the menu of
-  the screen that is up" is one lookup (`nav_chrome_of`).
+- **`NavView`** remembers which key and overlay belong to which screen, so "the menu of
+  the screen that is up" is one lookup (`NavView::chrome_of`).
 
 ### Rows are positions, destinations are names
 
@@ -99,23 +109,23 @@ The menu's order is the order of `rows` in `build_menuoverlay`. The firmware mir
 one enum:
 
 ```cpp
-enum NavDest {
-  NAV_DRIVE,    // "Drive"
-  NAV_SEAT,     // "Seat Functions"
-  NAV_BENCH,    // "Bench", behind the PIN gate
+enum class NavDest : uint8_t {
+  DRIVE, // "Drive"
+  SEAT,  // "Seat Functions"
+  BENCH, // "Bench", behind the PIN gate
   ...
 };
 ```
 
-A row's index is its `NavDest`: `nav_row_cb` receives the index and `nav_go` switches on it.
+A row's index is its `NavDest`: `NavView::row_cb` receives the index and `NavView::go` switches on it.
 `scripts/ui_contract.py` checks that `RowLabel<n>` still reads what the enum expects, so a
 reordered export cannot open the wrong screen.
 
 **To add, remove or reorder a row**, change all of these together:
 
 1. `rows` in `build_menuoverlay` (pace-hmi-gui), then export and import.
-2. `NavDest` and `kNavRowIds` in `main.cpp` (a new row also needs `UI_COMP_MENUOVERLAY_ROW<n>`).
-3. The `case` in `nav_go`, and its line in `nav_go`'s `dest_screens` table.
+2. `NavDest` in `nav_view.hpp` and `ROW_IDS` in `nav_view.cpp` (a new row also needs `UI_COMP_MENUOVERLAY_ROW<n>`).
+3. The `case` in `NavView::go`, and its line in that function's `dest_screens` table.
 4. `cui_RowLabel<n>` in `scripts/ui_contract.py`, and `MENU_ROWS` in `scripts/hmi_ui.py`.
 
 ### What happens on a pick
@@ -125,16 +135,16 @@ sequenceDiagram
   participant U as User
   participant K as MenuKey
   participant M as MenuOverlay
-  participant N as nav_go
+  participant N as NavView::go
   participant S as next screen
   U->>K: tap, or stick button with the key focused
-  K->>M: nav_open_menu: show, fill menu_group, focus row 1
+  K->>M: open_menu: show, fill the menu's group, focus row 1
   U->>M: tap a row, or stick button on it
-  M->>M: row goes negative for 300 ms (kRowPressMs)
-  M->>N: nav_press_done_cb
+  M->>M: row goes negative for 300 ms (ROW_PRESS_MS)
+  M->>N: press_done_cb
   N->>S: _ui_screen_change
-  S->>S: SCREEN_LOADED -> nav_arrive -> nav_enter_screen
-  S->>S: nav_drop_menu replays the press and hides its overlay
+  S->>S: SCREEN_LOADED -> arrive -> nav_enter_screen
+  S->>S: drop_menu replays the press and hides its overlay
 ```
 
 - A greyed row (Drive or Seat Functions while the MCB cannot act) refuses on the spot: the
@@ -156,20 +166,20 @@ There are three inputs, and all of them end up as LVGL events on widgets.
 ### Focus groups
 
 The stick moves a *cursor*: LVGL's focus within a **group**. Each screen has its own group
-of the widgets the stick may visit, and `nav_use_group` hands the stick that group, always
+of the widgets the stick may visit, and `NavView::use_group` hands the stick that group, always
 with the screen's burger key appended last, so "down past the bottom" reaches the key.
 
-| group | screen |
+| whose group | screen |
 | --- | --- |
-| `menu_group` | the open menu: nine rows, then the key (wraps) |
-| `seat_group`, `seat_adjust_group` | Seat: the function buttons; the adjustment page |
-| `rd_group` | BenchGate: the PIN pad |
-| `setting_group`, `actions_group`, `diag_group` | UI Settings, Skunk Works, Diagnostics |
-| `LogView::group()` (`components/hmi_ui`) | Log |
+| `NavView`: the menu's own | the open menu: nine rows, then the key (wraps) |
+| `SeatView`: one for each page | Seat: the function buttons; the adjustment page |
+| `BenchPinView` | BenchGate: the PIN pad |
+| `SettingsView`, `ActionsView`, `DiagnosticsView` | UI Settings, Skunk Works, Diagnostics |
+| `LogView` | Log |
 | `main_group`, `networks_group`, `password_group` (`main/internet_ui.cpp`) | Internet Settings: the main page, the network list, the keyboard |
-| `joystick_group` | everything else: Locked, Drive, Joystick |
+| `NavView::shared_group()` | everything else: Locked, Drive, Joystick |
 
-`nav_arrive` runs whenever a screen comes up (SCREEN_LOADED, or by hand when a row picks
+`NavView::arrive` runs whenever a screen comes up (SCREEN_LOADED, or by hand when a row picks
 the screen already showing): it closes the menu, picks the screen's group and puts the
 cursor on the first item. A backstop timer re-enters the screen if the stick is ever left
 with nothing focused, and logs `nav: the stick had nothing focused` when it does.
@@ -190,16 +200,16 @@ cover every screen:
 The spec's rule is that selection is the *negative* of the resting look, never a colour.
 `negative()` in `build_ui.py` gives a widget inverted colours for PRESSED and CHECKED (and
 FOCUSED on menu rows). LVGL does not pass a state to a widget's children, so the firmware
-mirrors it down to the label (`nav_mirror_states`). Buttons show the cursor as a ring
-around them (`nav_focus_ring`).
+mirrors it down to the label (`mirror_states`). Buttons show the cursor as a ring
+around them (`NavView::focus_ring`).
 
 ### Holds
 
-Three things need a hold rather than a press, driven by `HoldGesture` and `hold_poll`:
+Three things need a hold rather than a press, driven by `HoldGesture` and `HoldEngine`:
 
 | gesture | input | screen | does |
 | --- | --- | --- | --- |
-| `unlock_gesture` | stick button | Locked | asks the MIB to drive (the ring fills, then spins) |
+| `unlock_stick_gesture`, `unlock_button_gesture` | the stick held forward, or the stick button: the UI Settings row "Start driving" picks one | Locked | asks the MIB to drive (the ring fills, then spins) |
 | `drive_exit_gesture` | stick button | Drive | asks the MIB to stop |
 | `calibrate_gesture` | stick button, or a finger on CALIBRATE | Joystick | starts or cancels calibration |
 
@@ -218,7 +228,7 @@ flowchart LR
   rtps --> subj["subjects:<br/>mib_state, rtps_link, drive_profile,<br/>seat_axis_value, error_text, ..."]
   subj --> obs["observers"]
   obs --> w["labels, bands, banners,<br/>greyed rows, mode buttons"]
-  w -- "taps, holds" --> ask["drive_ask, seat_request,<br/>drive_publish"]
+  w -- "taps, holds" --> ask["DriveSession, seat_request"]
   ask -- "DriveCommand, SeatCommand" --> mib
 ```
 
@@ -228,13 +238,13 @@ flowchart LR
 - **`DriveSession::tick`** (`components/drive_session`) keeps the screens honest: the Drive
   screen is up exactly while the MIB says ENABLED. Driving stopping by itself brings back Locked
   with the reason.
-- **Banners**: every warning goes through `banner_show`, which also plays the refusal
+- **Banners**: every warning goes through `RefusalView`, which also plays the refusal
   sound when one appears on the screen in front.
 
 ## 6. Settings, sounds and the rest
 
 - **UI Settings** rows come from `components/settings/include/settings_spec.h`, one line each; the firmware builds
-  a `SettingRow` per line and saves every value to `/storage/settings.txt`. Adding a
+  a `SettingRow` per line (`SettingsView`) and saves every value to `/storage/settings.txt`. Adding a
   setting is a table line, its names in `kSettingParamNames`, its subject in
   `kSettingParamValue`, and a `case` in `setting_store_observer` if it needs applying.
 - **Skunk Works** tiles come from `main/actions_spec.h`, one line each.
