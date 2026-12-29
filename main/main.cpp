@@ -16,7 +16,6 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
-#include <numeric>
 #include <optional>
 #include <stdlib.h>
 #include <sys/time.h>
@@ -66,11 +65,15 @@
 #include "hmi_ui/brightness_view.hpp"
 #include "hmi_ui/button_grid.hpp"
 #include "hmi_ui/colours.hpp"
+#include "hmi_ui/display_flip.hpp"
+#include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/link_state.hpp"
+#include "hmi_ui/overdraw.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
 #include "hmi_ui/shared_subjects.hpp"
 #include "hmi_ui/status_band_view.hpp"
 #include "hmi_ui/topbar_view.hpp"
+#include "hmi_ui/widget_tree.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
@@ -81,8 +84,6 @@
 #include "settings.hpp"
 #include "storage.hpp"
 
-#include "driver/ppa.h"
-#include "esp_cache.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_system.h"
@@ -90,37 +91,22 @@
 
 using namespace std::chrono_literals;
 
+using hmi::ui::clear_click_focusable_recursive;
+using hmi::ui::keep_overlay_fill;
+using hmi::ui::mirror_states;
+using hmi::ui::set_focused_recursive;
+using hmi::ui::strip_screen_overdraw;
+
 static std::recursive_mutex lvgl_mutex;
 
-// ---------------------------------------------------------------------------
 // Frame-rate instrumentation: a bench switch, off in every build that ships.
-//
-// Reports over serial rather than the LVGL perf overlay, so throughput can be
-// measured without eyes on the panel. RENDER_START/RENDER_READY fire only when
-// LVGL actually rasterizes, so these numbers are real frame cost -- REFR_*
-// would tick even on an idle screen and read as a meaningless "infinite fps".
 //
 // kFpsStress forces a full-screen invalidation every LVGL cycle. Without it a
 // static SquareLine screen invalidates nothing and renders nothing, which
 // measures the redraw path not at all. With it we get sustained worst case.
-// ---------------------------------------------------------------------------
 static constexpr bool kFpsInstrument = false;
 static constexpr bool kFpsStress = false;
-static std::atomic<uint32_t> fps_frames{0};
-static std::atomic<uint64_t> fps_render_us_total{0};
-static std::atomic<uint32_t> fps_render_us_max{0};
-static int64_t fps_render_start_us = 0;
-
-static void fps_render_start_cb(lv_event_t *) { fps_render_start_us = esp_timer_get_time(); }
-
-static void fps_render_ready_cb(lv_event_t *) {
-  const uint32_t us = static_cast<uint32_t>(esp_timer_get_time() - fps_render_start_us);
-  fps_frames.fetch_add(1, std::memory_order_relaxed);
-  fps_render_us_total.fetch_add(us, std::memory_order_relaxed);
-  uint32_t prev = fps_render_us_max.load(std::memory_order_relaxed);
-  while (us > prev && !fps_render_us_max.compare_exchange_weak(prev, us)) {
-  }
-}
+static constinit hmi::ui::FpsMeter fps_meter;
 
 // Subjects (observer pattern) feeding the Settings-screen axis bars; static
 // lifetime because the bound observers keep pointers to them
@@ -229,18 +215,6 @@ static std::atomic<uint32_t> joy_flick{0};
 // An indev can own exactly one group, so the joystick's group follows the
 // active screen. The swap happens on LV_EVENT_SCREEN_LOADED, so it covers
 // every route between the screens.
-// "This object covers what is behind it" -- see strip_redundant_backgrounds.
-// LVGL leaves the USER flags for exactly this; nothing in the export uses them.
-// LVGL 9.6 deprecates lv_obj_set_flag/has_flag but has no setter for USER flags yet:
-// both still work, and with LV_USE_LOG off their deprecation notice compiles away.
-static constexpr lv_obj_flag_t kOverlayFlag = LV_OBJ_FLAG_USER_1;
-
-// Kept out of the overdraw pass, and kept opaque whatever the theme says.
-static void keep_overlay_fill(lv_obj_t *obj) {
-  lv_obj_set_flag(obj, kOverlayFlag, true);
-  lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
-}
-
 static lv_indev_t *joystick_indev = nullptr;
 static lv_group_t *joystick_group = nullptr;
 static lv_group_t *menu_group = nullptr;         // the menu overlay's rows
@@ -335,7 +309,6 @@ static SeatStick seat_control_target = SeatStick::SEAT;
 // the joystick"); declared here for the screens and gestures above it.
 static void nav_use_group(lv_group_t *g, const lv_obj_t *screen);
 static void nav_arrive(const lv_obj_t *screen);
-static void nav_mirror_states(lv_obj_t *obj);
 // Open the menu on the next screen to load: the burger key on Drive asks the
 // MIB to stop first, and the menu follows once it has, over the Locked screen.
 static bool nav_menu_on_arrival = false;
@@ -514,7 +487,7 @@ static void bind_drive_profile_button(lv_obj_t *button, rammp::DriveProfile *mod
   }
   lv_obj_add_event_cb(button, drive_profile_click_cb, LV_EVENT_CLICKED, mode);
   // The label takes the inverted colour with the button (pressed and checked).
-  nav_mirror_states(button);
+  mirror_states(button);
   lv_subject_add_observer_obj(&drive_profile_subject, drive_mode_button_observer, button, mode);
 }
 
@@ -2256,7 +2229,7 @@ static constexpr int32_t kActuatorRejectNone = -1;
 static constexpr uint32_t kActuatorRejectFlashMs = 900;
 static uint8_t actuator_reject_id(int32_t packed) { return static_cast<uint8_t>(packed & 0xFF); }
 
-static void set_display_flipped(bool on); // screen flip, beside direct_flush_cb
+static void set_display_flipped(bool on);
 
 // Applies and saves one of the UI Settings rows that has no observer of its
 // own (brightness and theme do). user_data is its SETTINGS_PARAM_*.
@@ -2553,40 +2526,6 @@ static void setting_step_click_cb(lv_event_t *e) {
 // A tap on the row itself: focus, nothing else.
 static void setting_row_click_cb(lv_event_t *e) {
   setting_focus(static_cast<const SettingRow *>(lv_event_get_user_data(e))->index);
-}
-
-// LVGL's click-focus (indev_click_focus in lv_indev.c) remembers the last
-// CLICK_FOCUSABLE object a pointer pressed and DEFOCUSES it when the next one
-// is pressed. Every lv_obj carries that flag by default, so the step buttons
-// took part in it despite being in no group: tapping - and then + sent
-// LV_EVENT_DEFOCUSED to -, and lv_obj_event strips LV_STATE_FOCUSED on that
-// event, so a button inside a still-focused row dropped out of the focused
-// theme. Nothing inside a row should have a focus life of its own, so the flag
-// comes off every descendant and setting_focus_cb is left as the only writer
-// of LV_STATE_FOCUSED in there. Descendants only: the row itself has to stay
-// click-focusable, because that is how a tap on it reaches its group.
-static void clear_click_focusable_recursive(lv_obj_t *obj) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_set_click_focusable(child, false);
-    clear_click_focusable_recursive(child);
-  }
-}
-
-// A focused row has to look focused all the way down. LVGL only puts
-// LV_STATE_FOCUSED on the object the group focused - the row itself - but the
-// export gives every descendant its own MAIN|FOCUSED theme style, so without
-// this the row's background would invert while the labels and the -/+ buttons
-// on it stayed in the unfocused theme and became unreadable.
-static void set_focused_recursive(lv_obj_t *obj, bool focused) {
-  if (focused) {
-    lv_obj_add_state(obj, LV_STATE_FOCUSED);
-  } else {
-    lv_obj_remove_state(obj, LV_STATE_FOCUSED);
-  }
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    set_focused_recursive(lv_obj_get_child(obj, i), focused);
-  }
 }
 
 // Registered for LV_EVENT_FOCUSED and LV_EVENT_DEFOCUSED on each row. The step
@@ -3349,33 +3288,6 @@ static int nav_drop_row = -1;
 
 // --- the look ------------------------------------------------------------------
 
-// LVGL keeps a state on the object it was set on. The spec's negative (the
-// styles negative() writes in the SquareLine build) is defined on every layer
-// of a control -- ground, label, bars -- so the state has to reach all of them
-// or the ground inverts under a label that does not, and the label vanishes.
-static constexpr lv_state_t kMirroredStates = static_cast<lv_state_t>(
-    static_cast<uint32_t>(LV_STATE_PRESSED) | static_cast<uint32_t>(LV_STATE_CHECKED) |
-    static_cast<uint32_t>(LV_STATE_FOCUSED));
-
-static void nav_mirror_to(lv_obj_t *obj, lv_state_t on) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_remove_state(child, static_cast<lv_state_t>(kMirroredStates & ~on));
-    lv_obj_add_state(child, on);
-    nav_mirror_to(child, on);
-  }
-}
-
-static void nav_mirror_cb(lv_event_t *e) {
-  lv_obj_t *obj = lv_event_get_current_target_obj(e);
-  nav_mirror_to(obj, static_cast<lv_state_t>(lv_obj_get_state(obj) & kMirroredStates));
-}
-
-static void nav_mirror_states(lv_obj_t *obj) {
-  lv_obj_add_event_cb(obj, nav_mirror_cb, LV_EVENT_STATE_CHANGED, nullptr);
-  nav_mirror_to(obj, static_cast<lv_state_t>(lv_obj_get_state(obj) & kMirroredStates));
-}
-
 // The joystick's cursor on a button: a second outline in the theme's text
 // colour, a gap outside the button's own stroke. Not the theme's blue "focused"
 // colour, which all but vanishes on black -- and the spec's rule is that no
@@ -3405,14 +3317,14 @@ static void nav_focus_ring(lv_obj_t *obj) { nav_ring_style(obj, 4, 6); }
 // negative (the export's PRESSED style), carried to its label.
 static void nav_style_pin_key(lv_obj_t *key) {
   nav_focus_ring(key);
-  nav_mirror_states(key);
+  mirror_states(key);
   clear_click_focusable_recursive(key);
 }
 
 // The burger key spans the screen edge to edge, so an outside ring would be
 // off-screen and an inside one on the key itself would be painted over by its
 // Ground. The ring goes on the Ground, inset -- the Ground sees the key's
-// focus through nav_mirror_states -- and the key's own outline is switched off.
+// focus through mirror_states -- and the key's own outline is switched off.
 static void nav_key_focus_ring(lv_obj_t *key) {
   nav_ring_style(key, 0, 0);
   lv_obj_t *ground = ui_comp_get_child(key, UI_COMP_MENUKEY_GROUND);
@@ -3817,7 +3729,7 @@ static void nav_button_key_cb(lv_event_t *e) {
 // it, inverted when pressed, and walkable with the stick.
 static void nav_focusable_button(lv_obj_t *button) {
   nav_focus_ring(button);
-  nav_mirror_states(button);
+  mirror_states(button);
   lv_obj_add_event_cb(button, nav_button_key_cb, LV_EVENT_KEY, nullptr);
 }
 
@@ -3868,7 +3780,7 @@ static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) 
 
   keep_overlay_fill(overlay);
   nav_claim_clicks(key);
-  nav_mirror_states(key);
+  mirror_states(key);
   // Not on the Drive screen: there the key is the only thing that ever holds
   // focus, and a ring round it for as long as someone drives is noise.
   if (screen != ui_DriveScreen) {
@@ -3885,7 +3797,7 @@ static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) 
     // Exported in its focused preview state; the group is left as the only
     // writer of LV_STATE_FOCUSED, and the mirror carries it to the labels.
     set_focused_recursive(row, false);
-    nav_mirror_states(row);
+    mirror_states(row);
     nav_ring_style(row, 0, 0); // the row's negative is its cursor; no outline
     lv_obj_add_event_cb(row, nav_row_cb, LV_EVENT_CLICKED,
                         reinterpret_cast<void *>(static_cast<intptr_t>(i)));
@@ -4022,109 +3934,10 @@ static void nav_arrive(const lv_obj_t *screen) {
   }
 }
 
-// Direct-mode flush. LVGL renders into the DPI panel's own frame buffers, so
-// px_map is already a frame buffer and esp_lcd_panel_draw_bitmap takes its
-// no-copy branch: it writes the cache back, sets cur_fb_index, and returns,
-// instead of copying 1.8 MB.
-//
-// That branch is not self-synchronising: it fires on_color_trans_done
-// SYNCHRONOUSLY (esp_lcd_panel_dpi.c), which the BSP wires to
-// lv_display_flush_ready, so disp->flushing clears before this function even
-// returns. The actual buffer swap only lands when the DSI DMA re-arms at the
-// end of the current frame. present_frame() blocks until it does. Blocking here
-// is what gates the renderer: LVGL is single-threaded and cannot start the next
-// refresh while flush_cb is on the stack, so by the time this returns the DMA
-// is scanning the frame we just queued and the other buffer is free to draw
-// into. Costs up to one panel refresh period (~17 ms) per frame, during which
-// the LVGL task holds lvgl_mutex.
-//
-// Ignoring `area` and flushing full-screen IS correct here: call_flush_cb passes
-// the buffer START (not an offset), and refr_sync_areas already copies the
-// previous frame's invalid areas forward, so both buffers stay coherent.
-// ---------------------------------------------------------------------------
-// Overdraw
-//
-// What a full-screen redraw costs is mostly content, not the frame buffer: the
-// render benchmark (kFpsInstrument) measured 86 ms for a busy screen against
-// 19.5 ms for an empty one. The biggest share of that content was fills
-// nobody could see, which is what strip_screen_overdraw takes out.
-// ---------------------------------------------------------------------------
 static espp::Logger logger_overdraw({.tag = "overdraw", .level = espp::Logger::Verbosity::INFO});
 
-// Overdraw: SquareLine gives every container an opaque background, so a page
-// nested three deep repaints the same theme colour three times before anything
-// visible lands on top. Measured on the old home pager with a full-screen
-// redraw, those redundant fills were ~35 ms of an 86 ms frame -- three nested
-// panels each filling the exact colour the screen had already painted.
-//
-// A fill is redundant when the object is a plain opaque rectangle in exactly
-// the colour already on the screen behind it: same colour, no corner radius, no
-// gradient and no background image. Clearing bg_opa then changes nothing that
-// can be seen and removes the fill. Anything else is left alone.
-//
-// `behind` is the colour actually painted behind `obj`, threaded down the
-// recursion rather than read back off the parent -- a parent whose own fill was
-// just cleared still has its colour in its style, and reading that would stop
-// the cascade after one level.
-static bool color_eq(lv_color_t a, lv_color_t b) {
-  return a.red == b.red && a.green == b.green && a.blue == b.blue;
-}
-
-static uint32_t strip_redundant_backgrounds(lv_obj_t *obj, lv_color_t behind) {
-  uint32_t stripped = 0;
-  lv_color_t painted = behind;
-  // An overlay keeps its fill, subtree and all. The test below asks whether an
-  // object paints what its ANCESTORS already painted, which is true of a
-  // nested container and false of anything that covers a SIBLING: spec V2's
-  // fault banner and burger menu are exactly the theme background, so their
-  // fill reads as redundant -- and taking it away leaves them drawn on top of
-  // the content they exist to hide, with the speed digits showing through the
-  // fault text. Marked by kOverlayFlag where they are wired.
-  if (lv_obj_has_flag(obj, kOverlayFlag)) {
-    return 0;
-  }
-  if (lv_obj_get_style_bg_opa(obj, LV_PART_MAIN) == LV_OPA_COVER) {
-    const lv_color_t own = lv_obj_get_style_bg_color(obj, LV_PART_MAIN);
-    if (color_eq(own, behind) && lv_obj_get_style_radius(obj, LV_PART_MAIN) == 0 &&
-        lv_obj_get_style_bg_grad_dir(obj, LV_PART_MAIN) == LV_GRAD_DIR_NONE &&
-        lv_obj_get_style_bg_image_src(obj, LV_PART_MAIN) == nullptr) {
-      lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
-      stripped = 1;
-    } else {
-      painted = own;
-    }
-  }
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    stripped += strip_redundant_backgrounds(lv_obj_get_child(obj, i), painted);
-  }
-  return stripped;
-}
-
-// The screen itself always keeps its fill: it is what the redundant children
-// were duplicating, and something has to paint the background.
-static uint32_t strip_screen_overdraw(const lv_obj_t *screen) {
-  const lv_color_t base = lv_obj_get_style_bg_color(screen, LV_PART_MAIN);
-  uint32_t stripped = 0;
-  for (uint32_t i = 0; i < lv_obj_get_child_count(screen); i++) {
-    stripped += strip_redundant_backgrounds(lv_obj_get_child(screen, i), base);
-  }
-  return stripped;
-}
-
-// Every screen ui_init built. Kept in one place so the boot pass and the
-// theme-change pass cannot drift apart. The screens built on demand are
-// nullptr while they do not exist, and skipped.
 static void strip_all_overdraw() {
-  const lv_obj_t *const screens[] = {ui_LockedScreen,    ui_DriveScreen,       ui_SeatScreen,
-                                     ui_BenchGateScreen, ui_SettingsScreen,    ui_JoystickScreen,
-                                     ui_LogScreen,       ui_SkunkWorksScreen,  ui_DiagnosticsScreen,
-                                     ui_UpdateScreen,    ui_BenchMotorsScreen, ui_InternetScreen};
-  const uint32_t stripped =
-      std::accumulate(std::begin(screens), std::end(screens), uint32_t{0},
-                      [](uint32_t sum, const lv_obj_t *screen) {
-                        return screen != nullptr ? sum + strip_screen_overdraw(screen) : sum;
-                      });
-  logger_overdraw.info("cleared {} redundant background fills", stripped);
+  logger_overdraw.info("cleared {} redundant background fills", hmi::ui::strip_all_overdraw());
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -4306,7 +4119,7 @@ static void seat_control_screen_ensure() {
   lv_bar_bind_value(ui_SeatControlTwistBar, &adc_twist_subject);
   nav_claim_clicks(ui_SeatControlBack);
   nav_focus_ring(ui_SeatControlBack);
-  nav_mirror_states(ui_SeatControlBack);
+  mirror_states(ui_SeatControlBack);
   lv_obj_add_event_cb(ui_SeatControlBack, seat_control_back_cb, LV_EVENT_CLICKED, nullptr);
   lv_group_add_obj(seat_control_group, ui_SeatControlBack);
   lv_obj_add_event_cb(ui_SeatControlScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
@@ -4336,187 +4149,15 @@ static void seat_control_open(SeatStick target) {
                     &ui_SeatControlScreen_screen_init);
 }
 
-static void direct_flush_cb(lv_display_t *disp, const lv_area_t * /*area*/, uint8_t *px_map) {
-  if (!lv_display_flush_is_last(disp)) {
-    lv_display_flush_ready(disp);
-    return;
-  }
-  auto &tab5 = espp::M5StackTab5::get();
-  // flush_ready itself arrives via the panel's on_color_trans_done; this call
-  // additionally waits for the swap before letting LVGL render again.
-  tab5.present_frame(px_map);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// Screen flip (UI Settings "Flip screen")
-//
-// Turns the picture 180 degrees for a unit mounted upside down. LVGL keeps
-// drawing upright; the P4's pixel-processing accelerator (PPA) turns the
-// finished frame over on its way to the panel.
-//
-// Normally LVGL renders straight into the DSI panel's two frame buffers and a
-// flush is just a swap (direct_flush_cb). Flipped, LVGL renders -- still in
-// DIRECT mode, so it keeps redrawing only what changed -- into one PSRAM frame
-// of its own, and each flush has the PPA rotate the whole frame into the panel
-// buffer that is not on screen, then swaps to it at vsync exactly as the
-// normal path does. So it stays tear-free, the frame buffer LVGL owns stays
-// upright (screenshots, the remote UI), and flip off is the same zero-copy
-// pipeline as before.
-//
-// Everything here is public API -- LVGL's buffer and read-callback calls,
-// ESP-IDF's PPA driver and DPI frame buffers, the board's present_frame() --
-// so neither LVGL nor the vendored board support is changed. The PPA driver
-// writes the source back from the CPU cache and invalidates the target itself.
-// Not the panel's own scan direction (MADCTL): on this DSI video-mode panel
-// that garbles the picture.
-//
-// Touch turns with the picture: the touch input's read callback is wrapped to
-// mirror the point while flipped.
-/////////////////////////////////////////////////////////////////////////////
-
-static uint8_t *panel_fb[2] = {nullptr, nullptr}; // the DSI panel's frame buffers
-static size_t panel_fb_bytes = 0;
-static int32_t panel_w = 0;
-static int32_t panel_h = 0;
-static uint8_t *flip_frame = nullptr; // LVGL's upright frame while flipped (PSRAM)
-static ppa_client_handle_t flip_ppa = nullptr;
-static int flip_back = 0; // which panel_fb the next rotated frame goes into
-static std::atomic<bool> display_flipped{false};
 static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
 static espp::Logger logger_flip({.tag = "flip", .level = espp::Logger::Verbosity::INFO});
 
-static void flip_flush_cb(lv_display_t *disp, const lv_area_t *, uint8_t *px_map) {
-  if (!lv_display_flush_is_last(disp)) {
-    lv_display_flush_ready(disp);
-    return;
-  }
-  uint8_t *target = panel_fb[flip_back];
-  bool rotated = false;
-  if (flip_ppa != nullptr) {
-    ppa_srm_oper_config_t srm = {};
-    srm.in.buffer = px_map;
-    srm.in.pic_w = panel_w;
-    srm.in.pic_h = panel_h;
-    srm.in.block_w = panel_w;
-    srm.in.block_h = panel_h;
-    srm.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm.out.buffer = target;
-    srm.out.buffer_size = panel_fb_bytes;
-    srm.out.pic_w = panel_w;
-    srm.out.pic_h = panel_h;
-    srm.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm.rotation_angle = PPA_SRM_ROTATION_ANGLE_180;
-    srm.scale_x = 1.0f;
-    srm.scale_y = 1.0f;
-    srm.mode = PPA_TRANS_MODE_BLOCKING;
-    rotated = ppa_do_scale_rotate_mirror(flip_ppa, &srm) == ESP_OK;
-  }
-  if (!rotated) {
-    // No PPA (or it refused): the same turn on the CPU, then out of the cache
-    // so the DSI DMA reads what was written.
-    const uint32_t stride = lv_draw_buf_width_to_stride(panel_w, LV_COLOR_FORMAT_RGB565);
-    lv_draw_sw_rotate(px_map, target, panel_w, panel_h, stride, stride, LV_DISPLAY_ROTATION_180,
-                      LV_COLOR_FORMAT_RGB565);
-    esp_cache_msync(target, panel_fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-  }
-  // The same vsync-gated swap as direct_flush_cb; flush_ready arrives through
-  // the panel's on_color_trans_done.
-  espp::M5StackTab5::get().present_frame(target);
-  flip_back ^= 1;
-}
-
-// Turns the picture over, or back. LVGL task, between frames (a settings step
-// or the boot-time apply), so no flush is in flight.
-static void set_display_flipped(bool on) {
-  if (on == display_flipped.load() || panel_fb[0] == nullptr) {
-    return; // nothing to change, or DIRECT mode never came up
-  }
-  lv_display_t *disp = lv_display_get_default();
-  // In DIRECT double buffering LVGL's active buffer is the one it draws into
-  // next -- the one NOT on screen. That is where the first frame of the new
-  // mode has to go.
-  const lv_draw_buf_t *active = lv_display_get_buf_active(disp);
-  const int back = active != nullptr && active->data == panel_fb[1] ? 1 : 0;
-  if (on) {
-    if (flip_frame == nullptr) {
-      flip_frame =
-          static_cast<uint8_t *>(heap_caps_aligned_alloc(128, panel_fb_bytes, MALLOC_CAP_SPIRAM));
-      if (flip_frame == nullptr) {
-        logger_flip.error("no PSRAM for the flipped frame; staying upright");
-        return;
-      }
-    }
-    if (flip_ppa == nullptr) {
-      ppa_client_config_t cfg = {};
-      cfg.oper_type = PPA_OPERATION_SRM;
-      if (ppa_register_client(&cfg, &flip_ppa) != ESP_OK) {
-        flip_ppa = nullptr; // flip_flush_cb falls back to the CPU
-        logger_flip.warn("no PPA client; the flip will rotate on the CPU");
-      }
-    }
-    flip_back = back;
-    lv_display_set_buffers(disp, flip_frame, nullptr, panel_fb_bytes,
-                           LV_DISPLAY_RENDER_MODE_DIRECT);
-    lv_display_set_flush_cb(disp, flip_flush_cb);
-  } else {
-    // Back to rendering straight into the panel: the one not on screen first.
-    // flip_back is the next free one, so the other is showing.
-    lv_display_set_buffers(disp, panel_fb[flip_back], panel_fb[flip_back ^ 1], panel_fb_bytes,
-                           LV_DISPLAY_RENDER_MODE_DIRECT);
-    lv_display_set_flush_cb(disp, direct_flush_cb);
-  }
-  display_flipped.store(on);
-  // Everything, into the new buffers. Twice when turning back: DIRECT mode
-  // copies the last frame's changed areas forward from the other panel buffer,
-  // which still holds a rotated picture until LVGL has drawn into both once.
-  lv_obj_invalidate(lv_screen_active());
-  if (!on) {
-    lv_timer_t *again =
-        lv_timer_create([](lv_timer_t *) { lv_obj_invalidate(lv_screen_active()); }, 100, nullptr);
-    lv_timer_set_repeat_count(again, 1);
-  }
-  logger_flip.info("screen {}", on ? "flipped 180 degrees" : "upright");
-}
-
-// The touch input's own read, kept so the wrapper can call it.
-static lv_indev_read_cb_t touch_read_upright = nullptr;
-
-// A finger landing on a greyed control (a stepper at its limit). LVGL finds
-// the widget under the point but sends a DISABLED one no events at all, so
-// this is the only place that hears the press -- and answers it with the
-// refusal, like every other greyed control.
-static void touch_refuse_disabled(const lv_indev_data_t *data) {
-  static bool was_down = false;
-  const bool down = data->state == LV_INDEV_STATE_PRESSED;
-  if (down && !was_down) {
-    lv_point_t point = data->point;
-    lv_obj_t *hit = lv_indev_search_obj(lv_screen_active(), &point);
-    if (hit != nullptr && lv_obj_has_state(hit, LV_STATE_DISABLED)) {
-      refusal_feedback();
-    }
-  }
-  was_down = down;
-}
-
-static void touch_read_flip_aware(lv_indev_t *indev, lv_indev_data_t *data) {
-  touch_read_upright(indev, data);
-  if (display_flipped.load()) {
-    data->point.x = panel_w - 1 - data->point.x;
-    data->point.y = panel_h - 1 - data->point.y;
-  }
-  touch_refuse_disabled(data);
-}
-
-// Once the touch input exists: route its reads through the flip.
-static void flip_wrap_touch(lv_indev_t *touch) {
-  if (touch == nullptr || touch_read_upright != nullptr) {
-    return;
-  }
-  touch_read_upright = lv_indev_get_read_cb(touch);
-  if (touch_read_upright != nullptr) {
-    lv_indev_set_read_cb(touch, touch_read_flip_aware);
-  }
-}
+static hmi::ui::DisplayFlip display_flip({
+    .log = &logger_flip,
+    .present = [](const uint8_t *frame) { espp::M5StackTab5::get().present_frame(frame); },
+    .refuse = refusal_feedback,
+});
+static void set_display_flipped(bool on) { display_flip.set_flipped(on); }
 
 // The haptic motor and the click sound (components/feedback), joined to the
 // board's speaker and to LVGL's tick and timers.
@@ -4609,7 +4250,7 @@ extern "C" void app_main(void) {
   // BSP already handed those buffers to lv_display_set_buffers, but espp's
   // Display hardcodes RENDER_MODE_PARTIAL; DIRECT is what lets LVGL treat them
   // as real frame buffers (tracking dirty areas across both) so a flush is a
-  // vsync-gated flip (see direct_flush_cb) rather than a copy. DIRECT requires
+  // vsync-gated flip (see DisplayFlip) rather than a copy. DIRECT requires
   // rotation 0, which is what this panel runs at.
   bool direct_render = false; // reported by the self test
   {
@@ -4617,21 +4258,15 @@ extern "C" void app_main(void) {
     void *fb1 = nullptr;
     esp_err_t fb_err = esp_lcd_dpi_panel_get_frame_buffer(tab5.lcd_panel_handle(), 2, &fb0, &fb1);
     const size_t fb_bytes = tab5.display_width() * tab5.display_height() * sizeof(uint16_t);
-    // DIRECT mode renders into screen-sized frame buffers and direct_flush_cb
+    // DIRECT mode renders into screen-sized frame buffers and DisplayFlip
     // assumes the panel's native orientation, so it is incompatible with LVGL
     // software rotation. Assert here rather than depend on the
     // lv_display_set_rotation(ROTATION_0) call much further down.
     assert(lv_display_get_rotation(lv_display_get_default()) == LV_DISPLAY_ROTATION_0 &&
            "DIRECT render mode requires rotation 0");
     if (fb_err == ESP_OK && fb0 && fb1) {
-      lv_display_set_buffers(lv_display_get_default(), fb0, fb1, fb_bytes,
-                             LV_DISPLAY_RENDER_MODE_DIRECT);
-      lv_display_set_flush_cb(lv_display_get_default(), direct_flush_cb);
-      panel_fb[0] = static_cast<uint8_t *>(fb0);
-      panel_fb[1] = static_cast<uint8_t *>(fb1);
-      panel_fb_bytes = fb_bytes;
-      panel_w = tab5.display_width();
-      panel_h = tab5.display_height();
+      display_flip.use_panel_buffers(lv_display_get_default(), fb0, fb1, fb_bytes,
+                                     tab5.display_width(), tab5.display_height());
       direct_render = true;
       logger.info("LVGL rendering directly into the DSI frame buffers (DIRECT mode)");
     } else {
@@ -4646,10 +4281,7 @@ extern "C" void app_main(void) {
   lv_timer_set_period(lv_display_get_refr_timer(lv_display_get_default()), 16);
 
   if (kFpsInstrument) {
-    lv_display_add_event_cb(lv_display_get_default(), fps_render_start_cb, LV_EVENT_RENDER_START,
-                            nullptr);
-    lv_display_add_event_cb(lv_display_get_default(), fps_render_ready_cb, LV_EVENT_RENDER_READY,
-                            nullptr);
+    fps_meter.attach(lv_display_get_default());
     logger.info("FPS instrumentation enabled (stress={})", kFpsStress);
   }
 
@@ -5332,7 +4964,7 @@ extern "C" void app_main(void) {
         lv_obj_add_event_cb(button, grid_click_cb, LV_EVENT_CLICKED, &seat_adjust_grid);
       }
       nav_focus_ring(button);
-      nav_mirror_states(button);
+      mirror_states(button);
     }
   }
   // It covers the function buttons: its fill is what hides them.
@@ -5349,7 +4981,7 @@ extern "C" void app_main(void) {
       .connection = &network_subject,
       .use_group = [](lv_group_t *group) { nav_use_group(group, ui_InternetScreen); },
       .focus_ring = nav_focus_ring,
-      .mirror_states = nav_mirror_states,
+      .mirror_states = mirror_states,
       .claim_clicks = nav_claim_clicks,
       .refuse = refusal_feedback,
   });
@@ -5397,7 +5029,7 @@ extern "C" void app_main(void) {
   // toggles it from here on.
   lv_sysmon_hide_performance(lv_display_get_default());
 
-  // Remove the redundant nested background fills (see strip_redundant_backgrounds).
+  // Remove the redundant nested background fills (see hmi_ui/overdraw.hpp).
   strip_all_overdraw();
 
   // Leave the boot logo. Spec V1 did this with a screen-change event set in
@@ -5528,61 +5160,49 @@ extern "C" void app_main(void) {
   }
   if (auto touchpad = tab5.touchpad_input()) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    flip_wrap_touch(touchpad->get_touchpad_input_device());
+    display_flip.wrap_touch(touchpad->get_touchpad_input_device());
   }
 
   // start a simple thread to do the lv_task_handler every 8ms — the refresh
   // timer runs at 16ms (60 fps), polling at twice that rate keeps its firing
   // jitter well under a frame
   logger.info("Starting LVGL task...");
-  espp::Task lv_task(
-      {.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
-         // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
-         // wall clock, which the MCB's time moves (see "TopBar clock"), and
-         // wait_until on a wall clock that steps back sleeps out the whole step
-         // - the screen froze for as long as the clock went back.
-         auto start_time = std::chrono::steady_clock::now();
-         {
-           std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-           if (kFpsStress) {
-             lv_obj_invalidate(lv_screen_active());
-           }
-           lv_task_handler();
-         }
-         if (kFpsInstrument) {
-           static int64_t last_report_us = 0;
-           const int64_t now_us = esp_timer_get_time();
-           if (last_report_us == 0)
-             last_report_us = now_us;
-           if (now_us - last_report_us >= 1000000) {
-             const uint32_t frames = fps_frames.exchange(0);
-             const uint64_t total_us = fps_render_us_total.exchange(0);
-             const uint32_t max_us = fps_render_us_max.exchange(0);
-             const float secs = (now_us - last_report_us) / 1e6f;
-             last_report_us = now_us;
-             fmt::print("[FPS] {:.1f} fps | render avg {:.2f} ms | max {:.2f} ms\n", frames / secs,
-                        frames ? (total_us / 1000.0f) / frames : 0.0f, max_us / 1000.0f);
-           }
-         }
-         std::unique_lock<std::mutex> lock(m);
-         // Always yield at least one tick: once a render cycle exceeds 8 ms
-         // the deadline is already past and wait_until returns without
-         // yielding, which pins core 1 at priority 20 and starves IDLE1.
-         const auto deadline = std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
-         cv.wait_until(lock, deadline, []() { return false; });
-         return false;
-       },
-       .task_config = {
-           .name = "lv_task",
-           // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
-           // never used). The stack is internal DMA-capable RAM, which RTPS
-           // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
-           // failed to allocate and the board boot-looped. mem.stk_lvgl
-           // guards the headroom.
-           .stack_size_bytes = 16 * 1024,
-           .priority = 20,
-           .core_id = 1,
-       }});
+  espp::Task lv_task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
+                        // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
+                        // wall clock, which the MCB's time moves (see "TopBar clock"), and
+                        // wait_until on a wall clock that steps back sleeps out the whole step
+                        // - the screen froze for as long as the clock went back.
+                        auto start_time = std::chrono::steady_clock::now();
+                        {
+                          std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+                          if (kFpsStress) {
+                            lv_obj_invalidate(lv_screen_active());
+                          }
+                          lv_task_handler();
+                        }
+                        if (kFpsInstrument) {
+                          fps_meter.report_if_due();
+                        }
+                        std::unique_lock<std::mutex> lock(m);
+                        // Always yield at least one tick: once a render cycle exceeds 8 ms
+                        // the deadline is already past and wait_until returns without
+                        // yielding, which pins core 1 at priority 20 and starves IDLE1.
+                        const auto deadline =
+                            std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
+                        cv.wait_until(lock, deadline, []() { return false; });
+                        return false;
+                      },
+                      .task_config = {
+                          .name = "lv_task",
+                          // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
+                          // never used). The stack is internal DMA-capable RAM, which RTPS
+                          // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
+                          // failed to allocate and the board boot-looped. mem.stk_lvgl
+                          // guards the headroom.
+                          .stack_size_bytes = 16 * 1024,
+                          .priority = 20,
+                          .core_id = 1,
+                      }});
   if (!lv_task.start()) {
     logger.error("Failed to start LVGL task!");
     return;

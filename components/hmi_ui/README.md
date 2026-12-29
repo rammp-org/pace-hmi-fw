@@ -13,6 +13,10 @@ and are tested on the host.
 | `hmi_ui/topbar_view.hpp` | `TopBarView`: the top bar's clock and link text |
 | `hmi_ui/battery_view.hpp` | `BatteryView`: the chair's battery in the top bar |
 | `hmi_ui/brightness_view.hpp` | `BrightnessView`: the backlight level, and saving it once it stops changing |
+| `hmi_ui/display_flip.hpp` | `DisplayFlip`: drawing straight into the panel, "Flip screen", and the touch input that turns with it |
+| `hmi_ui/overdraw.hpp` | Clearing the background fills nobody can see, and the flag that exempts an overlay |
+| `hmi_ui/widget_tree.hpp` | Walks over a widget and everything under it: focus, click focus, mirrored states |
+| `hmi_ui/fps_meter.hpp` | `FpsMeter`: render time per frame, a bench switch that is off |
 | `hmi_ui/shared_subjects.hpp` | `SharedSubjects`: the subjects `main` still defines and several views read |
 | `hmi_ui/link_state.hpp` | `LinkState`: what the link subject holds. `main` checks it against `net_link`'s |
 | `hmi_ui/colours.hpp` | Colours that are not in the SquareLine theme |
