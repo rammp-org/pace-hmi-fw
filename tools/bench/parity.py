@@ -326,7 +326,10 @@ def s_stop_error(r: Rig) -> dict:
 
 
 def s_stop_link_loss(r: Rig) -> dict:
-    return stopped_by(r, "stop-link", lambda: setattr(r.mib, "paused", True))
+    def act():  # timed from the MIB's last message, not from somewhere in its 500 ms period
+        r.mib.publish_now()
+        r.mib.paused = True
+    return stopped_by(r, "stop-link", act)
 
 
 def s_stop_estop(r: Rig) -> dict:
@@ -400,9 +403,14 @@ def s_seat(r: Rig) -> dict:
 
 
 def s_walk(r: Rig) -> dict:
-    """Every menu row in both themes. Live pages are visited, not compared."""
-    live = ("Joystick", "Log", "Internet Settings")
+    """Every menu row in both themes. Live pages, and the two whose long labels scroll, are
+    visited, not compared: tests/host/app compares those frame by frame."""
+    live = ("Joystick", "Log", "Internet Settings", "Diagnostics", "UI Settings")
     names, shots = [], []
+    # The first THEME after a boot repaints every label in the export's colours, and the
+    # firmware corrects them only when the theme changes: make it change.
+    r.ui("THEME 1")
+    time.sleep(0.5)
     for theme in (0, 1):
         r.ui(f"THEME {theme}")
         for row in hmi_ui.MENU_ROWS[1:]:

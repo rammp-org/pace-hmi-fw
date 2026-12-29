@@ -35,7 +35,7 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2 | Host tests and CI checks from the October work | done |
 | 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | done except the board |
 | 4 | Network: RTPS, Ethernet/WiFi, service link, e-stop link | done |
-| 5 | Screens | in progress |
+| 5 | Screens | done; Internet Settings stays in `main/internet_ui.cpp` |
 | 6 | Stick, then the drive logic, re-derived from the release | |
 | 7 | `main.cpp` clean-up, docs, soak, real MIB, report | |
 
@@ -59,12 +59,14 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | 2026-12-28 | The calibration files enter the coverage baseline below the 100 % of branches that safety code needs: `cal_record.cpp` 73.75, `cal_run.cpp` 93.55, `main/joystick_cal.cpp` 62.88 | In the component, every branch missed is an exception path or a `switch` on a value outside its enum. The view in `main` is old code: 12 of its 95 other branches have no case | Add cases for the view |
 | 2026-12-28 | The calibration component is October's from 3a21368, before hazard fix C2 | C2 rejects files the release accepts | Take it from `dev_ai_rc` |
 | 2026-12-29 | A whole-firmware comparison on the PC (`tests/host/app`), as a CI job of its own and not a `tests/run.py` entry (TS-DEF-03) | The bench is not isolated yet, and this lets every step be compared unattended: e-stop, stick, touch and link failures included. It compares two trees, which the runner has no form for | Remove the job and the folder |
+| 2026-12-29 | Internet Settings stays in `main/internet_ui.cpp` | It is a file of its own with a small interface already, it is tied to the network worker threads, and no test covers WiFi on hardware | Move it like the other screens |
 
 ## Bench results
 
 | Date | Compared with v6.1.0-alpha | Result |
 | --- | --- | --- |
 | 2026-12-29 | a39286d (step 4 and the first screens), bench images, simulated MIB | 13 of 13 scenarios the same |
+| 2026-12-29 | 878657b (every screen), bench images, simulated MIB | 11 of 13 scenarios the same. The other two are the release's own spread: link loss to a centred stick took 2,012 ms against 2,195 (see the next row), and half a turn of twist read 0.4928 against 0.4927. Repeated, the release gives 0.4928 and 0.4927 (6 and 1 of 7 runs), and so does the refactor (11 and 3 of 14) |
 | 2026-12-29 | Link loss to a centred stick, 20 tries each, from the MIB's last message | Release 2,001-2,236 ms, refactor 1,993-2,244 ms |
 
 Not covered: WiFi, the real MIB, and the physical stick, buttons, sound and vibration.

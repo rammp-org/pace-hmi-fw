@@ -68,7 +68,7 @@ void hmi::ui::BenchPinView::keypad_cb(lv_event_t *e) {
 
 // The checkboxes need no observer of their own - each one is CHECKED exactly
 // when the entry has reached it, which lv_obj_bind_state_if_ge says directly.
-lv_group_t *hmi::ui::BenchPinView::init() {
+void hmi::ui::BenchPinView::init() {
   lv_subject_init_int(&len_subject_, 0);
   lv_subject_init_string(&message_subject_, message_buf_.data(), message_prev_buf_.data(),
                          message_buf_.size(), PROMPT_TEXT);
@@ -115,5 +115,4 @@ lv_group_t *hmi::ui::BenchPinView::init() {
       config_.style_key(key);
     }
   }
-  return group_;
 }

@@ -165,7 +165,7 @@ with the screen's burger key appended last, so "down past the bottom" reaches th
 | `seat_group`, `seat_adjust_group` | Seat: the function buttons; the adjustment page |
 | `rd_group` | BenchGate: the PIN pad |
 | `setting_group`, `actions_group`, `diag_group` | UI Settings, Skunk Works, Diagnostics |
-| `log_view_group()` (`main/log_view.cpp`) | Log |
+| `LogView::group()` (`components/hmi_ui`) | Log |
 | `main_group`, `networks_group`, `password_group` (`main/internet_ui.cpp`) | Internet Settings: the main page, the network list, the keyboard |
 | `joystick_group` | everything else: Locked, Drive, Joystick |
 

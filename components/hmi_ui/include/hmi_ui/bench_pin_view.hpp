@@ -46,9 +46,8 @@ public:
 
   /// @brief Wires the screen: the line and the dots to their subjects, and the pad's keys to
   ///        the grid, a new group and the keypad callback.
-  /// @return the pad's group, for the joystick
   /// app_main, before lv_task starts.
-  lv_group_t *init();
+  void init();
   /// The pad's group (null before init).
   [[nodiscard]] lv_group_t *group() const { return group_; }
   /// @brief Empties the entry and puts the prompt back (every visit to the screen).

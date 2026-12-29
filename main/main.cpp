@@ -16,11 +16,11 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
-#include <numeric>
 #include <optional>
 #include <stdlib.h>
 #include <sys/time.h>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "m5stack-tab5.hpp"
@@ -60,20 +60,45 @@
 #include "hmi_format/stepper.hpp"
 #include "hmi_format/topbar.hpp"
 #include "hmi_service_link.hpp"
+#include "hmi_ui/actions_view.hpp"
+#include "hmi_ui/battery_view.hpp"
 #include "hmi_ui/bench_pin_view.hpp"
+#include "hmi_ui/brightness_view.hpp"
 #include "hmi_ui/button_grid.hpp"
+#include "hmi_ui/colours.hpp"
+#include "hmi_ui/diagnostics_view.hpp"
+#include "hmi_ui/display_flip.hpp"
+#include "hmi_ui/drive_band_view.hpp"
+#include "hmi_ui/estop_cause.hpp"
+#include "hmi_ui/fps_meter.hpp"
+#include "hmi_ui/hold_gesture.hpp"
+#include "hmi_ui/joystick_view.hpp"
+#include "hmi_ui/link_state.hpp"
+#include "hmi_ui/lock_view.hpp"
+#include "hmi_ui/log_view.hpp"
+#include "hmi_ui/motor_rows.hpp"
+#include "hmi_ui/nav_port.hpp"
+#include "hmi_ui/nav_view.hpp"
+#include "hmi_ui/on_demand_screens.hpp"
+#include "hmi_ui/overdraw.hpp"
+#include "hmi_ui/refusal_view.hpp"
+#include "hmi_ui/rtps_label_view.hpp"
+#include "hmi_ui/seat_control_view.hpp"
+#include "hmi_ui/seat_view.hpp"
+#include "hmi_ui/settings_view.hpp"
+#include "hmi_ui/shared_subjects.hpp"
+#include "hmi_ui/status_band_view.hpp"
+#include "hmi_ui/topbar_view.hpp"
+#include "hmi_ui/widget_tree.hpp"
 #include "internet_ui.hpp"
 #include "joystick_cal.hpp"
 #include "log_capture.hpp"
-#include "log_view.hpp"
 #include "remote_ui.hpp"
 #include "rtps_comms.hpp"
 #include "selftest.hpp"
 #include "settings.hpp"
 #include "storage.hpp"
 
-#include "driver/ppa.h"
-#include "esp_cache.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_system.h"
@@ -81,43 +106,26 @@
 
 using namespace std::chrono_literals;
 
+using hmi::ui::clear_click_focusable_recursive;
+using hmi::ui::keep_overlay_fill;
+using hmi::ui::mirror_states;
+using hmi::ui::set_focused_recursive;
+using hmi::ui::strip_screen_overdraw;
+
 static std::recursive_mutex lvgl_mutex;
 
-// ---------------------------------------------------------------------------
 // Frame-rate instrumentation: a bench switch, off in every build that ships.
-//
-// Reports over serial rather than the LVGL perf overlay, so throughput can be
-// measured without eyes on the panel. RENDER_START/RENDER_READY fire only when
-// LVGL actually rasterizes, so these numbers are real frame cost -- REFR_*
-// would tick even on an idle screen and read as a meaningless "infinite fps".
 //
 // kFpsStress forces a full-screen invalidation every LVGL cycle. Without it a
 // static SquareLine screen invalidates nothing and renders nothing, which
 // measures the redraw path not at all. With it we get sustained worst case.
-// ---------------------------------------------------------------------------
 static constexpr bool kFpsInstrument = false;
 static constexpr bool kFpsStress = false;
-static std::atomic<uint32_t> fps_frames{0};
-static std::atomic<uint64_t> fps_render_us_total{0};
-static std::atomic<uint32_t> fps_render_us_max{0};
-static int64_t fps_render_start_us = 0;
+static constinit hmi::ui::FpsMeter fps_meter;
 
-static void fps_render_start_cb(lv_event_t *) { fps_render_start_us = esp_timer_get_time(); }
+// The Joystick screen's readouts: the axis bars and the button's count.
+static constinit hmi::ui::JoystickView joystick_view;
 
-static void fps_render_ready_cb(lv_event_t *) {
-  const uint32_t us = static_cast<uint32_t>(esp_timer_get_time() - fps_render_start_us);
-  fps_frames.fetch_add(1, std::memory_order_relaxed);
-  fps_render_us_total.fetch_add(us, std::memory_order_relaxed);
-  uint32_t prev = fps_render_us_max.load(std::memory_order_relaxed);
-  while (us > prev && !fps_render_us_max.compare_exchange_weak(prev, us)) {
-  }
-}
-
-// Subjects (observer pattern) feeding the Settings-screen axis bars; static
-// lifetime because the bound observers keep pointers to them
-static lv_subject_t adc_x_subject;
-static lv_subject_t adc_y_subject;
-static lv_subject_t adc_twist_subject;
 // The MIB's state, as reported over RTPS. The joystick is a slave here: this holds
 // whatever the MIB last said, and every DriveBand on every screen follows it. One
 // subject, because MibSystemState answers both of a panel's labels - where the message
@@ -135,17 +143,6 @@ static char drive_text_prev_buf[rammp::kMcbTextLen];
 static char state_text_buf[rammp::kMcbTextLen];
 static char state_text_prev_buf[rammp::kMcbTextLen];
 
-// Drive-screen readouts the MCB owns: the big speed number, and the body and
-// footer of the error banner. Speed is carried as tenths so the wire stays
-// integer; the label formats it as N.N.
-static lv_subject_t speed_tenths_subject;
-static lv_subject_t error_text_subject;
-static lv_subject_t error_footer_subject;
-static char error_text_buf[rammp::kErrorTextLen];
-static char error_text_prev_buf[rammp::kErrorTextLen];
-static char error_footer_buf[rammp::kErrorFooterLen];
-static char error_footer_prev_buf[rammp::kErrorFooterLen];
-
 // Joystick button, mirrored out of the LVGL world so the ADC task can publish
 // it alongside the stick position without taking the LVGL lock.
 static std::atomic<bool> joy_button_pressed{false};
@@ -154,10 +151,14 @@ static std::atomic<bool> joy_button_pressed{false};
 // is a question about what the person wants the stick to mean - and reports it
 // to the MCB with every joystick sample. Mirrored into an atomic for the same
 // reason as the button: the ADC task must not take the LVGL lock to read it.
-static lv_subject_t drive_profile_subject;
 static std::atomic<rammp::DriveProfile> drive_profile_published{rammp::DriveProfile::NORMAL};
 // Sends the current drive request + profile; defined with the drive gestures.
 static void drive_publish();
+// The Drive screen's speed and profile buttons (hmi_ui/drive_band_view.hpp).
+static constinit hmi::ui::DriveBandView drive_band({
+    .store_profile = [](rammp::DriveProfile profile) { drive_profile_published.store(profile); },
+    .profile_clicked = drive_publish,
+});
 
 // Link health behind those two, polled from rtps_comms (RtpsLinkState). Drives
 // the TopBar's RTPS indicator, and greys the status labels when it is not
@@ -166,25 +167,17 @@ static lv_subject_t rtps_link_subject;
 // 0/1 blink phase for the indicator, flipped by the same poll timer
 static lv_subject_t rtps_blink_subject;
 // The e-stop, as the screens read it (hmi_estop.hpp), set by the same poll timer:
-// kEStopNone unless something stops driving. mcb_ready() and every warning banner
+// NONE unless something stops driving. mcb_ready() and every warning banner
 // read it first, so an engaged stop refuses drive and seat and says why.
-enum : int32_t {
-  kEStopNone = 0,
-  kEStopLocal = 1,  // this HMI's switch; held until the MIB clears it
-  kEStopRemote = 2, // the MIB says the stop is latched
-  kEStopFault = 3,  // the switch input is not armed: no switch, no driving
-  kEStopNoLink = 4, // rammp::kEStopNeedsMib and no EStop from the MIB
-};
-static lv_subject_t estop_subject;
+static lv_subject_t estop_subject; // int: EStopCause (hmi_ui/estop_cause.hpp)
 // 1 while e-stop messages from the MIB's latch are arriving (estop::NodeStatus::latch_fresh):
 // then they, not MibStatus, say whether the stop is latched. Set by the same poll timer.
 static lv_subject_t estop_latch_fresh_subject;
 static char estop_remote_text[rammp::kErrorTextLen]; // the MIB's "source: reason"
-
-// GPIO48 test button: press count (bound to the ButtonCounter label) and
-// current pressed state (drives the ButtonPanel background via an observer)
-static lv_subject_t button_count_subject;
-static lv_subject_t button_pressed_subject;
+using hmi::ui::EStopCause;
+static EStopCause estop_cause() {
+  return static_cast<EStopCause>(lv_subject_get_int(&estop_subject));
+}
 
 // Lock state. Declared up here with the other subjects because the unlock
 // gesture and the nav layer both read it; the rest of the lock/unlock machinery
@@ -217,29 +210,6 @@ static std::atomic<uint32_t> remote_key{0};
 // felt and the UI never did.
 static std::atomic<uint32_t> joy_flick{0};
 
-// An indev can own exactly one group, so the joystick's group follows the
-// active screen. The swap happens on LV_EVENT_SCREEN_LOADED, so it covers
-// every route between the screens.
-// "This object covers what is behind it" -- see strip_redundant_backgrounds.
-// LVGL leaves the USER flags for exactly this; nothing in the export uses them.
-// LVGL 9.6 deprecates lv_obj_set_flag/has_flag but has no setter for USER flags yet:
-// both still work, and with LV_USE_LOG off their deprecation notice compiles away.
-static constexpr lv_obj_flag_t kOverlayFlag = LV_OBJ_FLAG_USER_1;
-
-// Kept out of the overdraw pass, and kept opaque whatever the theme says.
-static void keep_overlay_fill(lv_obj_t *obj) {
-  lv_obj_set_flag(obj, kOverlayFlag, true);
-  lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, LV_PART_MAIN);
-}
-
-static lv_indev_t *joystick_indev = nullptr;
-static lv_group_t *joystick_group = nullptr;
-static lv_group_t *menu_group = nullptr;         // the menu overlay's rows
-static lv_group_t *seat_group = nullptr;         // seat screen, function buttons page
-static lv_group_t *seat_adjust_group = nullptr;  // seat screen, adjustment page
-static lv_group_t *rd_group = nullptr;           // the bench gate's PIN keypad
-static lv_group_t *seat_control_group = nullptr; // SeatControlScreen: its back button
-
 // Two of the UI Settings rows; the third is brightness_subject. Up here because
 // rtps_poll_cb keeps the theme row in step and the menu reads the slide. Each
 // observer (app_main) applies and saves its value.
@@ -270,10 +240,6 @@ static std::atomic<bool> stick_invert_y{false};
 static std::atomic<bool> stick_swap{false};
 // UI Settings "Sounds". Read by play_click from the touch task as well as LVGL's.
 static std::atomic<bool> sounds_on{true};
-
-// The burger menu's overlay while it is up, else null. Up here because the
-// hold gestures ask whether it is open before they apply.
-static lv_obj_t *nav_menu_open = nullptr;
 
 // Whether the stick may drive the chair right now: the Drive screen is up, the
 // menu is shut and drive is active. Written on the LVGL task by
@@ -319,21 +285,6 @@ static bool button_takes_over = false;
 // SeatControlScreen up, the menu shut and the MIB idle; NONE otherwise. Written by
 // nav_update_stick_gate like stick_drives, read by the ADC task.
 static std::atomic<SeatStick> stick_seat{SeatStick::NONE};
-// What SeatControlScreen was opened for: Seat or Swivel on the Seat screen. LVGL task.
-static SeatStick seat_control_target = SeatStick::SEAT;
-
-// Defined with the burger menu (see "The burger menu, and moving around with
-// the joystick"); declared here for the screens and gestures above it.
-static void nav_use_group(lv_group_t *g, const lv_obj_t *screen);
-static void nav_arrive(const lv_obj_t *screen);
-static void nav_mirror_states(lv_obj_t *obj);
-// Open the menu on the next screen to load: the burger key on Drive asks the
-// MIB to stop first, and the menu follows once it has, over the Locked screen.
-static bool nav_menu_on_arrival = false;
-static void nav_to_key();
-static void nav_home();
-static void nav_focus_ring(lv_obj_t *obj);
-static void nav_update_stick_gate();
 
 // The haptic motor and the click sound (components/feedback). Set by init_cues;
 // until then, and on a board with no motor, haptic_play does nothing.
@@ -362,151 +313,65 @@ static void fps_toggle() {
   }
 }
 
-// Observer for the button counter's colour. There's no built-in binding for a
-// style property, so the widget work happens here; the observer is bound to the
-// object, so it dies with it.
-static void gpio48_panel_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  // "not pressed" is the *current theme's* text colour, not a hardcoded white —
-  // SquareLine registered this property as themeable, so reading the theme keeps
-  // the count correct after a dark/day switch.
-  lv_obj_set_style_text_color(label,
-                              lv_subject_get_int(subject)
-                                  ? lv_palette_main(LV_PALETTE_BLUE)
-                                  : lv_color_hex(ui_get_theme_value(_ui_theme_color_text)),
-                              LV_PART_MAIN);
-}
-
 /////////////////////////////////////////////////////////////////////////////
-// MCB status panel
-//
-// One observer serves both labels on every DriveBand instance. It sets
-// the text (from the shared spec, so the MCB's logs and these labels use the
-// same words) and the colour — a style property, which has no built-in
-// binding, hence an observer rather than lv_label_bind_text.
+// The status band and the RTPS label (components/hmi_ui)
 /////////////////////////////////////////////////////////////////////////////
 
-// Which enum a label is showing. Passed as observer user_data; non-const
-// because lv_subject_add_observer_obj takes a void*.
-enum class StatusKind { kDriveStatus, kState };
-static StatusKind kDriveStatusKind = StatusKind::kDriveStatus;
-static StatusKind kStateKind = StatusKind::kState;
+// The views carry the link state in an enum of their own, with these values.
+static_assert(std::to_underlying(hmi::ui::LinkState::NET_FAILED) ==
+              std::to_underlying(RtpsLinkState::NET_FAILED));
+static_assert(std::to_underlying(hmi::ui::LinkState::LINK_DOWN) ==
+              std::to_underlying(RtpsLinkState::LINK_DOWN));
+static_assert(std::to_underlying(hmi::ui::LinkState::NO_IP) ==
+              std::to_underlying(RtpsLinkState::NO_IP));
+static_assert(std::to_underlying(hmi::ui::LinkState::NO_PEER) ==
+              std::to_underlying(RtpsLinkState::NO_PEER));
+static_assert(std::to_underlying(hmi::ui::LinkState::CONNECTED) ==
+              std::to_underlying(RtpsLinkState::CONNECTED));
 
-static constexpr uint32_t kStatusOrange = 0xFF8C00; // network up, nothing peering
-// Shown instead of a stale drive-status/state: the MCB has gone quiet, so the
-// last value it sent is no longer something the HMI can stand behind.
-static constexpr const char *kStatusUnknownText = "---";
+static constexpr hmi::ui::SharedSubjects shared_subjects{
+    .locked = &locked_subject,
+    .mib_state = &mib_state_subject,
+    .rtps_link = &rtps_link_subject,
+    .rtps_blink = &rtps_blink_subject,
+    .drive_text = &drive_text_subject,
+    .state_text = &state_text_subject,
+};
+static constinit hmi::ui::StatusBandView status_band({.shared = &shared_subjects});
+static constinit hmi::ui::RtpsLabelView rtps_label({.shared = &shared_subjects});
 
-// Bound to both the label's own value subject and rtps_link_subject, so it is
-// re-run either when the MCB says something new or when the link changes. The
-// subject argument is therefore ignored: whichever one fired, the answer
-// depends on both.
-static void mcb_status_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const auto kind = *static_cast<const StatusKind *>(lv_observer_get_user_data(observer));
-  // Theme colours, not literals: the day theme's green and red are darker, so
-  // they still read on white. Re-run on a theme switch (rtps_poll_cb notifies).
-  const lv_color_t ok = lv_color_hex(ui_get_theme_value(_ui_theme_color_ok));
-  const lv_color_t alert = lv_color_hex(ui_get_theme_value(_ui_theme_color_alert));
-  const lv_color_t muted = lv_color_hex(ui_get_theme_value(_ui_theme_color_text_muted));
-  auto show = [label](const char *text, lv_color_t colour) {
-    lv_label_set_text(label, text);
-    lv_obj_set_style_text_color(label, colour, LV_PART_MAIN);
-  };
-
-  const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
-                         RtpsLinkState::CONNECTED;
-  const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-
-  // DRIVE is two words, per spec: ACTIVE in green while the chair is driving,
-  // LOCKED in red whenever it is not -- locked here, a fault, the link down, or
-  // the MIB simply not enabled. It is the one thing the user has to act on
-  // before anything moves, and the spec gives it the alert colour for that.
-  // Locked outranks everything: the chair does not drive until it is asked to,
-  // whatever the MIB says. SHARED drives from the Drive screen like ENABLED, and
-  // in AUTONOMOUS another node drives while the HMI stays locked. The full word,
-  // not "AUTO", which is a drive mode (446 of the cell's 468 px). In PUSH_ASSIST an
-  // assistant drives from the handle, the HMI locked the same way.
-  if (kind == StatusKind::kDriveStatus) {
-    const bool unlocked = lv_subject_get_int(&locked_subject) == 0 && connected;
-    if (connected && state == rammp::MibSystemState::AUTONOMOUS) {
-      show("AUTONOMOUS", ok);
-    } else if (connected && state == rammp::MibSystemState::PUSH_ASSIST) {
-      show("PUSH ASSIST", ok);
-    } else if (unlocked && state == rammp::MibSystemState::SHARED) {
-      show("SHARED", ok);
-    } else if (unlocked && state == rammp::MibSystemState::ENABLED) {
-      show("ACTIVE", ok);
-    } else {
-      show("LOCKED", alert);
-    }
-    return;
-  }
-
-  // STATE: no live link means no current answer, whatever arrived last.
-  if (!connected) {
-    show(kStatusUnknownText, muted);
-    return;
-  }
-  // The MIB's own wording wins when it sends one ("M2 ERROR"); the colour still
-  // comes from the state, so it can say anything and still read as a fault.
-  const char *override_text = lv_subject_get_string(&state_text_subject);
-  const bool overridden = override_text != nullptr && override_text[0] != '\0';
-  switch (state) {
-  case rammp::MibSystemState::IDLE:
-  case rammp::MibSystemState::ENABLED:
-  case rammp::MibSystemState::AUTONOMOUS:
-  case rammp::MibSystemState::SHARED:
-  case rammp::MibSystemState::PUSH_ASSIST:
-    show(overridden ? override_text : "OK", ok);
-    return;
-  case rammp::MibSystemState::INITIALIZING:
-    // Not a fault and not yet OK. "STARTING" rather than the enum's name, which
-    // does not fit the cell.
-    show(overridden ? override_text : "STARTING", muted);
-    return;
-  case rammp::MibSystemState::ERROR:
-    show(overridden ? override_text : "ERROR", alert);
-    return;
-  case rammp::MibSystemState::ESTOP:
-    show(overridden ? override_text : "E-STOP", alert);
-    return;
-  default:
-    // A value this firmware does not know -- what a MIB running ahead of it
-    // sends. Neutral, per rammp-rtps#14; mcb_ready() still refuses it.
-    show(overridden ? override_text : kStatusUnknownText, muted);
-    return;
-  }
-}
-
-// Binds one DriveBand instance's two labels to the two subjects. Called once
-// per instance at startup, and again by the *_ensure function of each screen
-// built on demand, since destroying a screen takes its bindings with it.
-static void bind_status_panel(lv_obj_t *panel) {
-  if (panel == nullptr) {
-    return;
-  }
-  lv_obj_t *drive_label = ui_comp_get_child(panel, UI_COMP_DRIVEBAND_DRIVECELL_DRIVEVALUE);
-  lv_obj_t *state_label = ui_comp_get_child(panel, UI_COMP_DRIVEBAND_STATECELL_STATEVALUE);
-  lv_subject_add_observer_obj(&mib_state_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&mib_state_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  // Further observers, so losing the link or receiving a new override repaints
-  // them even though the enum said nothing new. All are object-bound and die
-  // with the label.
-  lv_subject_add_observer_obj(&rtps_link_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&rtps_link_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  lv_subject_add_observer_obj(&drive_text_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-  lv_subject_add_observer_obj(&state_text_subject, mcb_status_label_observer, state_label,
-                              &kStateKind);
-  // The drive cell reads LOCKED while locked, so it re-runs on that too.
-  lv_subject_add_observer_obj(&locked_subject, mcb_status_label_observer, drive_label,
-                              &kDriveStatusKind);
-}
+// The burger menu and the stick's cursor (hmi_ui/nav_view.hpp). What it asks of the rest is
+// defined further down.
+static void nav_update_stick_gate();
+static bool nav_key_waits_for_mib();
+static bool nav_home_refused();
+static void nav_open_dest(hmi::ui::NavDest dest);
+static void nav_enter_screen(const lv_obj_t *screen);
+static void nav_arrived(const lv_obj_t *screen);
+static void nav_refuse(hmi::ui::Refused which);
+static void action_ready_observer(lv_observer_t *observer, lv_subject_t *subject);
+static bool mcb_ready();
+static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
+static constinit hmi::ui::NavView nav_view({
+    .shared = &shared_subjects,
+    .estop = &estop_subject,
+    .menu_slide = &menu_slide_subject,
+    .gate_update = nav_update_stick_gate,
+    .mcb_ready = mcb_ready,
+    .ready_observer = action_ready_observer,
+    .refuse_seat = [] { nav_refuse(hmi::ui::Refused::SEAT); },
+    .refuse_drive = [] { nav_refuse(hmi::ui::Refused::DRIVE_MENU); },
+    .key_waits_for_mib = nav_key_waits_for_mib,
+    .home_refused = nav_home_refused,
+    .open_dest = nav_open_dest,
+    .enter_screen = nav_enter_screen,
+    .arrived = nav_arrived,
+    .cursor_lost =
+        [](const lv_obj_t *screen) {
+          logger_nav.warn("the stick had nothing focused on {}; re-entering it",
+                          hmi::ui::NavView::screen_name(screen));
+        },
+});
 
 /////////////////////////////////////////////////////////////////////////////
 // Joystick mapping
@@ -565,116 +430,9 @@ static void stick_apply_cal(espp::Joystick &stick, const JoystickCal &cal) {
 
 static constexpr uint32_t kRtpsPollMs = 250;
 
-// Bound to rtps_link_subject and rtps_blink_subject both; reads both regardless
-// of which one fired.
-static void rtps_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const auto state = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject));
-
-  uint32_t color = ui_get_theme_value(_ui_theme_color_alert);
-  bool blink = false;
-  switch (state) {
-  case RtpsLinkState::NET_FAILED: // no hardware and no link are both "there is
-  case RtpsLinkState::LINK_DOWN:  // no network", and neither is worth blinking
-    color = ui_get_theme_value(_ui_theme_color_alert);
-    break;
-  case RtpsLinkState::NO_IP:
-    color = kStatusOrange;
-    break;
-  case RtpsLinkState::NO_PEER: // link is fine, nobody is talking - the one
-    color = kStatusOrange;     // state worth drawing the eye to
-    blink = true;
-    break;
-  case RtpsLinkState::CONNECTED:
-    // The theme's green, not a literal: the day theme's is darker, so it
-    // still reads against white.
-    color = ui_get_theme_value(_ui_theme_color_ok);
-    break;
-  }
-  lv_obj_set_style_text_color(label, lv_color_hex(color), LV_PART_MAIN);
-  // Blink on opacity rather than colour: the label keeps its size so nothing in
-  // the bar reflows, and it reads the same against either theme.
-  const bool visible = !blink || lv_subject_get_int(&rtps_blink_subject) != 0;
-  lv_obj_set_style_text_opa(label, visible ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-}
-
-static void bind_rtps_label(lv_obj_t *bar) {
-  if (bar == nullptr) {
-    return;
-  }
-  // The bar's own RTPS label. The spec's battery percentage took the old
-  // label's place, and this used to colour and blink that instead.
-  lv_obj_t *label = ui_comp_get_child(bar, UI_COMP_TOPBAR_RTPS);
-  lv_subject_add_observer_obj(&rtps_link_subject, rtps_label_observer, label, nullptr);
-  lv_subject_add_observer_obj(&rtps_blink_subject, rtps_label_observer, label, nullptr);
-}
-
 /////////////////////////////////////////////////////////////////////////////
 // DriveScreen: speed readout and the error banner
 /////////////////////////////////////////////////////////////////////////////
-
-/////////////////////////////////////////////////////////////////////////////
-// DriveScreen: drive-mode selection
-//
-// Three plain LVGL buttons, so they are already touch-clickable; all this adds
-// is what a tap means and which one looks selected. Deliberately touch-only:
-// the joystick is busy driving on this screen, and stealing left/right for menu
-// navigation is exactly the class of bug that made pulling back exit the
-// screen.
-/////////////////////////////////////////////////////////////////////////////
-
-// Paired with the button that selects it, so one callback serves all three.
-static rammp::DriveProfile kProfileHigh = rammp::DriveProfile::HIGH;
-static rammp::DriveProfile kProfileNormal = rammp::DriveProfile::NORMAL;
-static rammp::DriveProfile kProfileLow = rammp::DriveProfile::LOW;
-
-static void drive_profile_click_cb(lv_event_t *e) {
-  const auto *mode = static_cast<const rammp::DriveProfile *>(lv_event_get_user_data(e));
-  // Ask, do not assume: drive_profile_subject is what the MIB reports, and it is fed
-  // from MibStatus.active_profile. Setting it here would highlight a button the chair
-  // may refuse, which is the one thing these three must not do.
-  drive_profile_published.store(*mode);
-  drive_publish();
-}
-
-// Highlights the button whose mode the MIB reports: CHECKED, which the design
-// draws as the negative of the resting button (spec: Button states), themed
-// both ways. All three are drawn at rest, so nothing is lit until the MIB says.
-static void drive_mode_button_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  lv_obj_t *button = lv_observer_get_target_obj(observer);
-  const auto mine = *static_cast<const rammp::DriveProfile *>(lv_observer_get_user_data(observer));
-  const bool selected = static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)) == mine;
-  lv_obj_set_state(button, LV_STATE_CHECKED, selected);
-}
-
-static void bind_drive_profile_button(lv_obj_t *button, rammp::DriveProfile *mode) {
-  if (button == nullptr) {
-    return;
-  }
-  lv_obj_add_event_cb(button, drive_profile_click_cb, LV_EVENT_CLICKED, mode);
-  // The label takes the inverted colour with the button (pressed and checked).
-  nav_mirror_states(button);
-  lv_subject_add_observer_obj(&drive_profile_subject, drive_mode_button_observer, button, mode);
-}
-
-// Mirrors what the MIB reports out to the ADC task, which cannot take the LVGL lock,
-// so the next DriveCommand carries the profile the chair actually took. It does not
-// publish: the subject is fed from MibStatus now, and republishing on every sample
-// would put a DriveCommand on the wire twice a second.
-static void drive_mode_publish_observer(lv_observer_t *, lv_subject_t *subject) {
-  drive_profile_published.store(static_cast<rammp::DriveProfile>(lv_subject_get_int(subject)));
-}
-
-static_assert(hmi::format::MPH_PER_MPS == rammp::kMphPerMps &&
-                  hmi::format::SPEED_MAX_TENTHS == rammp::kSpeedMaxTenths,
-              "hmi_format's speed constants must match the shared spec's");
-
-// The speed reaches the subject as tenths; the label wants "N.N".
-static void speed_label_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  char text[16];
-  hmi::format::speed_text(lv_subject_get_int(subject), text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
-}
 
 // Runs on the LVGL task, so the subject writes are already covered by the lock
 // lv_task_handler() is called under. Staleness has to be polled - nothing
@@ -695,15 +453,15 @@ static void push_assist_poll(); // push assist requests, with the burger key
 static void estop_poll() {
   static espp::Logger estop_logger({.tag = "estop", .level = espp::Logger::Verbosity::INFO});
   const estop::NodeStatus s = hmi_estop.status();
-  int32_t cause = kEStopNone;
+  EStopCause cause = EStopCause::NONE;
   if (s.engaged) {
-    cause = kEStopLocal;
+    cause = EStopCause::LOCAL;
   } else if (s.latch_engaged) {
-    cause = kEStopRemote;
+    cause = EStopCause::REMOTE;
   } else if (!s.armed) {
-    cause = kEStopFault;
+    cause = EStopCause::FAULT;
   } else if (rammp::kEStopNeedsMib && !s.latch_fresh) {
-    cause = kEStopNoLink;
+    cause = EStopCause::NO_LINK;
   }
 
   static std::optional<estop::NodeStatus> last;
@@ -731,8 +489,8 @@ static void estop_poll() {
     last = s;
   }
 
-  bool changed = cause != lv_subject_get_int(&estop_subject);
-  if (cause == kEStopRemote) {
+  bool changed = static_cast<int32_t>(cause) != lv_subject_get_int(&estop_subject);
+  if (cause == EStopCause::REMOTE) {
     char text[sizeof(estop_remote_text)];
     lv_snprintf(text, sizeof(text), rammp::kHmiEStopRemoteFmt, s.latch_source, s.latch_reason);
     if (std::strcmp(text, estop_remote_text) != 0) {
@@ -741,7 +499,7 @@ static void estop_poll() {
     }
   }
   if (changed) {
-    lv_subject_set_int(&estop_subject, cause);
+    lv_subject_set_int(&estop_subject, static_cast<int32_t>(cause));
   }
   const int32_t fresh = s.latch_fresh ? 1 : 0;
   if (fresh != lv_subject_get_int(&estop_latch_fresh_subject)) {
@@ -802,40 +560,25 @@ static void rtps_poll_cb(lv_timer_t *) {
 
 static constexpr uint32_t kBrightnessSaveDelayMs = 1000;
 static lv_subject_t brightness_subject; // backlight %, kBrightnessMin..MaxPercent
-static lv_timer_t *brightness_save_timer = nullptr;
-
-static void brightness_save_cb(lv_timer_t *timer) {
-  lv_timer_pause(timer);
-  settings_set_brightness(lv_subject_get_int(&brightness_subject));
-}
-
-static void brightness_observer(lv_observer_t *, lv_subject_t *subject) {
-  espp::M5StackTab5::get().brightness(static_cast<float>(lv_subject_get_int(subject)));
-  if (brightness_save_timer != nullptr) { // null on the first run, at bind time
-    lv_timer_reset(brightness_save_timer);
-    lv_timer_resume(brightness_save_timer);
-  }
-}
+// brightness_subject stays out here: the Settings row steps it too.
+static constinit hmi::ui::BrightnessView brightness_view({
+    .subject = &brightness_subject,
+    .min_percent = kBrightnessMinPercent,
+    .max_percent = kBrightnessMaxPercent,
+    .backlight = [](float percent) { espp::M5StackTab5::get().brightness(percent); },
+    .save = settings_set_brightness,
+});
 
 // Any task. Clamped, so nothing can turn the screen fully off.
 static void brightness_set(int percent) {
   std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-  lv_subject_set_int(&brightness_subject,
-                     std::clamp(percent, kBrightnessMinPercent, kBrightnessMaxPercent));
+  brightness_view.set(percent);
 }
 
 // The Tab5's side button: the next of 25/50/75/100 % above the current level.
 static void brightness_step() {
   std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-  const int32_t now = lv_subject_get_int(&brightness_subject);
-  int32_t next = 25;
-  for (int32_t level : {25, 50, 75, 100}) {
-    if (level > now) {
-      next = level;
-      break;
-    }
-  }
-  lv_subject_set_int(&brightness_subject, next);
+  brightness_view.step();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -848,12 +591,8 @@ static void brightness_step() {
 // MIB reported and nothing converts again.
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr uint32_t kClockPollMs = 1000;
 static constexpr int64_t kClockMaxDriftS = 2; // disagree by more and the MCB wins
 static std::atomic<bool> clock_valid{false};
-static lv_subject_t clock_subject;
-static char clock_buf[8];
-static char clock_prev_buf[8];
 
 // Any task.
 static void clock_set(const std::tm &local) {
@@ -889,110 +628,21 @@ static void clock_note_mcb_time(const rammp::MibStatus &status) {
   }
 }
 
-// LVGL task.
-static void clock_poll_cb(lv_timer_t *) {
-  char text[sizeof(clock_buf)] = "--:--";
-  if (clock_valid) {
-    const time_t now = time(nullptr);
-    std::tm t{};
-    gmtime_r(&now, &t);
-    hmi::format::clock_text(t, text);
-  }
-  if (strcmp(lv_subject_get_string(&clock_subject), text) != 0) {
-    lv_subject_copy_string(&clock_subject, text);
-  }
-}
-
 // The TopBar's link label: what RTPS runs over. The design's "BT · WI-FI" is only
 // a placeholder; it is set from the setting before rtps_comms_start, then from the
 // link it brought up (WiFi with no network known runs Ethernet).
-static lv_subject_t link_subject;
-static char link_buf[16];
-static char link_prev_buf[16];
-
 static const char *link_text(NetLink link) {
   return hmi::format::link_text(link == NetLink::WIFI ? hmi::format::Link::WIFI
                                                       : hmi::format::Link::ETHERNET);
 }
 
-// The chair's battery in the top bar, from the MIB's /base/battery_state. The Tab5 has none
-// of its own (PoE powered). battery_pct_subject: 0..100, or BATTERY_NO_PERCENT while the MIB
-// sends a voltage but no percentage yet, or BATTERY_UNKNOWN with no fresh message. The text
-// is "63%", "25.1 V" or "--".
-static constexpr int64_t kBatteryStaleUs = 5'000'000; // no message for this long: "--"
-static constexpr uint32_t kBatteryPollMs = 1000;
-static constexpr lv_state_t kBatteryLowState = LV_STATE_USER_1;
-static lv_subject_t battery_pct_subject;
-static lv_subject_t battery_text_subject;
-static char battery_buf[12];
-static char battery_prev_buf[12];
-static std::atomic<int64_t> battery_rx_us{0}; // esp_timer time of the last message; 0 = never
-
-static bool battery_low() {
-  return hmi::format::battery_low(lv_subject_get_int(&battery_pct_subject));
-}
-
-// Bar and label: the level, and the warning colour (kBatteryLowState) below 20%.
-static void battery_bar_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *bar = lv_observer_get_target_obj(observer);
-  lv_bar_set_value(bar, std::max<int32_t>(lv_subject_get_int(&battery_pct_subject), 0),
-                   LV_ANIM_OFF);
-  if (battery_low()) {
-    lv_obj_add_state(bar, kBatteryLowState);
-  } else {
-    lv_obj_remove_state(bar, kBatteryLowState);
-  }
-}
-
-static void battery_label_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  if (battery_low()) {
-    lv_obj_add_state(label, kBatteryLowState);
-  } else {
-    lv_obj_remove_state(label, kBatteryLowState);
-  }
-}
-
-// Under lvgl_mutex.
-static void battery_show(int32_t pct, const char *text) {
-  lv_subject_copy_string(&battery_text_subject, text);
-  lv_subject_set_int(&battery_pct_subject, pct);
-}
-
-static void battery_poll_cb(lv_timer_t *) {
-  const int64_t rx = battery_rx_us.load();
-  if (lv_subject_get_int(&battery_pct_subject) != hmi::format::BATTERY_UNKNOWN &&
-      (rx == 0 || esp_timer_get_time() - rx > kBatteryStaleUs)) {
-    battery_show(hmi::format::BATTERY_UNKNOWN, "--");
-  }
-}
+// One instance of each serves every TopBar; bound from app_main and the screens built on demand.
+static constinit hmi::ui::TopBarView topbar_view({.clock_valid = &clock_valid});
+static constinit hmi::ui::BatteryView battery_view({.now_us = esp_timer_get_time});
 
 static void bind_topbar_labels(lv_obj_t *bar) {
-  if (bar != nullptr) {
-    lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_CLOCK), &clock_subject, nullptr);
-    lv_label_bind_text(ui_comp_get_child(bar, UI_COMP_TOPBAR_LINK), &link_subject, nullptr);
-    lv_obj_t *battery = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERY);
-    lv_obj_t *battery_pct = ui_comp_get_child(bar, UI_COMP_TOPBAR_BATTERYPCT);
-    const lv_color_t warn = lv_color_hex(kStatusOrange);
-    // part | state as a style selector (C++ will not OR two different enum types)
-    const auto low = [](lv_part_t part) {
-      return static_cast<lv_style_selector_t>(part) |
-             static_cast<lv_style_selector_t>(kBatteryLowState);
-    };
-    lv_obj_set_style_bg_color(battery, warn, low(LV_PART_INDICATOR));
-    lv_obj_set_style_border_color(battery, warn, low(LV_PART_MAIN));
-    lv_obj_set_style_text_color(battery_pct, warn, low(LV_PART_MAIN));
-    // The generated label is right-aligned in a box ending right of the bar, so a longer
-    // text ("24.8 V") grew left over the icon. Anchor its left edge just past the bar and
-    // let it grow right instead (~100 px to the screen edge).
-    lv_obj_update_layout(bar);
-    lv_obj_set_width(battery_pct, LV_SIZE_CONTENT);
-    lv_obj_set_style_text_align(battery_pct, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
-    lv_obj_set_x(battery_pct, lv_obj_get_x(battery) + lv_obj_get_width(battery) + 12);
-    lv_label_bind_text(battery_pct, &battery_text_subject, nullptr);
-    lv_subject_add_observer_obj(&battery_pct_subject, battery_bar_observer, battery, nullptr);
-    lv_subject_add_observer_obj(&battery_pct_subject, battery_label_observer, battery_pct, nullptr);
-  }
+  topbar_view.bind(bar);
+  battery_view.bind(bar);
 }
 
 // One edge of the stick button, from the GPIO or from the remote UI channel --
@@ -1006,7 +656,7 @@ static void bind_topbar_labels(lv_obj_t *bar) {
 // control (on the Drive screen: opened the menu) at the start of every hold.
 // kSelectMaxUs is a hold's grace period, so a press short enough to select
 // never starts a hold filling, and one long enough to fill never selects.
-static constexpr int64_t kSelectMaxUs = 500 * 1000; // == kBarGraceMs
+static constexpr int64_t kSelectMaxUs = 500 * 1000; // == hmi::ui::HOLD_GRACE_MS
 static void stick_button_edge(bool active) {
   // lv_subject_set_int runs the observers synchronously on this task, and they
   // touch widgets, so this needs the LVGL lock
@@ -1014,7 +664,7 @@ static void stick_button_edge(bool active) {
 
   // the panel follows every edge, so contact bounce can't strand it blue: the
   // last edge always wins
-  lv_subject_set_int(&button_pressed_subject, active);
+  lv_subject_set_int(joystick_view.pressed(), active);
   // undebounced on purpose: the MCB wants the raw line state, and this is the
   // same every-edge signal the panel follows
   joy_button_pressed.store(active);
@@ -1036,7 +686,7 @@ static void stick_button_edge(bool active) {
   static int64_t last_press_us = 0;
   if (active && (now - last_press_us) > 30000) {
     last_press_us = now;
-    lv_subject_set_int(&button_count_subject, lv_subject_get_int(&button_count_subject) + 1);
+    lv_subject_set_int(joystick_view.count(), lv_subject_get_int(joystick_view.count()) + 1);
   }
 }
 
@@ -1059,7 +709,7 @@ static void init_cues(const hmi::feedback::Haptics::Config &haptics_config);
 /////////////////////////////////////////////////////////////////////////////
 // Push-and-hold gestures
 //
-// Three places in the HMI ask the user to hold an input for kHoldMs before
+// Three places in the HMI ask the user to hold an input for HOLD_MS before
 // something happens:
 //
 //   LockedScreen   stick forward   enters driving mode  -> DriveScreen
@@ -1090,19 +740,10 @@ static void init_cues(const hmi::feedback::Haptics::Config &haptics_config);
 // nothing moves: the stick only drives from Drive (stick_drives).
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr uint32_t kHoldMs = 1000; // hold time to fill a gesture widget
-// Dead time before a hold starts filling. The stick button doubles as select,
-// and a select is a press shorter than this (kSelectMaxUs), so a tap never
-// ticks a fill up and snaps it back.
-static constexpr uint32_t kBarGraceMs = 500;
-static constexpr int32_t kHoldMax = 100; // arc/bar range (LVGL's default)
 // Beat between the unlock landing and the Drive screen dissolving in, so the
 // unlocked padlock is legible rather than a flash.
 static constexpr uint32_t kUnlockAdvanceMs = 1000;
-// Poll cadence for the inputs. Matched to the ADC task's 33 ms period: joy_key
-// cannot change faster than that, so a shorter period would only burn LVGL task
-// time re-reading the same value.
-static constexpr uint32_t kHoldPollMs = 33;
+using hmi::ui::HoldGesture;
 
 // Whether each input is currently released, and so free to start a new hold.
 //
@@ -1113,82 +754,6 @@ static constexpr uint32_t kHoldPollMs = 33;
 // roll on into the Drive screen's exit hold, which watches the same button.
 static bool joy_button_armed = true;
 static bool joy_up_armed = true; // the stick held forward, the other way to drive
-
-// progress and holding carry default member initializers rather than being
-// spelled out at each definition below: the three gestures differ only in the
-// four fields that follow, and -Wmissing-field-initializers is happy with a
-// defaulted member but not with an omitted one.
-struct HoldGesture {
-  lv_subject_t progress{}; // 0..kHoldMax; the arc/bar is bound to this
-  bool *armed;             // the input's "released since the last completion"
-  bool (*is_held)();       // is the input held right now (sampled on LVGL task)
-  bool (*applies)();       // is this gesture live on the current screen/page
-  void (*completed)();     // what a full hold does
-  uint32_t grace_ms = 0;   // dead time before the widget starts filling
-  bool holding = false;    // edge detector for is_held && applies
-};
-
-static void hold_anim_exec_cb(void *var, int32_t value) {
-  lv_subject_set_int(&static_cast<HoldGesture *>(var)->progress, value);
-}
-
-// Cancels any in-flight fill and empties the widget. The gesture doubles as the
-// animation's `var`, so it is also the handle lv_anim_delete matches on.
-static void hold_reset(HoldGesture *g) {
-  lv_anim_delete(g, hold_anim_exec_cb);
-  lv_subject_set_int(&g->progress, 0);
-}
-
-static void hold_anim_completed_cb(lv_anim_t *a) {
-  auto *g = static_cast<HoldGesture *>(lv_anim_get_user_data(a));
-  // Disarm before running the action: `completed` navigates, and the input is
-  // still held at this instant, so whatever gesture watches that input on the
-  // far side must not read the same unbroken hold as a fresh one.
-  *g->armed = false;
-  g->holding = false;
-  // Deleting the animation from inside its own completed_cb (via hold_reset) is
-  // safe and expected: lv_anim.c removes it from the list before calling us,
-  // and anim_timer explicitly re-reads the list afterwards.
-  hold_reset(g);
-  // Confirmation feedback, the same for all three. Both calls are non-blocking
-  // - one short I2C burst, and one xStreamBufferSend with a zero timeout - so
-  // neither holds the LVGL task for the duration of the effect it starts.
-  haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
-  play_click();
-  g->completed();
-}
-
-// Runs on the LVGL task rather than the ADC/button tasks that produce the
-// inputs: everything here is LVGL state, and this way each animation is created
-// and destroyed on the task that runs it.
-static void hold_poll(HoldGesture *g) {
-  const bool held = g->is_held();
-  if (!held) {
-    *g->armed = true;
-  }
-  const bool hold = held && *g->armed && g->applies();
-  if (hold == g->holding) {
-    return;
-  }
-  g->holding = hold;
-  if (!hold) {
-    hold_reset(g);
-    return;
-  }
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, g);
-  lv_anim_set_user_data(&a, g);
-  lv_anim_set_exec_cb(&a, hold_anim_exec_cb);
-  lv_anim_set_values(&a, 0, kHoldMax);
-  lv_anim_set_duration(&a, kHoldMs);
-  // The delay holds act_time negative, so the exec callback does not run and the
-  // widget stays empty until it elapses. Completion lands at grace + duration,
-  // which is what a gesture with a grace period costs in total.
-  lv_anim_set_delay(&a, g->grace_ms);
-  lv_anim_set_completed_cb(&a, hold_anim_completed_cb);
-  lv_anim_start(&a);
-}
 
 // The stick's own button. Reads the level the button callback mirrors out, not
 // the edge-latched select_key: a hold gesture needs to know the button is still
@@ -1226,9 +791,6 @@ static bool drive_start_held() { return drive_start_stick() ? joy_up_held() : jo
 // hold) or not (a fault, the link), and drive_screen_follow_state brings the
 // Locked screen back with the reason on its banner.
 
-static constexpr int32_t kShackleRisePx = 30; // spec 01b: 103 px -> 133 px, bottom fixed
-static constexpr uint32_t kRingSpinMs = 900;  // one turn of the waiting arc
-static constexpr int32_t kRingWaitArc = 25;   // how much of the ring goes round
 static constexpr uint32_t kUnlockDissolveMs = 280;
 
 // One-shot, armed by the unlock and cancelled by a re-lock that beats it. Held
@@ -1236,53 +798,13 @@ static constexpr uint32_t kUnlockDissolveMs = 280;
 // window would otherwise be immediately undone by the advance it left running.
 static lv_timer_t *unlock_advance_timer = nullptr;
 
-// Asked the MIB to drive, no answer yet: the ring is going round.
-static bool lock_waiting = false;
-// The shackle's resting geometry, read from the export at wiring time.
-static int32_t shackle_rest_y = 0;
-static int32_t shackle_rest_h = 0;
+static constinit hmi::ui::LockView lock_view({.locked = &locked_subject});
 
 // The Drive screen, dissolving in one second after the unlock landed.
 static void unlock_advance_cb(lv_timer_t *) {
   unlock_advance_timer = nullptr; // repeat_count 1: LVGL deletes it after this
   _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
                     &ui_DriveScreen_screen_init);
-}
-
-static void ring_spin_cb(void *ring, int32_t angle) {
-  lv_arc_set_rotation(static_cast<lv_obj_t *>(ring), angle);
-}
-
-// The ring and the padlock back at rest: empty, shackle down.
-static void lock_visual_rest() {
-  lock_waiting = false;
-  lv_anim_delete(ui_LockRing, ring_spin_cb);
-  lv_arc_set_rotation(ui_LockRing, 270);
-  lv_arc_set_value(ui_LockRing, 0);
-  lv_obj_set_y(ui_Shackle, shackle_rest_y);
-  lv_obj_set_height(ui_Shackle, shackle_rest_h);
-}
-
-// Asked the MIB and waiting: a quarter of the ring goes round until it answers.
-static void lock_visual_wait() {
-  lock_waiting = true;
-  lv_arc_set_value(ui_LockRing, kRingWaitArc);
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, ui_LockRing);
-  lv_anim_set_exec_cb(&a, ring_spin_cb);
-  lv_anim_set_values(&a, 270, 270 + 360);
-  lv_anim_set_duration(&a, kRingSpinMs);
-  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-  lv_anim_start(&a);
-}
-
-// While nothing else is showing, the ring follows the hold (stick or button:
-// only the one "Start driving" picks ever fills).
-static void lock_ring_hold_observer(lv_observer_t *, lv_subject_t *subject) {
-  if (!lock_waiting && lv_subject_get_int(&locked_subject) != 0) {
-    lv_arc_set_value(ui_LockRing, lv_subject_get_int(subject));
-  }
 }
 
 // Locks or unlocks the HMI. Callers must hold lvgl_mutex: writing a subject runs
@@ -1300,7 +822,7 @@ static void set_locked(bool locked) {
     unlock_advance_timer = nullptr;
   }
   if (locked) {
-    lock_visual_rest();
+    lock_view.rest();
     _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
                       &ui_LockedScreen_screen_init);
   } else {
@@ -1318,11 +840,11 @@ static void lock_open();
 
 // The Locked screen's hold applies only while there is something to ask -- a
 // MIB that is not ready gets the refusal once the push is a hold instead
-// (entry_refusal_poll), rather than a ring that fills for a second and then
+// (RefusalView::poll), rather than a ring that fills for a second and then
 // says no.
 static bool unlock_applies() {
-  return lv_subject_get_int(&locked_subject) != 0 && !lock_waiting &&
-         lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr && mcb_ready();
+  return lv_subject_get_int(&locked_subject) != 0 && !lock_view.waiting() &&
+         lv_screen_active() == ui_LockedScreen && !nav_view.menu_is_open() && mcb_ready();
 }
 
 // Holding the stick forward on the Locked screen: how driving is asked for by
@@ -1333,7 +855,7 @@ static HoldGesture unlock_stick_gesture{
     .is_held = joy_up_held,
     .applies = [] { return drive_start_stick() && unlock_applies(); },
     .completed = [] { activate_drive(); },
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 // Or the stick button: the same hold that leaves driving on Drive (and so the
@@ -1345,7 +867,7 @@ static HoldGesture unlock_button_gesture{
     .completed = [] { activate_drive(); },
     // The button doubles as select (a tap opens the menu from the key), so a
     // tap must not tick the ring.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1363,13 +885,11 @@ static HoldGesture unlock_button_gesture{
 
 // SettingsScreen, defined with its rows further down. The actuators
 // page comes after the settings_spec.h pages.
-static constexpr int32_t kActuatorsPage = SETTINGS_PAGE_COUNT;
+static constexpr int32_t kActuatorsPage = hmi::ui::SettingsView::ACTUATORS_PAGE;
 static void setting_page_open(int32_t page);
 static void settings_screen_ensure();
 static void actions_screen_ensure();
-static void actions_open();
 static void diagnostics_screen_ensure();
-static void diagnostics_open();
 
 // Is the MCB currently telling us the chair is fit to drive, or to move the
 // seat? Requires a live
@@ -1378,7 +898,7 @@ static void diagnostics_open();
 // driving from the Drive screen, with another node blending in.
 static bool mcb_ready() {
   const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-  return lv_subject_get_int(&estop_subject) == kEStopNone &&
+  return estop_cause() == EStopCause::NONE &&
          static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
              RtpsLinkState::CONNECTED &&
          (state == rammp::MibSystemState::IDLE || state == rammp::MibSystemState::ENABLED ||
@@ -1388,7 +908,7 @@ static bool mcb_ready() {
 // The MIB disables manual seat control while it is driving, so the seat screen asks for
 // more than mcb_ready(): IDLE exactly. INITIALIZING and ERROR are barred by both.
 static bool seat_ready() {
-  return lv_subject_get_int(&estop_subject) == kEStopNone &&
+  return estop_cause() == EStopCause::NONE &&
          static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
              RtpsLinkState::CONNECTED &&
          static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject)) ==
@@ -1409,390 +929,59 @@ static std::optional<rammp::MibSystemState> mib_mode() {
   return std::nullopt;
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// Saying why driving is not permitted
-//
-// One cause, several ErrorBanners. On the Locked screen, and on the screens a
-// menu refusal can happen over: why a request to drive, or to open Seat
-// Functions, was refused - the unlock hold is gated in applies(), so a refused
-// one otherwise does nothing at all. On the DriveScreen and the SeatScreen: why
-// it was cut short, by the link dropping or the MCB faulting. All word the
-// cause from hmi_rtps_spec.hpp.
-//
-// entry_refused_subject records only THAT a request was refused. The banners work
-// out WHY from the link and state subjects whenever any of them changes, so
-// they always name the current cause - cable back in but no DHCP lease yet,
-// say - rather than the one at the moment it first went wrong.
-/////////////////////////////////////////////////////////////////////////////
+// Saying why driving is not permitted (hmi_ui/refusal_view.hpp).
+using hmi::ui::Refused;
 
-static constexpr uint32_t kDriveRefusedShowMs = 3000; // how long one refusal stays up
-static constexpr uint32_t kExitRefusedShowMs = 2000;  // a refused exit gets its own dwell
-// Which push was refused, so the panel can say which.
-enum : int32_t {
-  kRefusedNone = 0,
-  kRefusedDrive = 1, // a push barred before it was sent; the cause is read live
-  kRefusedSeat = 2,
-  // These three are the MIB's own doing, so they stay up for their whole window
-  // rather than clearing the moment mcb_ready() comes back true - the chair being
-  // fine again is exactly what makes them worth reading.
-  kRefusedDriveNotGranted = 3, // asked to drive, never got ENABLED
-  kRefusedDriveStopped = 4,    // was driving, the MIB stopped it
-  kRefusedExit = 5,            // asked to stop, the MIB is still driving
-  kRefusedDriveLost = 6,       // was driving, then the link went; cause read live
-  // Drive picked from the menu while the MCB could not drive. Like kRefusedSeat:
-  // no push holds it up, so it stays its window unless the cause clears.
-  kRefusedDriveMenu = 7,
-  // Asked for push assist (the Skunk Works tile), never got PUSH_ASSIST. The MIB's
-  // own doing, like kRefusedDriveNotGranted.
-  kRefusedPushAssist = 8,
+static constinit hmi::ui::RefusalView refusal_view({
+    .shared = &shared_subjects,
+    .estop = &estop_subject,
+    .estop_fresh = &estop_latch_fresh_subject,
+    .estop_remote_text = estop_remote_text,
+    .wifi = [] { return rtps_comms_net_link() == NetLink::WIFI; },
+    .mcb_ready = mcb_ready,
+    .mib_mode = mib_mode,
+    .start_is_stick = drive_start_stick,
+    .start_held = drive_start_held,
+    .menu_open = [] { return nav_view.menu_is_open(); },
+    .play_warning = [] { play_refusal(true); },
+    .refuse = refusal_feedback,
+    .now_us = esp_timer_get_time,
+});
+
+// Navigation, as the views see it.
+static constexpr hmi::ui::NavPort nav_port{
+    .to_key = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
+    .use_group =
+        hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{
+            [](lv_group_t *g, const lv_obj_t *screen) { nav_view.use_group(g, screen); }},
+    .focus_ring = hmi::ui::NavView::focus_ring,
 };
-static lv_subject_t entry_refused_subject; // kRefused*; panel up unless None
-// Created paused and re-armed by each refusal, like haptic_label_timer, so a
-// second push restarts the countdown rather than stacking a timer.
-static lv_timer_t *entry_refused_timer = nullptr;
+static void screen_loaded_cb(lv_event_t *e) { nav_view.arrive(lv_event_get_target_obj(e)); }
 
-static_assert(sizeof(rammp::kHmiEthFailedText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiLinkDownText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiWifiFailedText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiWifiDownText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiNoIpText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiNoPeerText) <= rammp::kErrorTextLen,
-              "refusal body outgrows the banner it shares with MCB faults");
-static_assert(sizeof(rammp::kHmiEthFailedFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiLinkDownFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiWifiFailedFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiWifiDownFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiNoIpFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiNoPeerFooter) <= rammp::kErrorFooterLen,
-              "refusal footer outgrows the banner it shares with MCB faults");
-
-struct RefusalText {
-  const char *body;
-  const char *footer;
-};
-
-static RefusalText link_refusal_text(RtpsLinkState link) {
-  const bool wifi = rtps_comms_net_link() == NetLink::WIFI;
-  switch (link) {
-  case RtpsLinkState::NET_FAILED:
-    return wifi ? RefusalText{rammp::kHmiWifiFailedText, rammp::kHmiWifiFailedFooter}
-                : RefusalText{rammp::kHmiEthFailedText, rammp::kHmiEthFailedFooter};
-  case RtpsLinkState::LINK_DOWN:
-    return wifi ? RefusalText{rammp::kHmiWifiDownText, rammp::kHmiWifiDownFooter}
-                : RefusalText{rammp::kHmiLinkDownText, rammp::kHmiLinkDownFooter};
-  case RtpsLinkState::NO_IP:
-    return {rammp::kHmiNoIpText, rammp::kHmiNoIpFooter};
-  case RtpsLinkState::NO_PEER:
-    return {rammp::kHmiNoPeerText, rammp::kHmiNoPeerFooter};
-  case RtpsLinkState::CONNECTED:
-    break;
-  }
-  return {"", ""}; // only asked when not CONNECTED
+// One screen's chrome. One call for all of it, because a screen whose band, TopBar and
+// menu do not all get bound shows a frozen readout.
+static void bind_chrome(lv_obj_t *band, lv_obj_t *bar, lv_obj_t *key, lv_obj_t *overlay) {
+  status_band.bind(band);
+  rtps_label.bind(bar);
+  bind_topbar_labels(bar);
+  nav_view.attach_chrome(key, overlay, band);
 }
 
-// Fills an ErrorBanner with why driving is not permitted right now. The
-// titles are the caller's, because the same cause reads differently as a
-// refused push and as a drive cut short; so is visibility.
-static void fill_drive_blocked_panel(lv_obj_t *panel, const char *link_title,
-                                     const char *mcb_title) {
-  lv_obj_t *title = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERTITLE);
-  lv_obj_t *body = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERMESSAGE);
-  lv_obj_t *footer = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERFOOTER);
-
-  // The e-stop outranks everything, as in mcb_ready(): whatever else is wrong,
-  // that is what stops the chair, and it needs the MIB to clear.
-  if (const int32_t estop = lv_subject_get_int(&estop_subject); estop != kEStopNone) {
-    const char *text = estop == kEStopLocal    ? rammp::kHmiEStopLocalText
-                       : estop == kEStopRemote ? estop_remote_text
-                       : estop == kEStopFault  ? rammp::kHmiEStopFaultText
-                                               : rammp::kHmiEStopLinkText;
-    lv_label_set_text(title,
-                      estop == kEStopNoLink ? rammp::kHmiEStopLinkTitle : rammp::kHmiEStopTitle);
-    lv_label_set_text(body, text);
-    lv_label_set_text(footer, estop == kEStopFault    ? rammp::kHmiEStopFaultFooter
-                              : estop == kEStopNoLink ? rammp::kHmiEStopLinkFooter
-                                                      : rammp::kHmiEStopFooter);
-    return;
-  }
-
-  // The link comes first, as in mcb_ready(): with no live link the state
-  // subject is only the last thing the MCB said, not what it is saying now.
-  const auto link = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject));
-  if (link != RtpsLinkState::CONNECTED) {
-    const RefusalText text = link_refusal_text(link);
-    lv_label_set_text(title, link_title);
-    lv_label_set_text(body, text.body);
-    lv_label_set_text(footer, text.footer);
-  } else {
-    const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-    const char *error_text = lv_subject_get_string(&error_text_subject);
-    lv_label_set_text(title, mcb_title);
-    if (error_text[0] != '\0') {
-      lv_label_set_text(body, error_text);
-    } else {
-      lv_label_set_text_fmt(body, rammp::kHmiMcbNoTextFmt, static_cast<unsigned>(state),
-                            rammp::to_string(state));
-    }
-    lv_label_set_text(footer, lv_subject_get_string(&error_footer_subject));
-  }
-}
-
-// Fills a panel with a reason that is the MIB's own: its error_message when it sent
-// one, and the given fallback when it did not. Used for the refusals that happen with
-// the link up, where fill_drive_blocked_panel's "what is wrong with the link" half has
-// nothing to say.
-static void fill_mib_reason_panel(lv_obj_t *panel, const char *title, const char *fallback_body,
-                                  const char *fallback_footer) {
-  lv_obj_t *title_label = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERTITLE);
-  lv_obj_t *body = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERMESSAGE);
-  lv_obj_t *footer = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERFOOTER);
-  const char *error_text = lv_subject_get_string(&error_text_subject);
-  const char *error_footer = lv_subject_get_string(&error_footer_subject);
-
-  lv_label_set_text(title_label, title);
-  lv_label_set_text(body, error_text[0] != '\0' ? error_text : fallback_body);
-  lv_label_set_text(footer, error_footer[0] != '\0' ? error_footer : fallback_footer);
-}
-
-// Fills a panel with the MIB mode in force (mib_mode), if any. Returns whether
-// there was one, so the caller shows the panel.
-static bool fill_mib_mode_panel(lv_obj_t *panel) {
-  const auto mode = mib_mode();
-  if (!mode) {
-    return false;
-  }
-  // While the latch's own messages arrive they are the e-stop's word: estop_subject has
-  // already shown it, and cleared it on release. MibStatus is slower (2 Hz), so for up to
-  // 500 ms after a release it still says ESTOP; without this, its banner flashes up just
-  // as the stop clears. With no e-stop messages, MibStatus is all there is, so it shows.
-  if (*mode == rammp::MibSystemState::ESTOP &&
-      lv_subject_get_int(&estop_latch_fresh_subject) != 0) {
-    return false;
-  }
-  switch (*mode) {
-  case rammp::MibSystemState::ESTOP:
-    fill_mib_reason_panel(panel, rammp::kHmiEStopTitle, rammp::kHmiMibEStopText,
-                          rammp::kHmiEStopFooter);
-    break;
-  case rammp::MibSystemState::PUSH_ASSIST:
-    // The footer names what ends it, which is whatever "Start driving" picks.
-    fill_mib_reason_panel(panel, rammp::kHmiPushAssistTitle, rammp::kHmiPushAssistText,
-                          drive_start_stick() ? rammp::kHmiPushAssistStickFooter
-                                              : rammp::kHmiPushAssistButtonFooter);
-    break;
-  default:
-    fill_mib_reason_panel(panel, rammp::kHmiAutonomousTitle, rammp::kHmiAutonomousText,
-                          rammp::kHmiAutonomousFooter);
-    break;
-  }
-  return true;
-}
-
-// Binds `cb` on `panel` to every subject the cause depends on, so the subject
-// argument each observer gets is ignored: whichever fired, the answer depends
-// on all of them.
-static void bind_to_drive_blocked_cause(lv_obj_t *panel, lv_observer_cb_t cb) {
-  keep_overlay_fill(panel);
-  for (lv_subject_t *subject : {&estop_subject, &estop_latch_fresh_subject, &rtps_link_subject,
-                                &mib_state_subject, &error_text_subject, &error_footer_subject}) {
-    lv_subject_add_observer_obj(subject, cb, panel, nullptr);
-  }
-}
-
-// Shows or hides a banner, sounding the refusal when one comes up on the
-// screen in front: a warning or an error arriving is heard as well as read.
-// Only on the rise, because every cause subject re-runs the observers.
-static void banner_show(lv_obj_t *panel, bool up) {
-  const bool was_up = !lv_obj_is_hidden(panel);
-  lv_obj_set_hidden(panel, !up);
-  if (up && !was_up && lv_obj_get_screen(panel) == lv_screen_active()) {
-    play_refusal(true);
-  }
-}
-
-// Locked, and the screens a menu refusal lands on. Says which request was
-// refused, and hides itself the moment
-// the MCB is ready again, so it never claims a fault that has already cleared.
-static void entry_refused_panel_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  // Every show and hide goes through here. On the Locked screen the banner
-  // takes the top of the body, which is where the padlock is, and half a
-  // padlock under a fault reads as a drawing glitch -- so the padlock and its
-  // ring step aside while the banner is up.
-  auto shown = [panel](bool up) {
-    banner_show(panel, up);
-    if (panel == ui_ErrorBanner2) {
-      for (lv_obj_t *art : {ui_LockRing, ui_Shackle, ui_LockBody, ui_LockKeyhole}) {
-        lv_obj_set_hidden(art, up);
-      }
-      // Nothing drives from the push assist screen, so it does not say how to.
-      lv_obj_set_hidden(ui_DriveHint, up && mib_mode() == rammp::MibSystemState::PUSH_ASSIST);
-    }
-  };
-  // An engaged e-stop is up for as long as it holds, asked or not: it is the one
-  // warning that must never wait for a push to be seen.
-  if (lv_subject_get_int(&estop_subject) != kEStopNone) {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkRefusedTitle, rammp::kHmiMcbRefusedTitle);
-    shown(true);
-    return;
-  }
-  // The MIB's own modes, the same way: up while the MIB reports them, and they
-  // say why any refusal behind them happened.
-  if (fill_mib_mode_panel(panel)) {
-    shown(true);
-    return;
-  }
-  const int32_t refused = lv_subject_get_int(&entry_refused_subject);
-  if (refused == kRefusedNone || refused == kRefusedExit) {
-    // kRefusedExit belongs to the DriveScreen's own panel, not this one.
-    shown(false);
-    return;
-  }
-  // The MIB's own refusals: shown for their window whatever the state says now,
-  // because "driving stopped" is worth reading precisely when all is well again.
-  if (refused == kRefusedDriveNotGranted || refused == kRefusedDriveStopped) {
-    const bool stopped = refused == kRefusedDriveStopped;
-    // "Again" means whichever hold "Start driving" picks.
-    const char *const stopped_footer =
-        drive_start_stick() ? rammp::kHmiDriveStoppedPushFooter : rammp::kHmiDriveStoppedFooter;
-    fill_mib_reason_panel(panel,
-                          stopped ? rammp::kHmiDriveStoppedTitle : rammp::kHmiDriveNotGrantedTitle,
-                          stopped ? rammp::kHmiDriveStoppedText : rammp::kHmiDriveNotGrantedText,
-                          stopped ? stopped_footer : rammp::kHmiDriveNotGrantedFooter);
-    shown(true);
-    return;
-  }
-  if (refused == kRefusedPushAssist) {
-    fill_mib_reason_panel(panel, rammp::kHmiPushAssistRefusedTitle,
-                          rammp::kHmiPushAssistRefusedText, rammp::kHmiDriveNotGrantedFooter);
-    shown(true);
-    return;
-  }
-  if (mcb_ready()) {
-    shown(false);
-    return;
-  }
-  if (refused == kRefusedSeat) {
-    fill_drive_blocked_panel(panel, rammp::kHmiSeatLinkRefusedTitle,
-                             rammp::kHmiSeatMcbRefusedTitle);
-  } else if (refused == kRefusedDriveLost) {
-    fill_drive_blocked_panel(panel, rammp::kHmiDriveLostLinkTitle, rammp::kHmiDriveLostMcbTitle);
-  } else {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkRefusedTitle, rammp::kHmiMcbRefusedTitle);
-  }
-  shown(true);
-}
-
-static void bind_entry_refused_panel(lv_obj_t *panel) {
-  keep_overlay_fill(panel);
-  if (panel == nullptr) {
-    return;
-  }
-  lv_subject_add_observer_obj(&entry_refused_subject, entry_refused_panel_observer, panel, nullptr);
-  bind_to_drive_blocked_cause(panel, entry_refused_panel_observer);
-}
-
-// DriveScreen and SeatScreen. No push to wait for here: entry already required a live
-// link and an OK state, so anything else means it was lost mid-drive. The banner stays up for as
-// long as that lasts rather than timing out, and clears by itself when the link and state recover.
-// A state neither board knows counts as not OK (mcb_ready compares against OK), so it raises the
-// banner rather than silently hiding it.
-static void drive_screen_warning_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  // The e-stop before a refused exit: it is the reason the chair is stopping.
-  if (lv_subject_get_int(&estop_subject) != kEStopNone) {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-    banner_show(panel, true);
-    return;
-  }
-  // A MIB mode is not a fault: say which, for the moment before Locked takes over.
-  if (fill_mib_mode_panel(panel)) {
-    banner_show(panel, true);
-    return;
-  }
-  // A refused exit: the MIB is still driving, so the screen stays and says why.
-  if (lv_subject_get_int(&entry_refused_subject) == kRefusedExit &&
-      lv_screen_active() == ui_DriveScreen) {
-    fill_mib_reason_panel(panel, rammp::kHmiExitRefusedTitle, rammp::kHmiExitRefusedText,
-                          rammp::kHmiExitRefusedFooter);
-    banner_show(panel, true);
-    return;
-  }
-  if (mcb_ready()) {
-    banner_show(panel, false);
-    return;
-  }
-  fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-  banner_show(panel, true);
-}
-
-static void bind_mcb_lost_panel(lv_obj_t *panel) {
-  keep_overlay_fill(panel);
-  if (panel == nullptr) {
-    return;
-  }
-  // Also on the refusal subject: a refused exit is raised with the link and state
-  // unchanged, so nothing else would bring this panel back.
-  lv_subject_add_observer_obj(&entry_refused_subject, drive_screen_warning_observer, panel,
-                              nullptr);
-  bind_to_drive_blocked_cause(panel, drive_screen_warning_observer);
-}
-
-static void entry_refused_clear() {
-  lv_timer_pause(entry_refused_timer);
-  lv_subject_set_int(&entry_refused_subject, 0);
-}
-
-static void entry_refused_timer_cb(lv_timer_t *) { entry_refused_clear(); }
-
-// Defined below, with the drive gestures that raise most of these.
-static void entry_refused_show(int32_t which, uint32_t show_ms);
-
-// Runs from hold_poll_cb, on the same input and cadence as the gesture it
-// shadows.
-static void entry_refusal_poll() {
-  // Holding the stick forward (or the button, per "Start driving") on the Locked
-  // screen is the unlock gesture, so a hold there with the MCB not ready is a
-  // refused attempt to drive. A hold, not a press: under kBarGraceMs the button
-  // is a tap, which only selects, and the stick a flick, which only moves focus.
-  // Once per press, timed here rather than read off the armed flags, which the
-  // gestures own and which cannot tell a fresh press from a held one.
-  static int64_t pressed_at_us = 0;
-  static bool refused_this_press = false;
-  const int64_t now = esp_timer_get_time();
-  if (!drive_start_held()) {
-    pressed_at_us = 0;
-    refused_this_press = false;
-  } else if (pressed_at_us == 0) {
-    pressed_at_us = now;
-  }
-  const bool pushed = pressed_at_us != 0 && !refused_this_press &&
-                      now - pressed_at_us >= static_cast<int64_t>(kBarGraceMs) * 1000;
-
-  const bool attempt = lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr &&
-                       lv_subject_get_int(&locked_subject) != 0;
-  const int32_t page = attempt ? kRefusedDrive : kRefusedNone;
-  const int32_t refused = lv_subject_get_int(&entry_refused_subject);
-  if (pushed && page != kRefusedNone && !mcb_ready()) {
-    // Through the helper, so this always gets its own dwell back after a refusal
-    // that asked for a shorter one.
-    refused_this_press = true;
-    entry_refused_show(page, kDriveRefusedShowMs);
-    // Distinct from the STRONG_CLICK a completed hold gives, so a refusal can
-    // be felt as well as read.
-    refusal_feedback();
-  } else if ((refused == kRefusedDrive && (refused != page || mcb_ready())) ||
-             ((refused == kRefusedSeat || refused == kRefusedDriveLost ||
-               refused == kRefusedDriveMenu) &&
-              mcb_ready())) {
-    // A refused drive is tied to the push on the Locked screen, so it goes
-    // with it. A refused seat comes from the menu -- no push to hold it up --
-    // so it stays its window (entry_refused_timer) unless the cause clears.
-    // Clear rather than merely hide, so a cause that clears and then recurs
-    // inside the window does not bring the panel back without a new push.
-    entry_refused_clear();
-  }
-}
+// The stick straight to the seat (hmi_ui/seat_control_view.hpp).
+using hmi::ui::SeatControlView;
+static constinit SeatControlView seat_control({
+    .nav = &nav_port,
+    .bind_chrome = bind_chrome,
+    // The seat screen's banner: the link or the MCB lost. Losing either takes the
+    // screen home anyway (drive_screen_follow_state), with the reason.
+    .bind_lost_banner = [](lv_obj_t *panel) { refusal_view.bind_lost_panel(panel); },
+    .screen_loaded = screen_loaded_cb,
+    .seat_ready = seat_ready,
+    .refuse = refusal_feedback,
+    .x = joystick_view.x(),
+    .y = joystick_view.y(),
+    .twist = joystick_view.twist(),
+});
 
 // The MIB decides whether the chair drives: the joystick asks with a DriveCommand and
 // shows the DriveScreen only once MibStatus says ENABLED. Two windows, because saying
@@ -1831,16 +1020,6 @@ static void drive_publish() {
 static void drive_ask(rammp::DriveRequest request) {
   drive_request.store(request);
   drive_publish();
-}
-
-// Both refusals read the same: see entry_refusal_poll. The dwell is the caller's,
-// because a refused exit is asked to stay up for less time than a refused entry, and
-// the timer is shared - so the period has to be set on every raise, not once.
-static void entry_refused_show(int32_t which, uint32_t show_ms) {
-  lv_subject_set_int(&entry_refused_subject, which);
-  lv_timer_set_period(entry_refused_timer, show_ms);
-  lv_timer_reset(entry_refused_timer);
-  lv_timer_resume(entry_refused_timer);
 }
 
 // Push assist rides DriveCommand as push_assist on a DISABLE (rammp-rtps#18: a DISABLE
@@ -1899,7 +1078,7 @@ static void push_assist_exit_then_open_menu() {
 // disagree with the chair, which is the one thing it must never do.
 //
 // Closing wants a live link as well as a state: with the link down the last state is
-// not news, so the screen stays up and drive_screen_warning_observer says the link is
+// not news, so the screen stays up and RefusalView::lost_observer says the link is
 // gone. Tipping someone off the driving screen on a blip is worse than the banner.
 static void drive_screen_follow_state() {
   const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
@@ -1912,8 +1091,8 @@ static void drive_screen_follow_state() {
   // Push assist is a screen of its own, the Locked one with the mode's banner, and it
   // is left only through the MIB: whatever else was up goes, the menu with it.
   if (connected && locked && state == rammp::MibSystemState::PUSH_ASSIST &&
-      (lv_screen_active() != ui_LockedScreen || nav_menu_open != nullptr)) {
-    nav_home();
+      (lv_screen_active() != ui_LockedScreen || nav_view.menu_is_open())) {
+    nav_view.home();
     return;
   }
   if (driving && locked) {
@@ -1940,14 +1119,14 @@ static void drive_screen_follow_state() {
     drive_exit_then_menu = false;
     // Before set_locked: an instant screen change loads the Locked screen, and
     // runs nav_arrive, inside it.
-    nav_menu_on_arrival = then_menu;
+    nav_view.open_menu_on_arrival(then_menu);
     set_locked(true);
     if (!asked && !mib_mode()) {
       // The link going is not the MIB deciding anything: say which it was.
-      // kRefusedDriveLost reads the cause live ("RTPS LINK") and clears when
-      // the MCB is back; kRefusedDriveStopped is the MIB's own decision. A MIB
+      // Refused::DRIVE_LOST reads the cause live ("RTPS LINK") and clears when
+      // the MCB is back; Refused::DRIVE_STOPPED is the MIB's own decision. A MIB
       // mode needs neither: its own banner says why.
-      entry_refused_show(connected ? kRefusedDriveStopped : kRefusedDriveLost, kDriveRefusedShowMs);
+      refusal_view.raise_banner(connected ? Refused::DRIVE_STOPPED : Refused::DRIVE_LOST);
     }
     return;
   }
@@ -1957,14 +1136,14 @@ static void drive_screen_follow_state() {
   if ((screen == ui_SeatScreen ||
        (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen)) &&
       !mcb_ready()) {
-    nav_home();
-    entry_refused_show(kRefusedSeat, kDriveRefusedShowMs);
+    nav_view.home();
+    refusal_view.raise_banner(Refused::SEAT);
     return;
   }
   // Asked, and the answer window has passed without ENABLED: the refusal is on
   // the banner (drive_wait_poll), so the ring stops going round.
-  if (locked && lock_waiting && drive_wait_warn_us == 0) {
-    lock_visual_rest();
+  if (locked && lock_view.waiting() && drive_wait_warn_us == 0) {
+    lock_view.rest();
   }
 }
 
@@ -1980,13 +1159,13 @@ static void drive_wait_poll() {
     // request stays latched, so a stop granted later is still their doing.
     drive_exit_until_us = 0;
     drive_exit_then_menu = false; // refused: no menu, even if it stops later
-    entry_refused_show(kRefusedExit, kExitRefusedShowMs);
+    refusal_view.raise_banner(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
   }
   if (drive_wait_warn_us != 0 && now >= drive_wait_warn_us) {
     // A MibStatus has been and gone and the chair still is not driving. That is as
     // much as can be known this early, and it is enough to say so.
     drive_wait_warn_us = 0;
-    entry_refused_show(kRefusedDriveNotGranted, kDriveRefusedShowMs);
+    refusal_view.raise_banner(Refused::DRIVE_NOT_GRANTED);
   }
   if (drive_wait_until_us == 0 || now < drive_wait_until_us) {
     return; // not waiting on a request, or still inside its window
@@ -2004,7 +1183,7 @@ static void drive_wait_poll() {
 // it is driving, and the deadline is only how long to wait before giving up.
 static void drive_request_enter() {
   if (!mcb_ready()) {
-    entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
+    refusal_view.raise_banner(Refused::DRIVE);
     return;
   }
   const int64_t now = esp_timer_get_time();
@@ -2018,32 +1197,27 @@ static void drive_request_enter() {
 // answers (drive_screen_follow_state opens the lock on ENABLED, and stops the
 // ring if the answer window passes without one).
 static void activate_drive() {
-  if (lv_subject_get_int(&locked_subject) == 0 || lock_waiting) {
+  if (lv_subject_get_int(&locked_subject) == 0 || lock_view.waiting()) {
     return; // already driving, or already asked
   }
   if (!mcb_ready()) {
-    lock_visual_rest();
-    entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
+    lock_view.rest();
+    refusal_view.raise_banner(Refused::DRIVE);
     refusal_feedback();
     return;
   }
   // Before the request: from here the stick drives only once it has been let go.
   stick_wait_centre.store(true);
-  lock_visual_wait();
+  lock_view.wait();
   drive_request_enter();
 }
 
 // The MIB said ENABLED: spec 01b, a hard cut. The ring closes, the shackle rises
-// kShackleRisePx with its bottom edge where it was, and
+// with its bottom edge where it was, and
 // set_locked(false) flips the band to ACTIVE and starts the one-second hold
 // before Drive dissolves in.
 static void lock_open() {
-  lock_waiting = false;
-  lv_anim_delete(ui_LockRing, ring_spin_cb);
-  lv_arc_set_rotation(ui_LockRing, 270);
-  lv_arc_set_value(ui_LockRing, kHoldMax);
-  lv_obj_set_y(ui_Shackle, shackle_rest_y - kShackleRisePx);
-  lv_obj_set_height(ui_Shackle, shackle_rest_h + kShackleRisePx);
+  lock_view.open();
   haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
   set_locked(false);
 }
@@ -2069,30 +1243,15 @@ static void drive_exit_ask(bool then_menu) {
 static HoldGesture drive_exit_gesture{
     .armed = &joy_button_armed,
     .is_held = joy_button_held,
-    .applies = [] { return lv_screen_active() == ui_DriveScreen && nav_menu_open == nullptr; },
+    .applies = [] { return lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open(); },
     // Ask only. drive_screen_follow_state closes the screen once the MIB actually
     // stops driving, so a MIB that does not stop cannot leave someone looking at the
     // main screen while the chair is still moving.
     .completed = [] { drive_exit_ask(false); },
     // The button doubles as select, so a tap would visibly tick the bar and
     // snap back without this.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
-
-// Which page of the seat screen is showing: 0 = the function buttons, 1 = the
-// adjustment panel over them (spec 04b).
-static int seat_page = 0;
-
-// Defined with the rest of the seat navigation below, which is where the button
-// grid it restores focus into is declared.
-static void seat_show_buttons_page();
-
-// Seat and Swivel on the seat screen: SeatControlScreen. Defined with
-// the screens built on demand.
-static void seat_control_open(SeatStick target);
-// Coming back from SeatControlScreen, the seat screen's cursor goes back to the
-// button that opened it rather than to the top. Set just before the change.
-static bool seat_control_returning = false;
 
 // Calibrate is press-and-HOLD, never a tap: a run takes the stick over for the
 // best part of a minute, so it should not start from a brush of the screen or
@@ -2105,25 +1264,9 @@ static bool seat_control_returning = false;
 // gesture's own cadence -- rather than tracked from the button's press events,
 // so there is no event to miss and nothing to keep in step. Both inputs feed
 // the one gesture and share its grace and fill time.
-static bool calibrate_touch_held() {
-  if (ui_CalibrateButton == nullptr || lv_screen_active() != ui_JoystickScreen) {
-    return false;
-  }
-  for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev != nullptr;
-       indev = lv_indev_get_next(indev)) {
-    if (lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER ||
-        lv_indev_get_state(indev) != LV_INDEV_STATE_PRESSED) {
-      continue;
-    }
-    lv_point_t point;
-    lv_indev_get_point(indev, &point);
-    if (lv_indev_search_obj(lv_screen_active(), &point) == ui_CalibrateButton) {
-      return true;
-    }
-  }
-  return false;
+static bool calibrate_held() {
+  return joy_button_held() || hmi::ui::touch_held_on(ui_JoystickScreen, ui_CalibrateButton);
 }
-static bool calibrate_held() { return joy_button_held() || calibrate_touch_held(); }
 
 // Its own "let go first" flag, not joy_button_armed: that one is shared with
 // drive_exit_gesture, whose poll sees the stick button up while a FINGER holds
@@ -2134,10 +1277,10 @@ static bool calibrate_armed = true;
 static HoldGesture calibrate_gesture{
     .armed = &calibrate_armed,
     .is_held = calibrate_held,
-    .applies = [] { return lv_screen_active() == ui_JoystickScreen && nav_menu_open == nullptr; },
+    .applies = [] { return lv_screen_active() == ui_JoystickScreen && !nav_view.menu_is_open(); },
     .completed = [] { joystick_cal_toggle(); },
     // The button doubles as select, so a tap must not tick the fill.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 // Three gestures, the first in two flavours. Everything else that used to be one
@@ -2150,182 +1293,34 @@ static HoldGesture *const kHoldGestures[] = {
     &calibrate_gesture,
 };
 
-static void hold_poll_cb(lv_timer_t *) {
-  // The self-test overlay owns the stick while it is up (see the keypad read in
-  // app_main). Cancel anything mid-fill rather than let it complete - and
-  // navigate - behind the overlay.
-  if (selftest_ui_visible()) {
-    for (HoldGesture *g : kHoldGestures) {
-      if (g->holding) {
-        g->holding = false;
-        hold_reset(g);
-      }
-    }
-    return;
-  }
-  entry_refusal_poll();
-  for (HoldGesture *g : kHoldGestures) {
-    hold_poll(g);
-  }
-}
+static constinit hmi::ui::HoldEngine hold_engine({
+    .confirm =
+        [] {
+          haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
+          play_click();
+        },
+    .overlay_up = selftest_ui_visible,
+    .before_poll = [] { refusal_view.poll(); },
+});
 
-/////////////////////////////////////////////////////////////////////////////
-// SeatScreen: joystick navigation of both pages
-//
-// The joystick walks each page as the grid the user sees rather than as the
-// flat list LVGL's own focus_next would give. Each page has its own group and
-// its own cursor:
-//
-//   function buttons                adjustment page (spec 04b)
-//   [ FB Tilt   ] [ Side Tilt   ]   [ < ]
-//   [ Elevation ] [ Translation ]   [     -     ] [     +     ]
-//   [ Static    ] [ Dynamic     ]   [ 0deg ] [ 15deg ] [ 25deg ]
-//
-// The rows are different lengths, which is why a grid carries a per-row count
-// rather than one column total. The ButtonGrid also serves the bench gate's
-// PIN pad.
-//
-// Picking one of the four function buttons names its motion on the adjustment
-// page and shows it over the buttons; "<", or left from the first column,
-// hides it again. The page's buttons step the motion or send it to a preset.
-/////////////////////////////////////////////////////////////////////////////
+static void hold_poll_cb(lv_timer_t *) { hold_engine.poll_all(kHoldGestures); }
 
-using hmi::ui::ButtonGrid;
-using hmi::ui::grid_key_cb;
-using hmi::ui::grid_sync_cursor;
-
-// Below either page's bottom row is the burger key. Left off the adjustment page's left edge
-// is "back", as "<" is.
-static ButtonGrid seat_buttons_grid{.off_bottom = hmi::ui::Fn<void()>{nav_to_key}};
-static ButtonGrid seat_adjust_grid{.left_edge_is_back = true,
-                                   .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
-                                   .off_left = hmi::ui::Fn<void()>{seat_show_buttons_page}};
-
-// Which seat function the SeatAdjustmentPanel is showing. A subject rather than
-// an lv_label_set_text from the click handler, so the label is reached the same
-// way as every other piece of UI state (see CLAUDE.md). Buffers are static for
-// the same reason the subject is — the subject stores its copy in them, and both
-// have to outlive the label bound to them.
-static char seat_function_buf[24];
-static char seat_function_prev_buf[24];
-static_assert(sizeof(seat_function_buf) > sizeof("Elevation"), "label buffer too small");
-static lv_subject_t seat_function_subject;
-
-// Which seat axis each function button adjusts. The buttons take the rows of
-// RAMMP_SEAT_AXIS_TABLE in order, so adding a row to the table is all it takes
-// to give the next button a job; -1 is a button with no row behind it, which
-// today is the Static/Dynamic pair on the third row.
-static constexpr int seat_button_axis(int row, int col) {
-  const int index = row * 2 + col;
-  return row < 2 && index < static_cast<int>(rammp::kSeatAxisCount) ? index : -1;
-}
-// The axis the adjustment page is showing; -1 until a function button is pressed.
-static int seat_selected_axis = -1;
-
-// All three defined with the settings rows further down, which own the seat
-// values and the path that asks the MCB to move one.
+// SeatScreen (hmi_ui/seat_view.hpp). The seat values and the path that asks the MIB to move
+// one are defined with the settings rows further down.
+// Raw value per actuator, in the table's units. Static: the rows' observers
+// point at them, and the MCB keeps them current with no page up.
+static lv_subject_t seat_axis_value[rammp::kSeatAxisCount];
 static void seat_step(size_t row, int direction);
 static void seat_request(rammp::SeatAxis axis, int32_t target);
-static void seat_angle_refresh();
 
-// A press on the adjustment page. "-" and "+" move the selected axis one step
-// from where the MCB last said it is; the three presets send the angle written
-// on their own label. Every one of them is an absolute target, so a preset and a
-// step are the same message and a lost one cannot leave the seat drifting.
-//
-// The preset reads its number off the label rather than from a table here, so
-// relabelling the button in SquareLine changes what it asks for with nothing in
-// the firmware to keep in step. The number is in the axis' display units - "15"
-// on a one-decimal axis is 15.0 degrees, raw 150.
-static int32_t seat_preset_target(size_t row, const lv_obj_t *label) {
-  const rammp::SeatAxisSpec &spec = rammp::kSeatAxes[row];
-  const char *text = lv_label_get_text(label);
-  int32_t whole = 0;
-  const bool negative = text != nullptr && *text == '-';
-  for (const char *c = negative ? text + 1 : text; c != nullptr && *c >= '0' && *c <= '9'; c++) {
-    whole = whole * 10 + (*c - '0');
-  }
-  for (uint8_t i = 0; i < spec.decimals; i++) {
-    whole *= 10;
-  }
-  return negative ? -whole : whole;
-}
-
-// Takes focus, then acts. Nothing happens before a function button has picked an
-// axis: the page can only be reached through one, but the cursor is not proof of
-// that on its own.
-static void grid_click_cb(lv_event_t *e) {
-  auto *button = lv_event_get_target_obj(e);
-  grid_sync_cursor(static_cast<ButtonGrid *>(lv_event_get_user_data(e)), button);
-  if (seat_selected_axis < 0) {
-    return;
-  }
-  const auto row = static_cast<size_t>(seat_selected_axis);
-  if (button == ui_SeatAdjustmentButton1 || button == ui_SeatAdjustmentButton2) {
-    seat_step(row, button == ui_SeatAdjustmentButton1 ? -1 : +1);
-    return;
-  }
-  // Named rather than reached with lv_obj_get_child: each button holds a
-  // container, and the label is inside that.
-  const lv_obj_t *label = button == ui_SeatAdjustmentButton3   ? ui_SeatAdjustmentButtonLabel3
-                          : button == ui_SeatAdjustmentButton4 ? ui_SeatAdjustmentButtonLabel4
-                          : button == ui_SeatAdjustmentButton5 ? ui_SeatAdjustmentButtonLabel5
-                                                               : nullptr;
-  if (label == nullptr) {
-    return; // a preset button the export no longer has
-  }
-  seat_request(rammp::kSeatAxes[row].id, seat_preset_target(row, label));
-}
-
-// Both a tap and the joystick button land here: with seat_group owning the
-// indev, LVGL raises LV_EVENT_CLICKED on the focused button for an ENTER key
-// exactly as it does for a touch release.
-//
-// user_data is the button's own label for the four live buttons and null for the
-// inert pair, so those only take focus.
-static void seat_click_cb(lv_event_t *e) {
-  lv_obj_t *button = lv_event_get_target_obj(e);
-  grid_sync_cursor(&seat_buttons_grid, button);
-
-  // The third row, Seat and Swivel: the stick straight to the seat.
-  if (button == ui_SeatButton5 || button == ui_SeatButton6) {
-    seat_control_open(button == ui_SeatButton5 ? SeatStick::SEAT : SeatStick::SWIVEL);
-    return;
-  }
-  auto *label = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
-  const int axis = seat_button_axis(seat_buttons_grid.row, seat_buttons_grid.col);
-  if (!label || axis < 0) {
-    return; // any button with no row in the table
-  }
-  lv_subject_copy_string(&seat_function_subject, lv_label_get_text(label));
-  // What the adjustment page's buttons and its two numbers now refer to.
-  seat_selected_axis = axis;
-  seat_angle_refresh();
-
-  // Spec 04b: the motion's own page, over the function buttons. The joystick
-  // moves across with it -- its own group -- onto "-" rather than the back
-  // button above, since adjusting is what the page is for.
-  lv_obj_set_hidden(ui_SeatAdjustmentPanel, false);
-  nav_use_group(seat_adjust_group, ui_SeatScreen);
-  seat_adjust_grid.row = 1;
-  seat_adjust_grid.col = 0;
-  lv_group_focus_obj(seat_adjust_grid.cell[1][0]);
-  seat_page = 1;
-}
-
-// Declared up with the seat grids, which are what call it. Also the back
-// button's, and the screen's arrival: the page left up on the last visit must
-// not greet the next one, or the stick's cursor sits on the function buttons
-// hidden underneath it.
-static void seat_show_buttons_page() {
-  lv_obj_set_hidden(ui_SeatAdjustmentPanel, true);
-  seat_page = 0;
-  nav_use_group(seat_group, ui_SeatScreen);
-  // Back to the button the user selected rather than the top-left one: the
-  // grid's cursor still holds it, and returning to where you were is less
-  // jarring than being bounced to the corner.
-  lv_group_focus_obj(seat_buttons_grid.cell[seat_buttons_grid.row][seat_buttons_grid.col]);
-}
+static constinit hmi::ui::SeatView seat_view({
+    .nav = &nav_port,
+    .values = seat_axis_value,
+    .step = seat_step,
+    .request = seat_request,
+    .stick_to_seat = [] { seat_control.open(SeatControlView::Target::SEAT); },
+    .stick_to_swivel = [] { seat_control.open(SeatControlView::Target::SWIVEL); },
+});
 
 // BenchGateScreen: the 4-digit PIN in front of the bench tools (hmi_ui/bench_pin_view.hpp).
 // A "not by accident" barrier rather than a secret: anyone holding the firmware image has it.
@@ -2333,74 +1328,12 @@ static void nav_style_pin_key(lv_obj_t *key);
 static hmi::ui::BenchPinView bench_pin{{
     .pin = "1234",
     .accepted = hmi::ui::Fn<void()>{[] { setting_page_open(kActuatorsPage); }},
-    .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
+    .off_bottom = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
     .style_key = nav_style_pin_key,
 }};
 
-/////////////////////////////////////////////////////////////////////////////
-// SettingsScreen: pages of -/+ rows
-//
-// One screen for every setting that is a few numbers. A page is a title, a
-// line of instructions and some rows; each row is the export's
-// SettingRow component (Parameter1 is only the template, deleted at boot): short
-// label, label, value, and - / + buttons that grey out at the ends of the
-// range. Up/down move between rows, left/right step the focused one (holding
-// the stick repeats), and touch works on the buttons.
-//
-// Two kinds of page, which differ only in what a step does:
-//   settings   settings_spec.h. The step sets the row's subject, clamped to
-//              the range; whatever owns that subject applies and saves it.
-//   actuators  RAMMP_SEAT_AXIS_TABLE, reached through the PIN (DEBUG
-//              ACTUATORS). The HMI owns none of these values: a step publishes a
-//              SeatCommand, and a row's number changes only when MibStatus says
-//              so. That keeps a limit or an interlock one decision made in one
-//              place, instead of two boards disagreeing about where the seat is.
-//              Below the seat axes, one row per motor in the MIB's Motors list
-//              (see "Motor debug rows").
-//
-// Memory: the screen and its rows exist only while it is up - see "Screens
-// built on demand".
-/////////////////////////////////////////////////////////////////////////////
-
-// A row's fixed description, from either table.
+// SettingsScreen (hmi_ui/settings_view.hpp): the rows' subjects, and what applies them.
 using hmi::format::StepperSpec;
-
-// Everything needed to drive one row, so a key callback or an observer gets it
-// all from one user_data pointer.
-struct SettingRow {
-  StepperSpec spec;
-  lv_subject_t *value; // the row's whole truth; kValueUnknown until known
-  int index;           // position on the page; on the actuators page, the actuator id
-  lv_obj_t *row;       // the SettingRow root; what takes focus
-  lv_obj_t *value_label;
-  lv_obj_t *minus;
-  lv_obj_t *plus;
-};
-
-struct SettingPageText {
-  const char *title;
-  const char *instructions;
-};
-
-static constexpr SettingPageText kSettingPageText[] = {
-#define SETTINGS_PAGE_ROW(name_, title_, text_) {title_, text_},
-    SETTINGS_PAGE_TABLE(SETTINGS_PAGE_ROW)
-#undef SETTINGS_PAGE_ROW
-};
-static constexpr SettingPageText kActuatorsPageText{"DEBUG ACTUATORS",
-                                                    "Up/down to pick, left/right or -/+ to move."};
-
-struct SettingParam {
-  int page; // SETTINGS_PAGE_*
-  StepperSpec spec;
-};
-
-static constexpr SettingParam kSettingParams[] = {
-#define SETTINGS_PARAM_ROW(page_, name_, short_, label_, min_, max_, step_, dec_, unit_, dflt_)    \
-  {SETTINGS_PAGE_##page_, {short_, label_, min_, max_, step_, dec_, unit_}},
-    SETTINGS_PARAM_TABLE(SETTINGS_PARAM_ROW)
-#undef SETTINGS_PARAM_ROW
-};
 
 // The subject each settings parameter steps, in SETTINGS_PARAM_* order. Each
 // one's observer applies and saves it.
@@ -2420,73 +1353,15 @@ static lv_subject_t *const kSettingParamValue[] = {
     &network_subject,           // SETTINGS_PARAM_NETWORK
 };
 
-// What the named rows read, in SETTINGS_PARAM_* order; nullptr = a number.
-static constexpr const char *kThemeNames[] = {"Dark", "Day"};
-static constexpr const char *kOnOffNames[] = {"Off", "On"};
-static constexpr const char *kMirrorNames[] = {"Normal", "Mirror"};
-static constexpr const char *kSwapNames[] = {"Normal", "Swap"};
-static constexpr const char *kEStopPinNames[] = {"GPIO2", "GPIO47"};   // EStopPin order
-static constexpr const char *kEStopTypeNames[] = {"NO", "NC"};         // EStopType order
-static constexpr const char *kDriveStartNames[] = {"Stick", "Button"}; // kDriveStart* order
-// NetLink order. Not a UI Settings row: Internet Settings draws it as two buttons.
-static constexpr const char *kNetworkNames[] = {"Ethernet", "WiFi"};
 static_assert(static_cast<int>(EStopPin::GPIO47) == SETTINGS_ESTOP_PIN_MAX &&
                   static_cast<int>(EStopType::NC) == SETTINGS_ESTOP_TYPE_MAX,
               "the E-stop rows' range must match EStopPin and EStopType");
 static_assert(static_cast<int>(kDriveStartButton) == SETTINGS_DRIVE_START_MAX,
               "the Start driving row's range must match kDriveStart*");
-static const char *const *const kSettingParamNames[] = {
-    nullptr,          // SETTINGS_PARAM_BRIGHTNESS
-    kThemeNames,      // SETTINGS_PARAM_THEME
-    kOnOffNames,      // SETTINGS_PARAM_MENU_SLIDE
-    kOnOffNames,      // SETTINGS_PARAM_FLIP
-    nullptr,          // SETTINGS_PARAM_STICK_SENSITIVITY
-    kMirrorNames,     // SETTINGS_PARAM_STICK_INVERT_X
-    kMirrorNames,     // SETTINGS_PARAM_STICK_INVERT_Y
-    kSwapNames,       // SETTINGS_PARAM_STICK_SWAP
-    kOnOffNames,      // SETTINGS_PARAM_SOUNDS
-    kEStopPinNames,   // SETTINGS_PARAM_ESTOP_PIN
-    kEStopTypeNames,  // SETTINGS_PARAM_ESTOP_TYPE
-    kDriveStartNames, // SETTINGS_PARAM_DRIVE_START
-    kNetworkNames,    // SETTINGS_PARAM_NETWORK
-};
-static_assert(std::size(kSettingParamNames) == SETTINGS_PARAM_COUNT,
-              "every settings_spec.h parameter needs its names (or nullptr) here");
 static_assert(std::size(kSettingParamValue) == SETTINGS_PARAM_COUNT,
               "every settings_spec.h parameter needs its subject here");
 
-// The most motor rows the actuators page shows; a longer Motors list is cut here.
-static constexpr int kMotorRowsMax = 16;
-static constexpr int kSettingRowsMax =
-    std::max<int>(rammp::kSeatAxisCount + kMotorRowsMax, SETTINGS_PARAM_COUNT);
-static SettingRow setting_rows[kSettingRowsMax];
-static int setting_row_count; // rows on the page that is up; 0 while the screen is not
-static int setting_cursor;    // which row the joystick is on
-static lv_group_t *setting_group = nullptr;
-// Which page is up: a SETTINGS_PAGE_* or kActuatorsPage. A subject because the
-// warning panel depends on it.
-static lv_subject_t setting_page_subject;
-
-// Raw value per actuator, in the table's units. Static: the rows' observers
-// point at them, and the MCB keeps them current with no page up.
-static lv_subject_t seat_axis_value[rammp::kSeatAxisCount];
-static uint8_t seat_axis_count; // actuators in the table
-
-// Motor debug rows: the motors come from the MIB's Motors message at run time, not
-// from a table compiled in here, so a motor added to or removed from the MIB's axis
-// table appears or goes without rebuilding the HMI. LVGL task only (motor_jog_poll_cb
-// applies each sample); the rows on screen are rebuilt when motor_list_version moves.
-struct MotorRowInfo {
-  uint8_t axis_id;
-  char state[8];  // the row's short name: "OFF", "ARM", "F2"...
-  char label[24]; // the row's label: "Drive L"
-};
-static MotorRowInfo motor_info[kMotorRowsMax];
-static int motor_info_count;
-static uint32_t motor_list_version; // +1 when the ids or labels change
-static uint32_t motor_rows_version; // what the rows on screen were built from
-// Each motor's position in tenths of a radian; kValueUnknown while it is offline.
-static lv_subject_t motor_position[kMotorRowsMax];
+static constexpr uint8_t seat_axis_count = rammp::kSeatAxisCount; // actuators in the table
 
 // What a value reads before it is known - only ever an actuator the MCB has
 // not reported yet. Not zero: zero is a position an actuator can genuinely be
@@ -2495,15 +1370,7 @@ static lv_subject_t motor_position[kMotorRowsMax];
 // position is unknown is exactly what the request/response arrangement avoids.
 static constexpr int32_t kValueUnknown = hmi::format::VALUE_UNKNOWN;
 
-// The rejection flash: which actuator was refused, and why. One subject rather
-// than two, because the pair is only ever meaningful together and a single
-// lv_subject_set_int cannot tear. -1 = nothing being flashed.
-static lv_subject_t actuator_reject_subject;
-static constexpr int32_t kActuatorRejectNone = -1;
-static constexpr uint32_t kActuatorRejectFlashMs = 900;
-static uint8_t actuator_reject_id(int32_t packed) { return static_cast<uint8_t>(packed & 0xFF); }
-
-static void set_display_flipped(bool on); // screen flip, beside direct_flush_cb
+static void set_display_flipped(bool on);
 
 // Applies and saves one of the UI Settings rows that has no observer of its
 // own (brightness and theme do). user_data is its SETTINGS_PARAM_*.
@@ -2548,121 +1415,6 @@ static void setting_store_observer(lv_observer_t *observer, lv_subject_t *subjec
   }
 }
 
-// How each seat axis' number is drawn, filled in at startup from the shared
-// table. Static because the observers below hold a pointer into it.
-static StepperSpec seat_axis_format[rammp::kSeatAxisCount];
-
-// The adjustment page's two numbers: where the selected axis is, and how far it
-// goes. Written here rather than bound, because which subject they show changes
-// with the function button - see seat_angle_observer.
-//
-// Spec 04b: the big one is the number, with "°" on an angle -- the word "deg"
-// at 264 px was most of the screen -- and the small one says "of 25°", or
-// "of 50.0 mm" on a length, where the unit has no symbol to shrink to.
-static void seat_angle_refresh() {
-  if (seat_selected_axis < 0) {
-    return;
-  }
-  const StepperSpec &spec = seat_axis_format[seat_selected_axis];
-  const int32_t raw = lv_subject_get_int(&seat_axis_value[seat_selected_axis]);
-  char text[32];
-  hmi::format::seat_reading_text(spec, raw, text);
-  lv_label_set_text(ui_AngleLabel, text);
-
-  char footer[40];
-  hmi::format::seat_range_text(spec, footer);
-  lv_label_set_text(ui_MaxAngleLabel, footer);
-
-  // A long reading ("-42.5°") at 264 px runs into the "of": shrink it, about
-  // its bottom-left corner, to fit what the "of" leaves.
-  const lv_font_t *font = lv_obj_get_style_text_font(ui_AngleLabel, LV_PART_MAIN);
-  const lv_font_t *small = lv_obj_get_style_text_font(ui_MaxAngleLabel, LV_PART_MAIN);
-  auto width_of = [](const char *s, const lv_font_t *f) {
-    lv_point_t size;
-    lv_text_get_size(&size, s, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    return size.x;
-  };
-  const int32_t wide = width_of(text, font);
-  const int32_t room = 660 - width_of(footer, small) - 24;
-  const int32_t scale =
-      wide > room && wide > 0 ? LV_SCALE_NONE * std::max<int32_t>(room, 1) / wide : LV_SCALE_NONE;
-  lv_obj_set_style_transform_pivot_x(ui_AngleLabel, 0, LV_PART_MAIN);
-  lv_obj_set_style_transform_pivot_y(ui_AngleLabel, lv_pct(100), LV_PART_MAIN);
-  lv_obj_set_style_transform_scale(ui_AngleLabel, scale, LV_PART_MAIN);
-
-  // The preset the motion sits at is the selected one: the negative (spec
-  // 04b, "15°" filled).
-  for (lv_obj_t *preset :
-       {ui_SeatAdjustmentButton3, ui_SeatAdjustmentButton4, ui_SeatAdjustmentButton5}) {
-    const lv_obj_t *label = preset == ui_SeatAdjustmentButton3   ? ui_SeatAdjustmentButtonLabel3
-                            : preset == ui_SeatAdjustmentButton4 ? ui_SeatAdjustmentButtonLabel4
-                                                                 : ui_SeatAdjustmentButtonLabel5;
-    lv_obj_set_state(preset, LV_STATE_CHECKED,
-                     raw != kValueUnknown &&
-                         seat_preset_target(static_cast<size_t>(seat_selected_axis), label) == raw);
-  }
-}
-
-// One per axis, all pointed at ui_AngleLabel: whichever axis moves, the page
-// redraws the one it is showing. Cheaper than it looks - a sample only arrives
-// twice a second, and refreshing costs two lv_label_set_text.
-static void seat_angle_observer(lv_observer_t *, lv_subject_t *) { seat_angle_refresh(); }
-
-// The number under a function button. An observer for the same reason
-// setting_value_observer is one: the value is scaled by its decimals.
-static void seat_button_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *spec = static_cast<const StepperSpec *>(lv_observer_get_user_data(observer));
-  char text[32];
-  hmi::format::seat_format(*spec, lv_subject_get_int(subject), text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
-}
-
-// The row's number. An observer rather than lv_label_bind_text because the
-// value is scaled: bind_text's format string is handed the raw integer.
-static void setting_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  const int32_t raw = lv_subject_get_int(subject);
-  if (raw == kValueUnknown) {
-    lv_label_set_text(lv_observer_get_target_obj(observer), "--");
-    return;
-  }
-  char text[24];
-  hmi::format::stepper_format(row->spec, raw, text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
-}
-
-// Greys each step button when its end of the range is reached, so the limit is
-// visible before the user leans on it. One observer setting both buttons
-// rather than two lv_obj_bind_state_if_* bindings: the unknown case has to
-// grey BOTH, and two bindings writing the same state would undo each other.
-static void setting_limits_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  const int32_t raw = lv_subject_get_int(subject);
-  const bool known = raw != kValueUnknown;
-  lv_obj_set_state(row->minus, LV_STATE_DISABLED, !known || raw <= row->spec.min_value);
-  lv_obj_set_state(row->plus, LV_STATE_DISABLED, !known || raw >= row->spec.max_value);
-}
-
-// The rejection flash: a red wash behind the refused row's number. The
-// BACKGROUND, not the text colour: the label's text colour is themed for both
-// DEFAULT and FOCUSED, so a red on DEFAULT would lose to the FOCUSED style on
-// the very row the user just pressed. Nothing themes this label's background.
-static void actuator_reject_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const int32_t packed = lv_subject_get_int(subject);
-  const bool rejected = packed != kActuatorRejectNone && actuator_reject_id(packed) == row->index;
-  lv_obj_set_style_bg_color(label, lv_palette_main(LV_PALETTE_RED), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(label, rejected ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-}
-
-static void actuator_reject_clear_cb(lv_timer_t *timer) {
-  lv_timer_pause(timer);
-  lv_subject_set_int(&actuator_reject_subject, kActuatorRejectNone);
-}
-
-static lv_timer_t *actuator_reject_timer = nullptr;
-
 // Seat values come from the MIB and nowhere else: a press publishes a request, and the
 // number on screen moves only when the next MibStatus says the seat moved. The wire
 // carries whole units, the screens raw integers, so each field is converted here.
@@ -2693,291 +1445,40 @@ static void seat_step(size_t row, int direction) {
   seat_request(spec.id, from + direction * spec.step);
 }
 
-// Puts the joystick cursor on `index`, clamped. Clamping rather than wrapping,
-// for the reason in grid_key_cb.
-static void setting_focus(int index) {
-  if (setting_row_count == 0) {
-    return;
-  }
-  setting_cursor = std::clamp(index, 0, setting_row_count - 1);
-  lv_group_focus_obj(setting_rows[setting_cursor].row);
-}
-
-// How long a joystick press shows on a step button. Comfortably shorter than
-// the 250 ms key repeat, so holding the stick reads as one blink per step.
-//
-// The pressed state has to be faked because nothing here is a real touch:
-// LVGL only sets it from an indev acting on the object itself, and the
-// joystick's indev is acting on the row. One timer and one button, rather than
-// a timer per press: a press ends the previous one early, and deleting the
-// rows only has to forget one pointer for no timer to outlive its button.
-static constexpr uint32_t kPressFlashMs = 120;
-static lv_timer_t *press_flash_timer = nullptr;
-static lv_obj_t *press_flash_button = nullptr;
-
-static void press_flash_end() {
-  if (press_flash_button != nullptr) {
-    lv_obj_remove_state(press_flash_button, LV_STATE_PRESSED);
-    press_flash_button = nullptr;
-  }
-  lv_timer_pause(press_flash_timer);
-}
-
-static void press_flash_cb(lv_timer_t *) { press_flash_end(); }
-
-static void press_flash(lv_obj_t *button) {
-  press_flash_end();
-  lv_obj_add_state(button, LV_STATE_PRESSED);
-  press_flash_button = button;
-  lv_timer_reset(press_flash_timer);
-  lv_timer_resume(press_flash_timer);
-}
-
-// Steps `row` one step in `direction`, and shows the press.
-//
-// The DISABLED check is not belt-and-braces: LVGL suppresses clicks on a
-// disabled object inside the indev, which covers touch, but the joystick path
-// reaches the button through lv_obj_send_event and never passes that check.
-static void setting_step(const SettingRow *row, int direction) {
-  lv_obj_t *button = direction < 0 ? row->minus : row->plus;
-  if (lv_obj_has_state(button, LV_STATE_DISABLED)) {
-    refusal_feedback(); // at its limit
-    return;
-  }
-  if (row->spec.locked_only && lv_subject_get_int(&locked_subject) == 0) {
-    refusal_feedback(); // not while driving
-    return;
-  }
-  const bool actuators = lv_subject_get_int(&setting_page_subject) == kActuatorsPage;
-  if (actuators && row->index >= seat_axis_count) {
-    return; // a motor row is hold-to-run: motor_jog_poll_cb sends while it is held
-  }
-  press_flash(button);
-  if (actuators) {
-    // A request: the value moves only when the MCB's state sample says so.
-    seat_step(static_cast<size_t>(row->index), direction < 0 ? -1 : 1);
-    return;
-  }
-  const int32_t now = lv_subject_get_int(row->value);
-  lv_subject_set_int(row->value, std::clamp(now + direction * row->spec.step, row->spec.min_value,
-                                            row->spec.max_value));
-}
-
-// Up/down walk the rows, left/right step the focused one. Holding the stick
-// repeats: lv_indev raises LV_EVENT_KEY again every long_press_repeat_time.
-static void setting_key_cb(lv_event_t *e) {
-  const auto *row = static_cast<const SettingRow *>(lv_event_get_user_data(e));
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_LEFT:
-    setting_step(row, -1);
-    return;
-  case LV_KEY_RIGHT:
-    setting_step(row, +1);
-    return;
-  case LV_KEY_UP:
-    setting_focus(setting_cursor - 1);
-    return;
-  case LV_KEY_DOWN:
-    if (setting_cursor + 1 >= setting_row_count) {
-      nav_to_key(); // below the last row is the burger key
-      return;
-    }
-    setting_focus(setting_cursor + 1);
-    return;
-  default:
-    return;
-  }
-}
-
-// A tap on a step button. Moves the cursor to that row first, so touch and the
-// joystick never disagree about which row left/right would act on.
-static void setting_step_click_cb(lv_event_t *e) {
-  const auto *row = static_cast<const SettingRow *>(lv_event_get_user_data(e));
-  setting_focus(row->index);
-  setting_step(row, lv_event_get_target_obj(e) == row->minus ? -1 : +1);
-}
-
-// A tap on the row itself: focus, nothing else.
-static void setting_row_click_cb(lv_event_t *e) {
-  setting_focus(static_cast<const SettingRow *>(lv_event_get_user_data(e))->index);
-}
-
-// LVGL's click-focus (indev_click_focus in lv_indev.c) remembers the last
-// CLICK_FOCUSABLE object a pointer pressed and DEFOCUSES it when the next one
-// is pressed. Every lv_obj carries that flag by default, so the step buttons
-// took part in it despite being in no group: tapping - and then + sent
-// LV_EVENT_DEFOCUSED to -, and lv_obj_event strips LV_STATE_FOCUSED on that
-// event, so a button inside a still-focused row dropped out of the focused
-// theme. Nothing inside a row should have a focus life of its own, so the flag
-// comes off every descendant and setting_focus_cb is left as the only writer
-// of LV_STATE_FOCUSED in there. Descendants only: the row itself has to stay
-// click-focusable, because that is how a tap on it reaches its group.
-static void clear_click_focusable_recursive(lv_obj_t *obj) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_set_click_focusable(child, false);
-    clear_click_focusable_recursive(child);
-  }
-}
-
-// A focused row has to look focused all the way down. LVGL only puts
-// LV_STATE_FOCUSED on the object the group focused - the row itself - but the
-// export gives every descendant its own MAIN|FOCUSED theme style, so without
-// this the row's background would invert while the labels and the -/+ buttons
-// on it stayed in the unfocused theme and became unreadable.
-static void set_focused_recursive(lv_obj_t *obj, bool focused) {
-  if (focused) {
-    lv_obj_add_state(obj, LV_STATE_FOCUSED);
-  } else {
-    lv_obj_remove_state(obj, LV_STATE_FOCUSED);
-  }
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    set_focused_recursive(lv_obj_get_child(obj, i), focused);
-  }
-}
-
-// Registered for LV_EVENT_FOCUSED and LV_EVENT_DEFOCUSED on each row. The step
-// buttons keep their DISABLED state through this: DISABLED and FOCUSED are
-// different bits, and only setting_limits_observer writes the one.
-static void setting_focus_cb(lv_event_t *e) {
-  set_focused_recursive(lv_event_get_target_obj(e), lv_event_get_code(e) == LV_EVENT_FOCUSED);
-}
+static std::optional<rammp::Motors> motors_take();
+static void motor_rows_add();
+static constinit hmi::ui::SettingsView settings_view({
+    .nav = &nav_port,
+    .locked = &locked_subject,
+    .values = kSettingParamValue,
+    .seat_values = seat_axis_value,
+    .screen_ensure = settings_screen_ensure,
+    .seat_step = seat_step,
+    .add_motor_rows = motor_rows_add,
+    .refuse = refusal_feedback,
+});
+static constinit hmi::ui::MotorRows motor_rows({
+    .settings = &settings_view,
+    .take_sample = motors_take,
+    .held_key = [] { return joy_key.load(); },
+    .jog = [](uint8_t axis_id,
+              int8_t direction) { rtps_comms_publish_motor_jog(axis_id, direction); },
+});
+static void motor_rows_add() { motor_rows.add_rows(); }
+static void setting_page_open(int32_t page) { settings_view.open_page(page); }
 
 // ErrorBanner6. Raised only on a page that needs the MCB - the
 // actuators - and then exactly as on the drive and seat screens: while the
 // link is down or the MCB's state is not OK.
 static void setting_warning_observer(lv_observer_t *observer, lv_subject_t *) {
   lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  if (lv_subject_get_int(&setting_page_subject) != kActuatorsPage || seat_ready()) {
-    banner_show(panel, false);
+  if (lv_subject_get_int(settings_view.page()) != kActuatorsPage || seat_ready()) {
+    refusal_view.show(panel, false);
     return;
   }
-  fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-  banner_show(panel, true);
+  refusal_view.fill_lost(panel);
+  refusal_view.show(panel, true);
 }
-
-// Deleting a row takes its observers and events with it (all bound to the
-// object) and drops it from setting_group; the theme manager forgets it too.
-static void setting_rows_clear() {
-  press_flash_end(); // before its button goes
-  for (int i = 0; i < setting_row_count; i++) {
-    lv_obj_delete(setting_rows[i].row);
-  }
-  setting_row_count = 0;
-  setting_cursor = 0;
-}
-
-static void setting_row_add(const StepperSpec &spec, lv_subject_t *value, bool actuator) {
-  SettingRow &entry = setting_rows[setting_row_count];
-  entry.spec = spec;
-  entry.value = value;
-  entry.index = setting_row_count++;
-  entry.row = ui_SettingRow_create(ui_SpecificSettingsRows);
-  entry.value_label = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_VALUEBOX_VALUE);
-  entry.minus = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_MINUS);
-  entry.plus = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_PLUS);
-
-  // Fixed for the life of the row - they come from a build-time table - so
-  // set once rather than driven through a subject.
-  lv_label_set_text(ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_HEAD_NAMES_SHORT),
-                    spec.short_name);
-  lv_label_set_text(ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_HEAD_NAMES_LABEL), spec.label);
-
-  lv_subject_add_observer_obj(value, setting_value_observer, entry.value_label, &entry);
-  lv_subject_add_observer_obj(value, setting_limits_observer, entry.row, &entry);
-  if (actuator) {
-    lv_subject_add_observer_obj(&actuator_reject_subject, actuator_reject_observer,
-                                entry.value_label, &entry);
-  }
-
-  lv_group_add_obj(setting_group, entry.row);
-  lv_obj_add_event_cb(entry.row, setting_key_cb, LV_EVENT_KEY, &entry);
-  lv_obj_add_event_cb(entry.row, setting_row_click_cb, LV_EVENT_CLICKED, &entry);
-  lv_obj_add_event_cb(entry.row, setting_focus_cb, LV_EVENT_FOCUSED, nullptr);
-  lv_obj_add_event_cb(entry.row, setting_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
-  lv_obj_add_event_cb(entry.minus, setting_step_click_cb, LV_EVENT_CLICKED, &entry);
-  lv_obj_add_event_cb(entry.plus, setting_step_click_cb, LV_EVENT_CLICKED, &entry);
-
-  // SquareLine exports the state each object was previewed in, and the
-  // component was drawn focused throughout - so every row would come up
-  // focused at once. Clearing it leaves setting_focus_cb as its only writer.
-  set_focused_recursive(entry.row, false);
-  clear_click_focusable_recursive(entry.row);
-}
-
-// Fills the screen for `page` and shows it. LVGL task (a click handler).
-static void setting_page_open(int32_t page) {
-  settings_screen_ensure(); // built on demand: see "Screens built on demand"
-  setting_rows_clear();
-  const SettingPageText &text =
-      page == kActuatorsPage ? kActuatorsPageText : kSettingPageText[page];
-  lv_label_set_text(ui_SettingsTitle, text.title);
-  // text.instructions has nowhere to go yet: the spec-V2 body is a title and
-  // the rows, with no line between them. Phase 5 adds one when it lays this
-  // screen out properly.
-  if (page == kActuatorsPage) {
-    const auto &specs = rammp::kSeatAxes;
-    for (uint8_t i = 0; i < seat_axis_count; i++) {
-      setting_row_add({specs[i].short_name, specs[i].label, specs[i].min_value, specs[i].max_value,
-                       specs[i].step, specs[i].decimals, nullptr},
-                      &seat_axis_value[i], true);
-    }
-    // No range: a motor turns as far as it is jogged. Position in tenths of a rad, with no
-    // unit, like the seat rows: "0.00 rad" overflowed the value column and scrolled.
-    for (int i = 0; i < motor_info_count; i++) {
-      setting_row_add(
-          {motor_info[i].state, motor_info[i].label, INT32_MIN + 1, INT32_MAX, 1, 1, nullptr},
-          &motor_position[i], false);
-    }
-    motor_rows_version = motor_list_version;
-  } else {
-    for (int i = 0; i < SETTINGS_PARAM_COUNT; i++) {
-      if (kSettingParams[i].page == page) {
-        StepperSpec spec = kSettingParams[i].spec;
-        spec.names = kSettingParamNames[i];
-        // Remapping the stick changes which way a push drives the chair, so it
-        // is not done mid-drive.
-        // So is moving the e-stop: for a moment it is not watching either pin.
-        spec.locked_only = i == SETTINGS_PARAM_STICK_INVERT_X ||
-                           i == SETTINGS_PARAM_STICK_INVERT_Y || i == SETTINGS_PARAM_STICK_SWAP ||
-                           i == SETTINGS_PARAM_ESTOP_PIN || i == SETTINGS_PARAM_ESTOP_TYPE;
-        setting_row_add(spec, kSettingParamValue[i], false);
-      }
-    }
-  }
-  lv_subject_set_int(&setting_page_subject, page);
-  _ui_screen_change(&ui_SettingsScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SettingsScreen_screen_init);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// Motor debug rows (the actuators page, below the seat axes)
-//
-// One row per entry of the MIB's Motors message, in its order: the short name is
-// the board's state, the label the MIB's, the number its position. -/+ (or the
-// stick left/right on the focused row) is hold-to-run: while one is held,
-// motor_jog_poll_cb resends MotorJog every kMotorJogResendMs, and the MIB stops
-// the motor when they stop coming. The MIB picks the speed and refuses a jog
-// unless it is IDLE with the e-stop clear.
-/////////////////////////////////////////////////////////////////////////////
-
-static constexpr uint32_t kMotorJogResendMs = 100; // the spec: at least every 100 ms
-
-static void motor_state_name(const rammp::MotorSummary &m, std::span<char> out) {
-  hmi::format::motor_state_text(m.online != 0, static_cast<hmi::format::MotorState>(m.state),
-                                static_cast<uint8_t>(m.fault_code), out);
-}
-static_assert(static_cast<int>(hmi::format::MotorState::DISARMED) ==
-                      static_cast<int>(rammp::BoardState::DISARMED) &&
-                  static_cast<int>(hmi::format::MotorState::ARMED) ==
-                      static_cast<int>(rammp::BoardState::ARMED) &&
-                  static_cast<int>(hmi::format::MotorState::SAFE_STOPPING) ==
-                      static_cast<int>(rammp::BoardState::SAFE_STOPPING) &&
-                  static_cast<int>(hmi::format::MotorState::HOLDING) ==
-                      static_cast<int>(rammp::BoardState::HOLDING) &&
-                  static_cast<int>(hmi::format::MotorState::FAULT) ==
-                      static_cast<int>(rammp::BoardState::FAULT),
-              "hmi_format's MotorState must match the shared spec's BoardState");
 
 // The latest Motors sample, handed from the RTPS task to the LVGL task. Its own lock,
 // held only for the copy: an RTPS worker must never wait on lvgl_mutex. A screen build
@@ -2993,94 +1494,17 @@ static void motors_receive(const rammp::Motors &m) { // RTPS task
   motors_rx_new = true;
 }
 
-// A Motors sample. LVGL task: data and subjects only, the rows themselves are
-// rebuilt by the poll.
-static void motors_apply(const rammp::Motors &m) {
-  const int count = std::min<int>(static_cast<int>(m.motors.size()), kMotorRowsMax);
-  bool changed = count != motor_info_count;
-  for (int i = 0; i < count; i++) {
-    const rammp::MotorSummary &motor = m.motors[i];
-    MotorRowInfo &info = motor_info[i];
-    if (info.axis_id != motor.axis_id ||
-        strncmp(info.label, motor.label.c_str(), sizeof(info.label) - 1) != 0) {
-      changed = true;
-      info.axis_id = motor.axis_id;
-      lv_snprintf(info.label, sizeof(info.label), "%s", motor.label.c_str());
-    }
-    motor_state_name(motor, info.state);
-    lv_subject_set_int(&motor_position[i],
-                       motor.online != 0 ? static_cast<int32_t>(std::lround(motor.position * 10.0f))
-                                         : kValueUnknown);
+static std::optional<rammp::Motors> motors_take() { // UI task
+  std::lock_guard<std::mutex> lock(motors_rx_mutex);
+  if (!motors_rx_new) {
+    return std::nullopt;
   }
-  motor_info_count = count;
-  if (changed) {
-    motor_list_version++;
-  }
+  motors_rx_new = false;
+  return std::move(motors_rx);
 }
 
-// LVGL task. Keeps the motor rows in step with the list, and sends the jog for the
-// one held, or a single stop when the hold ends.
-static void motor_jog_poll_cb(lv_timer_t *) {
-  static int held_axis = -1; // the axis being jogged; -1 = none
-  std::optional<rammp::Motors> sample;
-  {
-    std::lock_guard<std::mutex> lock(motors_rx_mutex);
-    if (motors_rx_new) {
-      sample = std::move(motors_rx);
-      motors_rx_new = false;
-    }
-  }
-  if (sample) {
-    motors_apply(*sample);
-  }
-  const bool up = lv_screen_active() == ui_SettingsScreen &&
-                  lv_subject_get_int(&setting_page_subject) == kActuatorsPage;
-  if (up && motor_rows_version != motor_list_version) {
-    setting_page_open(kActuatorsPage); // a motor came or went: the rows follow the list
-  }
-  int axis = -1;
-  int8_t direction = 0;
-  for (int i = seat_axis_count; up && i < setting_row_count && direction == 0; i++) {
-    const SettingRow &row = setting_rows[i];
-    const MotorRowInfo &info = motor_info[i - seat_axis_count];
-    lv_obj_t *name = ui_comp_get_child(row.row, UI_COMP_SETTINGROW_HEAD_NAMES_SHORT);
-    if (strcmp(lv_label_get_text(name), info.state) != 0) {
-      lv_label_set_text(name, info.state); // only on a change: a set redraws the row
-    }
-    const uint32_t key = setting_cursor == i ? joy_key.load() : 0;
-    const bool minus = !lv_obj_has_state(row.minus, LV_STATE_DISABLED) &&
-                       (lv_obj_has_state(row.minus, LV_STATE_PRESSED) || key == LV_KEY_LEFT);
-    const bool plus = !lv_obj_has_state(row.plus, LV_STATE_DISABLED) &&
-                      (lv_obj_has_state(row.plus, LV_STATE_PRESSED) || key == LV_KEY_RIGHT);
-    if (minus != plus) {
-      axis = info.axis_id;
-      direction = plus ? 1 : -1;
-    }
-  }
-  if (direction != 0) {
-    rtps_comms_publish_motor_jog(static_cast<uint8_t>(axis), direction);
-  } else if (held_axis >= 0) {
-    rtps_comms_publish_motor_jog(static_cast<uint8_t>(held_axis), 0); // let go: stop now
-  }
-  held_axis = axis;
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// SkunkWorksScreen: a grid of one-press actions
+// SkunkWorksScreen (hmi_ui/actions_view.hpp).
 //
-// The menu's Skunk Works row. One tile per entry in actions_spec.h: the spec
-// gives each its title, subtitle and whether it needs the MCB; kActionRun below
-// says what it does. The stick walks the tiles as a grid; the stick button (or
-// a tap) runs the focused one.
-//
-// A button that needs the MCB greys out while mcb_ready() is false, so it says
-// nothing would happen before anyone presses it - and the local actions stay
-// reachable, which a full-screen banner would not allow.
-//
-// Like the SettingsScreen, the screen and its tiles exist only
-// while it is up - see "Screens built on demand".
-/////////////////////////////////////////////////////////////////////////////
-
 // What each action does. LVGL task (a click).
 static void action_haptic_test() {
   haptic_play(espp::Drv2605::Waveform::ALERT_1000MS, hmi::feedback::kHapticBuzzSlots);
@@ -3096,7 +1520,7 @@ static void action_seat_up() { seat_step(rammp::index_of(rammp::SeatAxis::ELEVAT
 // home, where the Locked screen shows the mode or the refusal.
 static void action_push_assist() {
   push_assist_ask();
-  nav_home();
+  nav_view.home();
 }
 
 static void action_restart_hmi() {
@@ -3104,6 +1528,26 @@ static void action_restart_hmi() {
   action_logger.warn("restart requested from the actions screen");
   esp_restart();
 }
+
+// Greys an MCB action while the MCB could not act on it. Bound to every
+// subject mcb_ready() reads, so it follows the link and the state both.
+static void action_ready_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_set_state(lv_observer_get_target_obj(observer), hmi::ui::ActionsView::UNAVAILABLE,
+                   !mcb_ready());
+}
+// The same for a tile that needs the MIB idle.
+static void action_idle_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_set_state(lv_observer_get_target_obj(observer), hmi::ui::ActionsView::UNAVAILABLE,
+                   !seat_ready());
+}
+
+// What a tile needs to be live, in the order of actions_spec.h's last column.
+static void (*const kActionNeeds[])(lv_obj_t *) = {
+    nullptr,
+    [](lv_obj_t *tile) { refusal_view.bind_to_cause(tile, action_ready_observer); }, // mcb_ready()
+    // the MIB idle (seat_ready() reads exactly that)
+    [](lv_obj_t *tile) { refusal_view.bind_to_cause(tile, action_idle_observer); },
+};
 
 // In actions_spec.h order.
 static void (*const kActionRun[])() = {
@@ -3117,588 +1561,46 @@ static void (*const kActionRun[])() = {
 static_assert(std::size(kActionRun) == ACTION_COUNT,
               "every actions_spec.h entry needs its function here");
 
-// What a tile needs to be live (actions_spec.h's last column).
-enum class ActionNeeds : uint8_t {
-  kNothing = 0,
-  kMcb = 1,  // mcb_ready()
-  kIdle = 2, // the MIB idle (seat_ready() reads exactly that)
-};
-
-struct ActionSpec {
-  const char *title;
-  const char *subtitle;
-  ActionNeeds needs;
-};
-
-static constexpr ActionSpec kActionSpecs[] = {
+static const hmi::ui::ActionsView::Tile kActionTiles[] = {
 #define ACTIONS_ROW(name_, title_, subtitle_, needs_)                                              \
-  {title_, subtitle_, static_cast<ActionNeeds>(needs_)},
+  {title_, subtitle_, kActionNeeds[needs_], kActionRun[ACTION_##name_]},
     ACTIONS_TABLE(ACTIONS_ROW)
 #undef ACTIONS_ROW
 };
+static_assert(ACTION_COUNT <= hmi::ui::ActionsView::TILES_MAX);
 
-static lv_obj_t *action_buttons[ACTION_COUNT];
-static int action_button_count; // buttons on screen; 0 while it is not up
-static int action_cursor;       // which button the joystick is on
-static int action_cols = 1;     // tiles per row, measured once they are laid out
-static lv_group_t *actions_group = nullptr;
+static constinit hmi::ui::ActionsView actions_view({
+    .nav = &nav_port,
+    .tiles = kActionTiles,
+    .count = ACTION_COUNT,
+    .screen_ensure = actions_screen_ensure,
+    .refuse = refusal_feedback,
+});
 
-// A tile the MCB could not act on right now. Not LV_STATE_DISABLED: LVGL drops
-// every input event aimed at a disabled object, LV_EVENT_KEY included, so the
-// joystick's cursor landing on a greyed tile could never leave it again. A
-// user state greys it the same way and leaves it walkable; action_click_cb is
-// what refuses to run it.
-static constexpr lv_state_t kActionUnavailable = LV_STATE_USER_2;
-static constexpr lv_style_selector_t kActionUnavailableStyle =
-    static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-    static_cast<lv_style_selector_t>(kActionUnavailable);
-
-// Clamped rather than wrapped, for the reason in grid_key_cb.
-static void action_focus(int index) {
-  if (action_button_count == 0) {
-    return;
-  }
-  action_cursor = std::clamp(index, 0, action_button_count - 1);
-  lv_group_focus_obj(action_buttons[action_cursor]);
-}
-
-// Greys an MCB action while the MCB could not act on it. Bound to every
-// subject mcb_ready() reads, so it follows the link and the state both.
-static void action_ready_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_set_state(lv_observer_get_target_obj(observer), kActionUnavailable, !mcb_ready());
-}
-// The same for a tile that needs the MIB idle.
-static void action_idle_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_set_state(lv_observer_get_target_obj(observer), kActionUnavailable, !seat_ready());
-}
-
-// A tap, or the stick button on the focused one (the keypad indev turns ENTER
-// into LV_EVENT_CLICKED). A greyed tile takes the press and does nothing.
-static void action_click_cb(lv_event_t *e) {
-  lv_obj_t *button = lv_event_get_target_obj(e);
-  if (lv_obj_has_state(button, kActionUnavailable)) {
-    refusal_feedback(); // felt, like a refusal
-    return;
-  }
-  const auto index = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  action_focus(index);
-  kActionRun[index]();
-}
-
-// The tiles are a grid (the flex panel wraps them action_cols to a row), so
-// the stick walks them as one: up and down a row, left and right along it.
-// The keypad indev hands arrow keys to the focused object rather than moving
-// the group itself.
-static void action_key_cb(lv_event_t *e) {
-  // The cursor is the tile that holds focus: coming back up from the burger
-  // key, the group moved focus without telling action_cursor.
-  const lv_obj_t *here = lv_event_get_target_obj(e);
-  for (int i = 0; i < action_button_count; i++) {
-    if (action_buttons[i] == here) {
-      action_cursor = i;
-    }
-  }
-  const int col = action_cursor % action_cols;
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    if (action_cursor >= action_cols) {
-      action_focus(action_cursor - action_cols);
-    }
-    return;
-  case LV_KEY_DOWN:
-    if (action_cursor + action_cols >= action_button_count) {
-      // No tile below. On the last row that means the burger key; on a
-      // short last row seen from above, the last tile.
-      if (action_cursor / action_cols == (action_button_count - 1) / action_cols) {
-        nav_to_key();
-      } else {
-        action_focus(action_button_count - 1);
-      }
-      return;
-    }
-    action_focus(action_cursor + action_cols);
-    return;
-  case LV_KEY_LEFT:
-    if (col > 0) {
-      action_focus(action_cursor - 1);
-    }
-    return;
-  case LV_KEY_RIGHT:
-    if (col + 1 < action_cols && action_cursor + 1 < action_button_count) {
-      action_focus(action_cursor + 1);
-    }
-    return;
-  default:
-    return;
-  }
-}
-
-// Deleting a button takes its observers and events with it and drops it from
-// actions_group; the theme manager forgets it too.
-static void actions_clear() {
-  for (int i = 0; i < action_button_count; i++) {
-    lv_obj_delete(action_buttons[i]);
-  }
-  action_button_count = 0;
-  action_cursor = 0;
-}
-
-// Builds the buttons and shows the screen. LVGL task (a hold gesture).
-static void actions_open() {
-  actions_screen_ensure(); // built on demand: see "Screens built on demand"
-  actions_clear();
-  for (int i = 0; i < ACTION_COUNT; i++) {
-    const ActionSpec &spec = kActionSpecs[i];
-    lv_obj_t *button = ui_SlotTile_create(ui_GenericActionsFlexPanel);
-    action_buttons[action_button_count++] = button;
-    lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTTITLE), spec.title);
-    lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE),
-                      spec.subtitle);
-    // The same cursor as every other button; greyed fades the whole tile.
-    nav_focus_ring(button);
-    lv_obj_set_style_opa(button, LV_OPA_40, kActionUnavailableStyle);
-    if (spec.needs == ActionNeeds::kMcb) {
-      bind_to_drive_blocked_cause(button, action_ready_observer);
-    } else if (spec.needs == ActionNeeds::kIdle) {
-      bind_to_drive_blocked_cause(button, action_idle_observer);
-    }
-    lv_group_add_obj(actions_group, button);
-    lv_obj_add_event_cb(button, action_key_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(button, action_click_cb, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    // Only the button takes part in focus; see clear_click_focusable_recursive.
-    clear_click_focusable_recursive(button);
-  }
-  // Tiles per row: however many share the first tile's row once the flex
-  // panel has wrapped them. Measured rather than assumed, so a SquareLine
-  // change to the tile or the panel width needs nothing here.
-  action_cols = 1;
-  if (action_button_count > 0) {
-    lv_obj_update_layout(ui_GenericActionsFlexPanel);
-    const int32_t first_y = lv_obj_get_y(action_buttons[0]);
-    action_cols = 0;
-    for (int i = 0; i < action_button_count && lv_obj_get_y(action_buttons[i]) == first_y; i++) {
-      action_cols++;
-    }
-  }
-  _ui_screen_change(&ui_SkunkWorksScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SkunkWorksScreen_screen_init);
-}
+static constinit hmi::ui::DiagnosticsView diagnostics_view({
+    .nav = &nav_port,
+    .stats =
+        [] {
+          const RtpsDiagStats stats = rtps_comms_diag_stats();
+          return hmi::ui::DiagnosticsView::Stats{stats.last_us, stats.rate_tenths_hz};
+        },
+    .timeout_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(rammp::kDiagTimeout).count(),
+    .blink = &rtps_blink_subject,
+    .screen_ensure = diagnostics_screen_ensure,
+});
+static void diag_poll() { diagnostics_view.poll(); }
 
 /////////////////////////////////////////////////////////////////////////////
-// DiagnosticsScreen: live readings from the MCB
-//
-// Opened from the DIAGNOSTICS settings row, left by pulling and holding. One
-// row per entry in RAMMP_DIAG_TABLE (messages/joystick_message.hpp): short label, label,
-// and up to three readings, each under its unit. The MCB publishes them all on
-// rammp::kMcbDiagnostics every rammp::kDiagPeriod; they land in
-// diag_value (subjects, set under the LVGL lock by the RTPS handler in
-// app_main) and the rows observe them.
-//
-// DiagnosticsFreqLabel shows how fast they are arriving ("2.0 Hz - Live").
-// Once nothing has arrived for rammp::kDiagTimeout - or nothing ever has -
-// every row's text and the label turn red and blink: readings the MCB stopped
-// sending must not sit there looking current.
-//
-// The red comes through LV_STATE_USER_1. The labels' text colours are themed
-// for DEFAULT and FOCUSED, and a style on a higher state outranks both without
-// touching anything the theme manager re-applies on a theme change.
-//
-// Built on demand like the settings and actions screens (see "Screens built
-// on demand").
+// Moving around: what the menu (hmi_ui/nav_view.hpp) asks of the rest
 /////////////////////////////////////////////////////////////////////////////
-
-static_assert(rammp::kDiagFields == 3, "the DiagnosticComponent has exactly three readings");
-
-// Each reading's container, units label and value label in the component.
-struct DiagFieldIds {
-  int container;
-  int units;
-  int value;
-};
-static constexpr DiagFieldIds kDiagFieldIds[rammp::kDiagFields] = {
-    {UI_COMP_DIAGROW_CELL1, UI_COMP_DIAGROW_CELL1_UNIT1, UI_COMP_DIAGROW_CELL1_VALUE1},
-    {UI_COMP_DIAGROW_CELL2, UI_COMP_DIAGROW_CELL2_UNIT2, UI_COMP_DIAGROW_CELL2_VALUE2},
-    {UI_COMP_DIAGROW_CELL3, UI_COMP_DIAGROW_CELL3_UNIT3, UI_COMP_DIAGROW_CELL3_VALUE3},
-};
-
-// Readings, raw, [table row][reading]; kValueUnknown until the MCB sends one.
-// Static: the rows' observers point at them, and they keep updating with no
-// screen up.
-static lv_subject_t diag_value[rammp::kDiagCount][rammp::kDiagFields];
-static lv_subject_t diag_stale_subject; // 1 = nothing within rammp::kDiagTimeout, or ever
-static lv_subject_t diag_rate_subject;  // arrival rate, tenths of a Hz
-
-// Which reading a value observer shows; static so an observer can point at it.
-struct DiagField {
-  uint8_t item;
-  uint8_t field;
-};
-static DiagField diag_fields[rammp::kDiagCount][rammp::kDiagFields];
-
-static lv_obj_t *diag_rows[rammp::kDiagCount];
-static int diag_row_count; // rows on screen; 0 while it is not up
-static int diag_cursor;    // which row the joystick is on
-static lv_group_t *diag_group = nullptr;
-
-static constexpr lv_style_selector_t kDiagStale = static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-                                                  static_cast<lv_style_selector_t>(LV_STATE_USER_1);
-static constexpr uint32_t kDiagStaleColour = 0xFF5050; // the self test's FAIL red
-
-// Keeps diag_stale_subject and diag_rate_subject current. LVGL task, from
-// rtps_poll_cb: staleness has to be polled - nothing happens when a sample
-// fails to arrive.
-static void diag_poll() {
-  const RtpsDiagStats stats = rtps_comms_diag_stats();
-  const bool stale =
-      stats.last_us == 0 ||
-      esp_timer_get_time() - stats.last_us >
-          std::chrono::duration_cast<std::chrono::microseconds>(rammp::kDiagTimeout).count();
-  lv_subject_set_int(&diag_stale_subject, stale ? 1 : 0);
-  lv_subject_set_int(&diag_rate_subject, stale ? 0 : stats.rate_tenths_hz);
-}
-
-// A reading, scaled by its decimals. stepper_format's StepperSpec carries the
-// decimals; the rest of it does not apply here.
-static void diag_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *field = static_cast<const DiagField *>(lv_observer_get_user_data(observer));
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const int32_t raw = lv_subject_get_int(subject);
-  if (raw == kValueUnknown) {
-    lv_label_set_text(label, "--");
-    return;
-  }
-  const rammp::DiagSpec &spec = rammp::kDiagItems[field->item];
-  const StepperSpec format{nullptr, nullptr, 0, 0, 0, spec.decimals[field->field], nullptr};
-  char text[24];
-  hmi::format::stepper_format(format, raw, text);
-  lv_label_set_text(label, text);
-}
-
-static lv_opa_t diag_blink_opa() {
-  return lv_subject_get_int(&rtps_blink_subject) ? LV_OPA_COVER : LV_OPA_TRANSP;
-}
-
-// Every label under `obj` takes LV_STATE_USER_1 while stale, whose style is
-// red text at the blink's opacity.
-static void diag_mark_stale(lv_obj_t *obj, bool stale, lv_opa_t opa) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    if (lv_obj_check_type(child, &lv_label_class)) {
-      lv_obj_set_style_text_color(child, lv_color_hex(kDiagStaleColour), kDiagStale);
-      lv_obj_set_style_text_opa(child, opa, kDiagStale);
-      lv_obj_set_state(child, LV_STATE_USER_1, stale);
-    }
-    diag_mark_stale(child, stale, opa);
-  }
-}
-
-// Bound to each row, on the stale and blink subjects both.
-static void diag_row_stale_observer(lv_observer_t *observer, lv_subject_t *) {
-  diag_mark_stale(lv_observer_get_target_obj(observer),
-                  lv_subject_get_int(&diag_stale_subject) != 0, diag_blink_opa());
-}
-
-// DiagnosticsFreqLabel, on the rate, stale and blink subjects.
-static void diag_freq_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const bool stale = lv_subject_get_int(&diag_stale_subject) != 0;
-  if (stale) {
-    lv_label_set_text(label, "No data");
-  } else {
-    char text[32];
-    hmi::format::diag_rate_text(lv_subject_get_int(&diag_rate_subject), text);
-    lv_label_set_text(label, text);
-  }
-  lv_obj_set_style_text_color(label, lv_color_hex(kDiagStaleColour), kDiagStale);
-  lv_obj_set_style_text_opa(label, diag_blink_opa(), kDiagStale);
-  lv_obj_set_state(label, LV_STATE_USER_1, stale);
-}
-
-// Clamped rather than wrapped, for the reason in grid_key_cb.
-static void diag_focus(int index) {
-  if (diag_row_count == 0) {
-    return;
-  }
-  diag_cursor = std::clamp(index, 0, diag_row_count - 1);
-  lv_group_focus_obj(diag_rows[diag_cursor]);
-}
-
-// Up/down walk the rows, which scrolls a long table into view.
-static void diag_key_cb(lv_event_t *e) {
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    diag_focus(diag_cursor - 1);
-    return;
-  case LV_KEY_DOWN:
-    if (diag_cursor + 1 >= diag_row_count) {
-      nav_to_key(); // below the last row is the burger key
-      return;
-    }
-    diag_focus(diag_cursor + 1);
-    return;
-  default:
-    return;
-  }
-}
-
-// Deleting a row takes its observers and events with it and drops it from
-// diag_group; the theme manager forgets it too.
-static void diag_rows_clear() {
-  for (int i = 0; i < diag_row_count; i++) {
-    lv_obj_delete(diag_rows[i]);
-  }
-  diag_row_count = 0;
-  diag_cursor = 0;
-}
-
-// Builds the rows and shows the screen. LVGL task (a click).
-static void diagnostics_open() {
-  diagnostics_screen_ensure(); // built on demand: see "Screens built on demand"
-  diag_rows_clear();
-  const auto &specs = rammp::kDiagItems;
-  for (uint8_t i = 0; i < rammp::kDiagCount; i++) {
-    lv_obj_t *row = ui_DiagRow_create(ui_DiagnosticsFlexRows);
-    diag_rows[diag_row_count++] = row;
-    lv_label_set_text(ui_comp_get_child(row, UI_COMP_DIAGROW_DIAGHEAD_DIAGNAMES_DIAGSHORT),
-                      specs[i].short_name);
-    lv_label_set_text(ui_comp_get_child(row, UI_COMP_DIAGROW_DIAGHEAD_DIAGNAMES_DIAGLABEL),
-                      specs[i].label);
-    for (uint8_t f = 0; f < rammp::kDiagFields; f++) {
-      if (specs[i].unit[f][0] == '\0') { // a reading this item does not have
-        lv_obj_set_hidden(ui_comp_get_child(row, kDiagFieldIds[f].container), true);
-        continue;
-      }
-      lv_label_set_text(ui_comp_get_child(row, kDiagFieldIds[f].units), specs[i].unit[f]);
-      diag_fields[i][f] = {i, f};
-      lv_subject_add_observer_obj(&diag_value[i][f], diag_value_observer,
-                                  ui_comp_get_child(row, kDiagFieldIds[f].value),
-                                  &diag_fields[i][f]);
-    }
-    lv_subject_add_observer_obj(&diag_stale_subject, diag_row_stale_observer, row, nullptr);
-    lv_subject_add_observer_obj(&rtps_blink_subject, diag_row_stale_observer, row, nullptr);
-    lv_group_add_obj(diag_group, row);
-    lv_obj_add_event_cb(row, diag_key_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(row, setting_focus_cb, LV_EVENT_FOCUSED, nullptr);
-    lv_obj_add_event_cb(row, setting_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
-    // Exported in its focused preview state, like the actuator rows; the
-    // focus callbacks are left as the only writers of LV_STATE_FOCUSED.
-    set_focused_recursive(row, false);
-    clear_click_focusable_recursive(row);
-  }
-  _ui_screen_change(&ui_DiagnosticsScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_DiagnosticsScreen_screen_init);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// The burger menu, and moving around with the joystick
-//
-// Spec V2 gives every screen but BootScreen the same chrome: a TopBar across
-// the top, a DriveBand under it, a MenuKey in the bottom 162 px, and a
-// MenuOverlay that exactly covers the 720x921 body between them and starts
-// hidden. Tapping the key slides the overlay up over the body; the TopBar, the
-// band and the key itself do not move, which is what the spec means by
-// "sticky".
-//
-// The joystick reaches all of it. Every screen's focus group ends with that
-// screen's burger key: push down past the last row (or key, or log line) and
-// the key is focused; push up from it and you are back where you were. The
-// stick button presses whatever is focused -- a row, a button, the key. In the
-// open menu, up and down walk the rows, and left (or the key) closes it.
-//
-// The Drive screen is the exception, because there the stick drives: nothing
-// on it takes focus but its key, which has no focus ring, so a short press of
-// the stick button opens the menu and a hold still stops the chair
-// (drive_exit_gesture). The button selects on RELEASE, and only for a press
-// shorter than a hold's grace, so a hold never also clicks.
-//
-// What the cursor looks like: rows (menu, settings, diagnostics) go negative,
-// the spec's own "selected"; buttons get a ring in the theme's focus colour,
-// because on a button the negative already means pressed -- a drive mode
-// filled is the one selected, and the key filled white is "menu open".
-//
-// Every screen carries its own instance of all four pieces of chrome, so
-// nav_attach_chrome is called once per screen -- from app_main for the screens
-// ui_init builds, and from the *_screen_ensure() functions for the ones built
-// on demand.
-//
-// This lives in main.cpp rather than a ui_nav.cpp: every destination is a
-// file-static here (the *_open functions, the focus groups, the PIN gate), and
-// a header exporting all of them to one caller would be more coupling than the
-// split removes.
-/////////////////////////////////////////////////////////////////////////////
-
-// The overlay sits over the body; sliding it clear of the screen bottom is the
-// closed position. 921 px in 280 ms is the spec's transition.
-static constexpr int32_t kMenuShownY = 195;
-static constexpr int32_t kMenuHiddenY = 195 + 921;
-static constexpr uint32_t kMenuSlideMs = 280;
-// p21 "ROW PRESS": the row holds negative this long before anything moves.
-static constexpr uint32_t kRowPressMs = 300;
-// p21 "HOME BUTTON": a dissolve from any screen back to Drive.
-static constexpr uint32_t kHomeFadeMs = 120;
-
-// The nine destinations, in the order MenuOverlay draws them, and the child id
-// of each row. Adding a row in SquareLine means a line in each of these two and
-// a case in nav_go -- the row order is the menu order, nothing else encodes it.
-enum NavDest {
-  NAV_DRIVE, // "Drive": the Drive screen, or Locked (where it is asked for)
-  NAV_SEAT,  // "Seat Functions"
-  // The rest alphabetically.
-  NAV_BENCH,    // "Bench", behind the PIN gate
-  NAV_DIAG,     // "Diagnostics"
-  NAV_INTERNET, // "Internet Settings": Ethernet or WiFi, and which network
-  NAV_JOYSTICK, // "Joystick", the test screen with CALIBRATE on it
-  NAV_LOG,      // "Log"
-  NAV_SKUNK,    // "Skunk Works"
-  NAV_SETTINGS, // "UI Settings"
-  NAV_DEST_COUNT,
-};
-
-static const uint32_t kNavRowIds[NAV_DEST_COUNT] = {
-    UI_COMP_MENUOVERLAY_ROW1, UI_COMP_MENUOVERLAY_ROW2, UI_COMP_MENUOVERLAY_ROW3,
-    UI_COMP_MENUOVERLAY_ROW4, UI_COMP_MENUOVERLAY_ROW5, UI_COMP_MENUOVERLAY_ROW6,
-    UI_COMP_MENUOVERLAY_ROW7, UI_COMP_MENUOVERLAY_ROW8, UI_COMP_MENUOVERLAY_ROW9,
-};
-
-// Each screen's key and overlay, filled in as nav_attach_chrome wires them, so
-// "the burger key on the screen that is up" is one lookup. The screens built on
-// demand come and go, so an entry is emptied when its key is deleted.
-struct NavChrome {
-  lv_obj_t *screen;
-  lv_obj_t *key;
-  lv_obj_t *overlay;
-};
-static NavChrome nav_chrome[16];
-
-static NavChrome *nav_chrome_of(const lv_obj_t *screen) {
-  NavChrome *const end = std::end(nav_chrome);
-  NavChrome *const found = std::find_if(std::begin(nav_chrome), end, [screen](const NavChrome &c) {
-    return c.screen != nullptr && c.screen == screen;
-  });
-  return found != end ? found : nullptr;
-}
-
-static void nav_chrome_forget_cb(lv_event_t *e) {
-  const lv_obj_t *key = lv_event_get_target_obj(e);
-  std::replace_if(
-      std::begin(nav_chrome), std::end(nav_chrome),
-      [key](const NavChrome &c) { return c.key == key; }, NavChrome{});
-}
-
-// The group the screen underneath uses, so closing the menu can hand it back.
-static lv_group_t *nav_screen_group = nullptr;
-
-// A row picked and holding negative, waiting out kRowPressMs; and the row whose
-// press the destination's own overlay replays on arrival, sliding away.
-static lv_timer_t *nav_press_timer = nullptr;
-static int nav_drop_row = -1;
-
-// --- the look ------------------------------------------------------------------
-
-// LVGL keeps a state on the object it was set on. The spec's negative (the
-// styles negative() writes in the SquareLine build) is defined on every layer
-// of a control -- ground, label, bars -- so the state has to reach all of them
-// or the ground inverts under a label that does not, and the label vanishes.
-static constexpr lv_state_t kMirroredStates = static_cast<lv_state_t>(
-    static_cast<uint32_t>(LV_STATE_PRESSED) | static_cast<uint32_t>(LV_STATE_CHECKED) |
-    static_cast<uint32_t>(LV_STATE_FOCUSED));
-
-static void nav_mirror_to(lv_obj_t *obj, lv_state_t on) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_remove_state(child, static_cast<lv_state_t>(kMirroredStates & ~on));
-    lv_obj_add_state(child, on);
-    nav_mirror_to(child, on);
-  }
-}
-
-static void nav_mirror_cb(lv_event_t *e) {
-  lv_obj_t *obj = lv_event_get_current_target_obj(e);
-  nav_mirror_to(obj, static_cast<lv_state_t>(lv_obj_get_state(obj) & kMirroredStates));
-}
-
-static void nav_mirror_states(lv_obj_t *obj) {
-  lv_obj_add_event_cb(obj, nav_mirror_cb, LV_EVENT_STATE_CHANGED, nullptr);
-  nav_mirror_to(obj, static_cast<lv_state_t>(lv_obj_get_state(obj) & kMirroredStates));
-}
-
-// The joystick's cursor on a button: a second outline in the theme's text
-// colour, a gap outside the button's own stroke. Not the theme's blue "focused"
-// colour, which all but vanishes on black -- and the spec's rule is that no
-// control uses colour to say it is chosen. Themeable, so it follows a day/night
-// switch.
-//
-// Set for FOCUS_KEY as well as FOCUSED: a focus the keypad caused carries both,
-// and LVGL ranks FOCUS_KEY above FOCUSED, so the default theme's own FOCUS_KEY
-// outline -- two dim blue pixels -- would otherwise win over this one.
-static void nav_ring_style(lv_obj_t *obj, int32_t width, int32_t pad) {
-  for (lv_state_t state : {LV_STATE_FOCUSED, LV_STATE_FOCUS_KEY}) {
-    const lv_style_selector_t sel =
-        static_cast<lv_style_selector_t>(LV_PART_MAIN) | static_cast<lv_style_selector_t>(state);
-    if (width > 0) {
-      ui_object_set_themeable_style_property(obj, sel, LV_STYLE_OUTLINE_COLOR,
-                                             _ui_theme_color_text);
-      ui_object_set_themeable_style_property(obj, sel, LV_STYLE_OUTLINE_OPA, _ui_theme_alpha_text);
-    }
-    lv_obj_set_style_outline_width(obj, width, sel);
-    lv_obj_set_style_outline_pad(obj, pad, sel);
-  }
-}
-
-static void nav_focus_ring(lv_obj_t *obj) { nav_ring_style(obj, 4, 6); }
 
 // A key of the PIN pad: the same focus ring as every other button, and a press is the key's
 // negative (the export's PRESSED style), carried to its label.
 static void nav_style_pin_key(lv_obj_t *key) {
-  nav_focus_ring(key);
-  nav_mirror_states(key);
+  hmi::ui::NavView::focus_ring(key);
+  mirror_states(key);
   clear_click_focusable_recursive(key);
-}
-
-// The burger key spans the screen edge to edge, so an outside ring would be
-// off-screen and an inside one on the key itself would be painted over by its
-// Ground. The ring goes on the Ground, inset -- the Ground sees the key's
-// focus through nav_mirror_states -- and the key's own outline is switched off.
-static void nav_key_focus_ring(lv_obj_t *key) {
-  nav_ring_style(key, 0, 0);
-  lv_obj_t *ground = ui_comp_get_child(key, UI_COMP_MENUKEY_GROUND);
-  nav_ring_style(ground, 4, -14);
-  // With the menu open the key is CHECKED, which fills its ground with the text
-  // colour -- and a ring in the text colour on that is invisible. Focused AND
-  // checked, the ring takes the background colour instead. LVGL ranks a style
-  // by its state bits, and FOCUSED|CHECKED outranks FOCUSED alone.
-  const lv_style_selector_t open_and_focused = static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-                                               static_cast<lv_style_selector_t>(LV_STATE_FOCUSED) |
-                                               static_cast<lv_style_selector_t>(LV_STATE_CHECKED);
-  ui_object_set_themeable_style_property(ground, open_and_focused, LV_STYLE_OUTLINE_COLOR,
-                                         _ui_theme_color_background);
-  ui_object_set_themeable_style_property(ground, open_and_focused, LV_STYLE_OUTLINE_OPA,
-                                         _ui_theme_alpha_background);
-  lv_obj_set_style_outline_width(ground, 4, open_and_focused);
-  lv_obj_set_style_outline_pad(ground, -14, open_and_focused);
-}
-
-// --- groups --------------------------------------------------------------------
-
-// Makes `g` the joystick's group, with `screen`'s burger key appended as its
-// last member. Removed and re-added every time rather than once, because the
-// list screens rebuild their rows on every visit and the key has to stay after
-// them for "down past the last row" to reach it.
-static void nav_use_group(lv_group_t *g, const lv_obj_t *screen) {
-  lv_group_set_wrap(g, false);
-  if (NavChrome *c = nav_chrome_of(screen)) {
-    lv_group_add_obj(g, c->key); // removes it from wherever it was first
-  }
-  nav_screen_group = g;
-  lv_indev_set_group(joystick_indev, g);
-}
-
-// Down past the end of a list, grid or log: on to the burger key.
-static void nav_to_key() {
-  if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-    lv_group_focus_obj(c->key);
-  }
 }
 
 // Only the stick may drive, and only on the Drive screen with the menu shut:
@@ -3707,251 +1609,18 @@ static void nav_to_key() {
 // the MCB a centred stick whenever it is false.
 static void nav_update_stick_gate() {
   stick_drives.store(lv_subject_get_int(&locked_subject) == 0 &&
-                     lv_screen_active() == ui_DriveScreen && nav_menu_open == nullptr);
+                     lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open());
   // The seat stick the same way, and only while the MIB would take manual seat
   // control (seat_ready: IDLE). Re-checked on every rtps_poll tick, so a MIB that
   // starts driving or faults cuts the seat stick within one tick.
   const bool seat = ui_SeatControlScreen != nullptr && lv_screen_active() == ui_SeatControlScreen &&
-                    nav_menu_open == nullptr && seat_ready();
-  stick_seat.store(seat ? seat_control_target : SeatStick::NONE);
+                    !nav_view.menu_is_open() && seat_ready();
+  const bool swivel = seat_control.target() == SeatControlView::Target::SWIVEL;
+  stick_seat.store(!seat ? SeatStick::NONE : swivel ? SeatStick::SWIVEL : SeatStick::SEAT);
 }
 
-// --- the menu ------------------------------------------------------------------
-
-static void nav_menu_anim_cb(void *obj, int32_t y) {
-  lv_obj_set_y(static_cast<lv_obj_t *>(obj), y);
-}
-
-static void nav_menu_hide_cb(lv_anim_t *a) {
-  auto *overlay = static_cast<lv_obj_t *>(a->var);
-  lv_obj_set_hidden(overlay, true);
-  // A row replayed on arrival (nav_drop_row) goes back to resting once it is
-  // out of sight, ready for the next time this overlay opens.
-  for (uint32_t id : kNavRowIds) {
-    lv_obj_remove_state(ui_comp_get_child(overlay, id), LV_STATE_CHECKED);
-  }
-}
-
-static void nav_menu_slide(lv_obj_t *overlay, int32_t from, int32_t to, bool hide_after) {
-  lv_anim_delete(overlay, nav_menu_anim_cb);
-  // Instant unless UI Settings turns the slide on: straight to where the
-  // slide would have ended, hidden if that is where it was going.
-  if (lv_subject_get_int(&menu_slide_subject) == 0) {
-    lv_obj_set_y(overlay, to);
-    if (hide_after) {
-      lv_anim_t done;
-      lv_anim_init(&done);
-      lv_anim_set_var(&done, overlay);
-      nav_menu_hide_cb(&done);
-    }
-    return;
-  }
-  lv_obj_set_y(overlay, from);
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, overlay);
-  lv_anim_set_exec_cb(&a, nav_menu_anim_cb);
-  lv_anim_set_values(&a, from, to);
-  lv_anim_set_duration(&a, kMenuSlideMs);
-  lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-  if (hide_after) {
-    lv_anim_set_completed_cb(&a, nav_menu_hide_cb);
-  }
-  lv_anim_start(&a);
-}
-
-static void nav_key_open_look(const lv_obj_t *screen, bool open) {
-  if (NavChrome *c = nav_chrome_of(screen)) {
-    lv_obj_set_state(c->key, LV_STATE_CHECKED, open);
-  }
-}
-
-// Closes the menu over the screen that is up and gives the stick back to it,
-// on the key the menu was opened from.
-static void nav_close_menu() {
-  if (nav_menu_open == nullptr) {
-    return;
-  }
-  lv_obj_t *overlay = nav_menu_open;
-  nav_menu_open = nullptr;
-  if (nav_press_timer != nullptr) {
-    lv_timer_delete(nav_press_timer);
-    nav_press_timer = nullptr;
-  }
-  nav_key_open_look(lv_screen_active(), false);
-  nav_menu_slide(overlay, lv_obj_get_y(overlay), kMenuHiddenY, true);
-  lv_group_remove_all_objs(menu_group);
-  if (nav_screen_group != nullptr) {
-    nav_use_group(nav_screen_group, lv_screen_active());
-    nav_to_key();
-  }
-  nav_update_stick_gate();
-}
-
-static void nav_open_menu(lv_obj_t *overlay) {
-  if (nav_menu_open != nullptr) {
-    return;
-  }
-  nav_menu_open = overlay;
-  lv_obj_set_hidden(overlay, false);
-  nav_menu_slide(overlay, kMenuHiddenY, kMenuShownY, false);
-  nav_key_open_look(lv_screen_active(), true);
-
-  // The rows belong to whichever overlay is up, so the group is rebuilt rather
-  // than filled once: every screen has its own instance of all seven. The key
-  // goes last, so down from the bottom row reaches it and a press closes.
-  lv_group_remove_all_objs(menu_group);
-  // The menu wraps: down from the burger key is the top row again, up from
-  // the top row is the key. It is the one list short enough that going round
-  // is quicker than going back.
-  lv_group_set_wrap(menu_group, true);
-  for (uint32_t id : kNavRowIds) {
-    lv_group_add_obj(menu_group, ui_comp_get_child(overlay, id));
-  }
-  if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-    lv_group_add_obj(menu_group, c->key);
-  }
-  lv_indev_set_group(joystick_indev, menu_group);
-  lv_group_focus_obj(ui_comp_get_child(overlay, kNavRowIds[0]));
-  nav_update_stick_gate();
-}
-
-// Where DRIVE in the band goes: the Drive screen while the chair is driving,
-// the Locked screen -- where holding the stick button asks for it -- while it is not. Either way
-// it is where the chair's state is, which is what "home" has to mean.
-static void nav_home() {
-  nav_close_menu();
-  if (lv_subject_get_int(&locked_subject) != 0) {
-    _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
-                      &ui_LockedScreen_screen_init);
-  } else {
-    _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
-                      &ui_DriveScreen_screen_init);
-  }
-}
-
-// Swaps the screen underneath. The overlay that was up belonged to the screen
-// being left and goes with it; the destination's own overlay replays the drop
-// (nav_drop_row, in screen_loaded_cb), which is the spec's "the screen
-// underneath swaps to the destination, then the panel drops".
-static void nav_go(NavDest dest) {
-  const lv_obj_t *const before = lv_screen_active();
-  if (nav_menu_open != nullptr) {
-    lv_obj_set_hidden(nav_menu_open, true);
-    for (uint32_t id : kNavRowIds) {
-      lv_obj_remove_state(ui_comp_get_child(nav_menu_open, id), LV_STATE_CHECKED);
-    }
-    nav_key_open_look(lv_screen_active(), false);
-    lv_group_remove_all_objs(menu_group);
-    nav_menu_open = nullptr;
-    nav_drop_row = dest;
-  }
-  switch (dest) {
-  case NAV_DRIVE:
-    // Where driving is: Drive while the chair drives, the Locked screen -- with
-    // the hold that asks for it -- while it does not.
-    if (lv_subject_get_int(&locked_subject) != 0) {
-      _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                        &ui_LockedScreen_screen_init);
-    } else {
-      _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                        &ui_DriveScreen_screen_init);
-    }
-    break;
-  case NAV_SEAT:
-    _ui_screen_change(&ui_SeatScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_SeatScreen_screen_init);
-    break;
-  case NAV_SKUNK:
-    actions_open();
-    break;
-  case NAV_LOG:
-    _ui_screen_change(&ui_LogScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_LogScreen_screen_init);
-    break;
-  case NAV_DIAG:
-    diagnostics_open();
-    break;
-  case NAV_BENCH:
-    // The PIN gate, not the motors: passing it is what opens the actuator page.
-    _ui_screen_change(&ui_BenchGateScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_BenchGateScreen_screen_init);
-    break;
-  case NAV_SETTINGS:
-    setting_page_open(0);
-    break;
-  case NAV_INTERNET:
-    _ui_screen_change(&ui_InternetScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_InternetScreen_screen_init);
-    break;
-  case NAV_JOYSTICK:
-    _ui_screen_change(&ui_JoystickScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_JoystickScreen_screen_init);
-    break;
-  case NAV_DEST_COUNT:
-    break;
-  }
-  // A row picked on its own screen (UI Settings from UI Settings): LVGL skips
-  // a load of the screen already up, so SCREEN_LOADED never comes, and the
-  // stick would be left on the menu's group -- emptied above -- with nothing
-  // to focus until another screen loaded. Arrive by hand instead.
-  // Filled by name, not by position, so reordering the menu cannot shift it.
-  lv_obj_t *dest_screens[NAV_DEST_COUNT] = {};
-  dest_screens[NAV_DRIVE] =
-      lv_subject_get_int(&locked_subject) != 0 ? ui_LockedScreen : ui_DriveScreen;
-  dest_screens[NAV_SEAT] = ui_SeatScreen;
-  dest_screens[NAV_BENCH] = ui_BenchGateScreen;
-  dest_screens[NAV_DIAG] = ui_DiagnosticsScreen;
-  dest_screens[NAV_INTERNET] = ui_InternetScreen;
-  dest_screens[NAV_JOYSTICK] = ui_JoystickScreen;
-  dest_screens[NAV_LOG] = ui_LogScreen;
-  dest_screens[NAV_SKUNK] = ui_SkunkWorksScreen;
-  dest_screens[NAV_SETTINGS] = ui_SettingsScreen;
-  if (dest < NAV_DEST_COUNT && dest_screens[dest] == before && lv_screen_active() == before) {
-    nav_arrive(before);
-  }
-  nav_update_stick_gate();
-}
-
-static void nav_press_done_cb(lv_timer_t *t) {
-  nav_press_timer = nullptr; // repeat count 1: LVGL deletes it after this
-  nav_go(static_cast<NavDest>(reinterpret_cast<intptr_t>(lv_timer_get_user_data(t))));
-}
-
-// A row picked, by touch or by the stick button: it turns negative and holds
-// kRowPressMs, then the screen underneath changes.
-static void nav_row_cb(lv_event_t *e) {
-  if (nav_press_timer != nullptr) {
-    return; // one pick at a time
-  }
-  // Seat Functions needs the MCB, as the old seat page did: refused on the
-  // spot rather than opening a screen whose every button would be refused in
-  // turn.
-  const auto dest = static_cast<NavDest>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  if (dest == NAV_SEAT && !mcb_ready()) {
-    // Refused where it was picked: the menu stays up, the row stays greyed,
-    // and the reason is waiting on the banner underneath once it closes.
-    refusal_feedback();
-    entry_refused_show(kRefusedSeat, kDriveRefusedShowMs);
-    return;
-  }
-  // Drive the same way, while there is a drive to ask for: driving already,
-  // the row only goes back to the Drive screen.
-  if (dest == NAV_DRIVE && lv_subject_get_int(&locked_subject) != 0 && !mcb_ready()) {
-    refusal_feedback();
-    entry_refused_show(kRefusedDriveMenu, kDriveRefusedShowMs);
-    return;
-  }
-  lv_obj_add_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-  nav_press_timer = lv_timer_create(nav_press_done_cb, kRowPressMs, lv_event_get_user_data(e));
-  lv_timer_set_repeat_count(nav_press_timer, 1);
-}
-
-// The key toggles; user_data is the overlay on the same screen.
-static void nav_key_cb(lv_event_t *e) {
-  auto *overlay = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
-  if (nav_menu_open == overlay) {
-    nav_close_menu();
-    return;
-  }
+// The burger key, with the menu shut: whether it has to wait for the MIB.
+static bool nav_key_waits_for_mib() {
   // While driving, the menu is the way off the Drive screen, and whether
   // driving stops is the MIB's call. So the key asks it to stop, and the menu
   // opens over the Locked screen once it has (drive_screen_follow_state). If
@@ -3960,15 +1629,39 @@ static void nav_key_cb(lv_event_t *e) {
     if (drive_exit_until_us == 0) {
       drive_exit_ask(true);
     }
-    return;
+    return true;
   }
   // Push assist is the same: leaving its screen asks the MIB to end it, and the menu
   // opens once it has (push_assist_poll). If the MIB keeps it, the screen stays.
   if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
     push_assist_exit_then_open_menu();
-    return;
+    return true;
   }
-  nav_open_menu(overlay);
+  return false;
+}
+
+static void nav_refuse(Refused which) {
+  refusal_feedback();
+  refusal_view.raise_banner(which);
+}
+
+static bool nav_home_refused() {
+  // The push assist screen is left only through the MIB (nav_key_waits_for_mib).
+  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
+    refusal_feedback();
+    return true;
+  }
+  return false;
+}
+
+static void nav_open_dest(hmi::ui::NavDest dest) {
+  if (dest == hmi::ui::NavDest::SKUNK) {
+    actions_view.open();
+  } else if (dest == hmi::ui::NavDest::DIAG) {
+    diagnostics_view.open();
+  } else {
+    setting_page_open(0);
+  }
 }
 
 // Push assist's requests, on the rtps poll's 250 ms tick: the Skunk Works tile's
@@ -3987,7 +1680,7 @@ static void push_assist_poll() {
       push_assist_wait_until_us = 0; // granted: the mode's own banner is up
     } else if (now >= push_assist_wait_until_us) {
       push_assist_wait_until_us = 0;
-      entry_refused_show(kRefusedPushAssist, kDriveRefusedShowMs);
+      refusal_view.raise_banner(Refused::PUSH_ASSIST);
     }
   }
   const int64_t since = push_assist_exit_since_us.load();
@@ -3998,9 +1691,7 @@ static void push_assist_poll() {
     // Left. The burger key asked for the menu, over the Locked screen it is on.
     push_assist_exit_since_us.store(0);
     if (push_assist_exit_then_menu) {
-      if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-        nav_open_menu(c->overlay);
-      }
+      nav_view.open_menu_here();
     }
     push_assist_exit_then_menu = false;
   } else if (now - since >= kDriveAnswerUs) {
@@ -4011,759 +1702,86 @@ static void push_assist_poll() {
   }
 }
 
-// The stick on a menu row. The keypad indev hands arrows to the focused object
-// rather than moving the group, so the walk is done here. Right is "go", like
-// the chevron says; left closes, like the key.
-static void nav_row_key_cb(lv_event_t *e) {
-  lv_obj_t *row = lv_event_get_target_obj(e);
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    lv_group_focus_prev(lv_obj_get_group(row));
-    return;
-  case LV_KEY_DOWN:
-    lv_group_focus_next(lv_obj_get_group(row));
-    return;
-  case LV_KEY_RIGHT:
-    lv_obj_send_event(row, LV_EVENT_CLICKED, nullptr);
-    return;
-  case LV_KEY_LEFT:
-  case LV_KEY_ESC:
-    nav_close_menu();
-    return;
-  default:
-    return;
-  }
-}
+static constinit hmi::ui::LogView log_view;
 
-// The stick on the burger key. It is always last in its group: up goes back
-// to whatever is above; down goes on only in the open menu, which wraps round
-// to its top row (a screen's own group does not wrap, so there it stays put).
-static void nav_key_key_cb(lv_event_t *e) {
-  const uint32_t key = lv_event_get_key(e);
-  lv_group_t *g = lv_obj_get_group(lv_event_get_target_obj(e));
-  if (key == LV_KEY_UP || key == LV_KEY_LEFT) {
-    lv_group_focus_prev(g);
-  } else if (key == LV_KEY_DOWN || key == LV_KEY_RIGHT) {
-    lv_group_focus_next(g);
-  }
-}
-
-// A plain button in a screen's group (Calibrate): down to the
-// next member -- in practice, the key.
-static void nav_button_key_cb(lv_event_t *e) {
-  const uint32_t key = lv_event_get_key(e);
-  lv_group_t *g = lv_obj_get_group(lv_event_get_target_obj(e));
-  if (key == LV_KEY_DOWN || key == LV_KEY_RIGHT) {
-    lv_group_focus_next(g);
-  } else if (key == LV_KEY_UP || key == LV_KEY_LEFT) {
-    lv_group_focus_prev(g);
-  }
-}
-
-// A button that sits in a screen's focus group: ringed when the cursor is on
-// it, inverted when pressed, and walkable with the stick.
-static void nav_focusable_button(lv_obj_t *button) {
-  nav_focus_ring(button);
-  nav_mirror_states(button);
-  lv_obj_add_event_cb(button, nav_button_key_cb, LV_EVENT_KEY, nullptr);
-}
-
-static void nav_band_cb(lv_event_t *) {
-  // The push assist screen is left only through the MIB (nav_key_cb).
-  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
-    refusal_feedback();
-    return;
-  }
-  nav_home();
-}
-
-// Only the outermost object of a composite stays clickable, so the whole of it
-// is the hit target rather than whichever child happens to be under the finger.
-//
-// All the way down, not one level: LVGL hit-tests the DEEPEST clickable object
-// under the point, and lv_obj_create() makes every container clickable. The
-// burger key is a Ground holding three Bars, and the three bars are what a
-// finger actually lands on -- clearing only Ground left the key dead in the
-// middle, which is the whole of it anyone aims at.
-static void nav_clear_clickable(lv_obj_t *obj) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_set_clickable(child, false);
-    nav_clear_clickable(child);
-  }
-}
-
-static void nav_claim_clicks(lv_obj_t *obj) {
-  clear_click_focusable_recursive(obj);
-  nav_clear_clickable(obj);
-  lv_obj_set_clickable(obj, true);
-}
-
-// One screen's chrome. `band` is the DriveBand whose DRIVE cell goes home.
-static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) {
-  lv_obj_t *screen = lv_obj_get_screen(key);
-  // This screen's slot if it had one (a screen rebuilt on demand), else the
-  // first free one.
-  NavChrome *const slot =
-      std::find_if(std::begin(nav_chrome), std::end(nav_chrome), [screen](const NavChrome &c) {
-        return c.screen == nullptr || c.screen == screen;
-      });
-  if (slot != std::end(nav_chrome)) {
-    *slot = {screen, key, overlay};
-  }
-  lv_obj_add_event_cb(key, nav_chrome_forget_cb, LV_EVENT_DELETE, nullptr);
-
-  keep_overlay_fill(overlay);
-  nav_claim_clicks(key);
-  nav_mirror_states(key);
-  // Not on the Drive screen: there the key is the only thing that ever holds
-  // focus, and a ring round it for as long as someone drives is noise.
-  if (screen != ui_DriveScreen) {
-    nav_key_focus_ring(key);
-  } else {
-    nav_ring_style(key, 0, 0); // not even the theme's
-  }
-  lv_obj_add_event_cb(key, nav_key_cb, LV_EVENT_CLICKED, overlay);
-  lv_obj_add_event_cb(key, nav_key_key_cb, LV_EVENT_KEY, nullptr);
-
-  for (int i = 0; i < NAV_DEST_COUNT; i++) {
-    lv_obj_t *row = ui_comp_get_child(overlay, kNavRowIds[i]);
-    nav_claim_clicks(row);
-    // Exported in its focused preview state; the group is left as the only
-    // writer of LV_STATE_FOCUSED, and the mirror carries it to the labels.
-    set_focused_recursive(row, false);
-    nav_mirror_states(row);
-    nav_ring_style(row, 0, 0); // the row's negative is its cursor; no outline
-    lv_obj_add_event_cb(row, nav_row_cb, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    lv_obj_add_event_cb(row, nav_row_key_cb, LV_EVENT_KEY, nullptr);
-  }
-  // Drive and Seat Functions grey while the MCB could not act on them, the same
-  // test and the same look as the MCB tiles on Skunk Works -- still walkable,
-  // so the cursor never sticks on one, and refused by nav_row_cb if picked.
-  for (NavDest gated : {NAV_DRIVE, NAV_SEAT}) {
-    lv_obj_t *row = ui_comp_get_child(overlay, kNavRowIds[gated]);
-    lv_obj_set_style_opa(row, LV_OPA_40, kActionUnavailableStyle);
-    for (lv_subject_t *subject : {&estop_subject, &rtps_link_subject, &mib_state_subject}) {
-      lv_subject_add_observer_obj(subject, action_ready_observer, row, nullptr);
-    }
-  }
-
-  if (band != nullptr) {
-    nav_claim_clicks(ui_comp_get_child(band, UI_COMP_DRIVEBAND_DRIVECELL));
-    lv_obj_add_event_cb(ui_comp_get_child(band, UI_COMP_DRIVEBAND_DRIVECELL), nav_band_cb,
-                        LV_EVENT_CLICKED, nullptr);
-  }
-}
-
-// Hands the joystick to the screen being shown and puts the cursor at its top.
-// Called on load; closing the menu restores the group without this reset.
 static void nav_enter_screen(const lv_obj_t *screen) {
   if (screen == ui_SeatScreen) {
     // Back from SeatControlScreen: on Seat or Swivel, whichever opened it.
-    seat_buttons_grid.row = seat_control_returning ? 2 : 0;
-    seat_buttons_grid.col =
-        seat_control_returning && seat_control_target == SeatStick::SWIVEL ? 1 : 0;
-    seat_control_returning = false;
-    seat_show_buttons_page();
+    const bool returning = seat_control.take_returning();
+    const int row = returning ? 2 : 0;
+    const int col = returning && seat_control.target() == SeatControlView::Target::SWIVEL ? 1 : 0;
+    seat_view.arrive(row, col);
   } else if (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen) {
-    // The back button is the only thing the cursor ever holds: the stick is
-    // moving the seat, and its arrows land on a button with no key handler, so
-    // they walk nothing. The stick button clicks it, which is "stop".
-    nav_use_group(seat_control_group, screen);
-    lv_group_focus_obj(ui_SeatControlBack);
+    seat_control.arrive(screen);
   } else if (screen == ui_BenchGateScreen) {
-    nav_use_group(rd_group, screen);
+    nav_view.use_group(bench_pin.group(), screen);
     bench_pin.focus(0);
   } else if (screen == ui_SettingsScreen) {
-    nav_use_group(setting_group, screen);
-    setting_focus(0);
+    settings_view.arrive(screen);
   } else if (screen == ui_SkunkWorksScreen) {
-    nav_use_group(actions_group, screen);
-    action_focus(0);
+    actions_view.arrive(screen);
   } else if (screen == ui_DiagnosticsScreen) {
-    nav_use_group(diag_group, screen);
-    diag_focus(0);
+    diagnostics_view.arrive(screen);
   } else if (screen == ui_InternetScreen) {
     internet_ui_on_load(); // its own groups, one per page
-  } else if (screen == ui_LogScreen && log_view_group() != nullptr) {
-    nav_use_group(log_view_group(), screen);
-    log_view_on_load();
+  } else if (screen == ui_LogScreen && log_view.group() != nullptr) {
+    nav_view.use_group(log_view.group(), screen);
+    log_view.on_load();
   } else {
     // The screens with at most a button or two of their own share one group,
     // refilled for whichever is up.
-    lv_group_remove_all_objs(joystick_group);
+    lv_group_remove_all_objs(nav_view.shared_group());
     if (screen == ui_JoystickScreen) {
-      lv_group_add_obj(joystick_group, ui_CalibrateButton);
+      lv_group_add_obj(nav_view.shared_group(), ui_CalibrateButton);
     }
-    nav_use_group(joystick_group, screen);
+    nav_view.use_group(nav_view.shared_group(), screen);
   }
 }
 
-// Replays the row press on the destination's own overlay: shown where the old
-// one was, the picked row negative, then slid away over the new screen.
-static void nav_drop_menu(const lv_obj_t *screen) {
-  const int row = nav_drop_row;
-  nav_drop_row = -1;
-  NavChrome *c = nav_chrome_of(screen);
-  if (row < 0 || c == nullptr) {
-    return;
-  }
-  lv_obj_set_hidden(c->overlay, false);
-  lv_obj_add_state(ui_comp_get_child(c->overlay, kNavRowIds[row]), LV_STATE_CHECKED);
-  nav_menu_slide(c->overlay, kMenuShownY, kMenuHiddenY, true);
-}
-
-// The active screen, by name. Only the remote UI asks, but the table is worth
-// having in one place: a screen missing from it reports "?" rather than lying.
-static const char *active_screen_name() {
-  const lv_obj_t *screen = lv_screen_active();
-  struct Named {
-    lv_obj_t *const *obj;
-    const char *name;
-  };
-  static const Named kScreens[] = {
-      {&ui_BootScreen, "BootScreen"},
-      {&ui_LockedScreen, "LockedScreen"},
-      {&ui_DriveScreen, "DriveScreen"},
-      {&ui_SeatScreen, "SeatScreen"},
-      {&ui_JoystickScreen, "JoystickScreen"},
-      {&ui_BenchGateScreen, "BenchGateScreen"},
-      {&ui_BenchMotorsScreen, "BenchMotorsScreen"},
-      {&ui_LogScreen, "LogScreen"},
-      {&ui_InternetScreen, "InternetScreen"},
-      {&ui_UpdateScreen, "UpdateScreen"},
-      {&ui_SettingsScreen, "SettingsScreen"},
-      {&ui_SkunkWorksScreen, "SkunkWorksScreen"},
-      {&ui_DiagnosticsScreen, "DiagnosticsScreen"},
-      {&ui_SeatControlScreen, "SeatControlScreen"},
-  };
-  const Named *const found = std::find_if(std::begin(kScreens), std::end(kScreens),
-                                          [screen](const Named &e) { return *e.obj == screen; });
-  return found != std::end(kScreens) ? found->name : "?";
-}
-
-static void screen_loaded_cb(lv_event_t *e) { nav_arrive(lv_event_get_target_obj(e)); }
-
-// Everything that happens when a screen comes up: on SCREEN_LOADED, or by
-// hand from nav_go when the destination was already the screen up.
-static void nav_arrive(const lv_obj_t *screen) {
-  // The overlay that was up belonged to the screen being left. It was closed on
-  // the way out, but a screen reached any other way (the unlock timer, a
-  // completed hold) has to leave the menu behind too.
-  nav_menu_open = nullptr;
-  nav_enter_screen(screen);
-  nav_drop_menu(screen);
-  // The burger key on Drive asked the MIB to stop, and it has: the menu the
-  // key was pressed for, over the Locked screen that came up.
-  if (nav_menu_on_arrival) {
-    nav_menu_on_arrival = false;
-    if (NavChrome *c = nav_chrome_of(screen)) {
-      nav_open_menu(c->overlay);
-    }
-  }
-  nav_update_stick_gate();
+static void nav_arrived(const lv_obj_t *screen) {
   // The PIN is asked again on every visit rather than latching once per boot.
   if (screen == ui_BenchGateScreen) {
     bench_pin.reset();
   }
 }
 
-// Direct-mode flush. LVGL renders into the DPI panel's own frame buffers, so
-// px_map is already a frame buffer and esp_lcd_panel_draw_bitmap takes its
-// no-copy branch: it writes the cache back, sets cur_fb_index, and returns,
-// instead of copying 1.8 MB.
-//
-// That branch is not self-synchronising: it fires on_color_trans_done
-// SYNCHRONOUSLY (esp_lcd_panel_dpi.c), which the BSP wires to
-// lv_display_flush_ready, so disp->flushing clears before this function even
-// returns. The actual buffer swap only lands when the DSI DMA re-arms at the
-// end of the current frame. present_frame() blocks until it does. Blocking here
-// is what gates the renderer: LVGL is single-threaded and cannot start the next
-// refresh while flush_cb is on the stack, so by the time this returns the DMA
-// is scanning the frame we just queued and the other buffer is free to draw
-// into. Costs up to one panel refresh period (~17 ms) per frame, during which
-// the LVGL task holds lvgl_mutex.
-//
-// Ignoring `area` and flushing full-screen IS correct here: call_flush_cb passes
-// the buffer START (not an offset), and refr_sync_areas already copies the
-// previous frame's invalid areas forward, so both buffers stay coherent.
-// ---------------------------------------------------------------------------
-// Overdraw
-//
-// What a full-screen redraw costs is mostly content, not the frame buffer: the
-// render benchmark (kFpsInstrument) measured 86 ms for a busy screen against
-// 19.5 ms for an empty one. The biggest share of that content was fills
-// nobody could see, which is what strip_screen_overdraw takes out.
-// ---------------------------------------------------------------------------
 static espp::Logger logger_overdraw({.tag = "overdraw", .level = espp::Logger::Verbosity::INFO});
 
-// Overdraw: SquareLine gives every container an opaque background, so a page
-// nested three deep repaints the same theme colour three times before anything
-// visible lands on top. Measured on the old home pager with a full-screen
-// redraw, those redundant fills were ~35 ms of an 86 ms frame -- three nested
-// panels each filling the exact colour the screen had already painted.
-//
-// A fill is redundant when the object is a plain opaque rectangle in exactly
-// the colour already on the screen behind it: same colour, no corner radius, no
-// gradient and no background image. Clearing bg_opa then changes nothing that
-// can be seen and removes the fill. Anything else is left alone.
-//
-// `behind` is the colour actually painted behind `obj`, threaded down the
-// recursion rather than read back off the parent -- a parent whose own fill was
-// just cleared still has its colour in its style, and reading that would stop
-// the cascade after one level.
-static bool color_eq(lv_color_t a, lv_color_t b) {
-  return a.red == b.red && a.green == b.green && a.blue == b.blue;
-}
-
-static uint32_t strip_redundant_backgrounds(lv_obj_t *obj, lv_color_t behind) {
-  uint32_t stripped = 0;
-  lv_color_t painted = behind;
-  // An overlay keeps its fill, subtree and all. The test below asks whether an
-  // object paints what its ANCESTORS already painted, which is true of a
-  // nested container and false of anything that covers a SIBLING: spec V2's
-  // fault banner and burger menu are exactly the theme background, so their
-  // fill reads as redundant -- and taking it away leaves them drawn on top of
-  // the content they exist to hide, with the speed digits showing through the
-  // fault text. Marked by kOverlayFlag where they are wired.
-  if (lv_obj_has_flag(obj, kOverlayFlag)) {
-    return 0;
-  }
-  if (lv_obj_get_style_bg_opa(obj, LV_PART_MAIN) == LV_OPA_COVER) {
-    const lv_color_t own = lv_obj_get_style_bg_color(obj, LV_PART_MAIN);
-    if (color_eq(own, behind) && lv_obj_get_style_radius(obj, LV_PART_MAIN) == 0 &&
-        lv_obj_get_style_bg_grad_dir(obj, LV_PART_MAIN) == LV_GRAD_DIR_NONE &&
-        lv_obj_get_style_bg_image_src(obj, LV_PART_MAIN) == nullptr) {
-      lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, LV_PART_MAIN);
-      stripped = 1;
-    } else {
-      painted = own;
-    }
-  }
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    stripped += strip_redundant_backgrounds(lv_obj_get_child(obj, i), painted);
-  }
-  return stripped;
-}
-
-// The screen itself always keeps its fill: it is what the redundant children
-// were duplicating, and something has to paint the background.
-static uint32_t strip_screen_overdraw(const lv_obj_t *screen) {
-  const lv_color_t base = lv_obj_get_style_bg_color(screen, LV_PART_MAIN);
-  uint32_t stripped = 0;
-  for (uint32_t i = 0; i < lv_obj_get_child_count(screen); i++) {
-    stripped += strip_redundant_backgrounds(lv_obj_get_child(screen, i), base);
-  }
-  return stripped;
-}
-
-// Every screen ui_init built. Kept in one place so the boot pass and the
-// theme-change pass cannot drift apart. The screens built on demand are
-// nullptr while they do not exist, and skipped.
 static void strip_all_overdraw() {
-  const lv_obj_t *const screens[] = {ui_LockedScreen,    ui_DriveScreen,       ui_SeatScreen,
-                                     ui_BenchGateScreen, ui_SettingsScreen,    ui_JoystickScreen,
-                                     ui_LogScreen,       ui_SkunkWorksScreen,  ui_DiagnosticsScreen,
-                                     ui_UpdateScreen,    ui_BenchMotorsScreen, ui_InternetScreen};
-  const uint32_t stripped =
-      std::accumulate(std::begin(screens), std::end(screens), uint32_t{0},
-                      [](uint32_t sum, const lv_obj_t *screen) {
-                        return screen != nullptr ? sum + strip_screen_overdraw(screen) : sum;
-                      });
-  logger_overdraw.info("cleared {} redundant background fills", stripped);
+  logger_overdraw.info("cleared {} redundant background fills", hmi::ui::strip_all_overdraw());
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// Screens built on demand
-//
-// ui_init builds every screen at boot, and every widget lands in internal RAM
-// - the DMA-capable pool the W5500's SPI bounce buffer is later allocated from,
-// with no NULL check behind it. With the Settings and Skunk Works screens both
-// resident that pool bottomed out at 415 B, after the board had already
-// boot-looped on it. So these, and Diagnostics, are destroyed right after
-// ui_init, built when opened, and destroyed again once left: at most one exists
-// at a time, and none while RTPS starts.
-//
-// Everything the firmware hangs on one of them - DriveBand, TopBar and menu
-// bindings, warning banner, load hooks - is redone by its *_ensure
-// function each time it is built. All of it is object-bound, so it goes with
-// the screen.
-/////////////////////////////////////////////////////////////////////////////
+// The screens built when opened and destroyed once left (hmi_ui/on_demand_screens.hpp).
+static constinit hmi::ui::OnDemandScreens on_demand({
+    .bind_chrome = bind_chrome,
+    .settings_built =
+        [] {
+          refusal_view.bind_to_cause(ui_ErrorBanner6, setting_warning_observer);
+          lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer,
+                                      ui_ErrorBanner6, nullptr);
+        },
+    .diagnostics_built = [] { diagnostics_view.bind_freq(ui_DiagnosticsFreqLabel); },
+    .settings_left = [] { settings_view.rows_clear(); },
+    .actions_left = [] { actions_view.clear(); },
+    .diagnostics_left = [] { diagnostics_view.rows_clear(); },
+    .screen_loaded = screen_loaded_cb,
+});
+static void settings_screen_ensure() { on_demand.ensure_settings(); }
+static void actions_screen_ensure() { on_demand.ensure_actions(); }
+static void diagnostics_screen_ensure() { on_demand.ensure_diagnostics(); }
 
-// Deferred with lv_async_call: the SCREEN_UNLOADED event that asks for it is
-// the screen's own, and an object is not deleted from inside its own event.
-// Skipped if the screen was shown again in between.
-static void settings_screen_destroy_cb(void *) {
-  if (ui_SettingsScreen != nullptr && lv_screen_active() != ui_SettingsScreen) {
-    ui_SettingsScreen_screen_destroy();
-  }
-}
-
-static void setting_screen_unloaded_cb(lv_event_t *) {
-  setting_rows_clear(); // rows first, so the press-flash timer forgets its button
-  lv_async_call(settings_screen_destroy_cb, nullptr);
-}
-
-static void actions_screen_destroy_cb(void *) {
-  if (ui_SkunkWorksScreen != nullptr && lv_screen_active() != ui_SkunkWorksScreen) {
-    ui_SkunkWorksScreen_screen_destroy();
-  }
-}
-
-static void actions_screen_unloaded_cb(lv_event_t *) {
-  actions_clear();
-  lv_async_call(actions_screen_destroy_cb, nullptr);
-}
-
-static void settings_screen_ensure() {
-  if (ui_SettingsScreen != nullptr) {
-    return;
-  }
-  ui_SettingsScreen_screen_init();
-  // Parameter1 is only the row template: setting_page_open builds the rows.
-  // The component's own delete handler frees the child-index array it made.
-  lv_obj_delete(ui_Parameter1);
-  ui_Parameter1 = nullptr;
-  bind_status_panel(ui_DriveBand7);
-  bind_rtps_label(ui_TopBar8);
-  bind_topbar_labels(ui_TopBar8);
-  nav_attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
-  bind_to_drive_blocked_cause(ui_ErrorBanner6, setting_warning_observer);
-  lv_subject_add_observer_obj(&setting_page_subject, setting_warning_observer, ui_ErrorBanner6,
-                              nullptr);
-  lv_obj_add_event_cb(ui_SettingsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SettingsScreen, setting_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED,
-                      nullptr);
-  strip_screen_overdraw(ui_SettingsScreen);
-}
-
-static void actions_screen_ensure() {
-  if (ui_SkunkWorksScreen != nullptr) {
-    return;
-  }
-  ui_SkunkWorksScreen_screen_init();
-  // Everything in the flex panel but the title is a placeholder drawn in
-  // SquareLine: actions_open builds one button per actions_spec.h entry.
-  // Deleted without naming them, so adding or removing placeholders in
-  // SquareLine needs no change here.
-  for (int32_t i = static_cast<int32_t>(lv_obj_get_child_count(ui_GenericActionsFlexPanel)) - 1;
-       i >= 0; i--) {
-    lv_obj_t *child = lv_obj_get_child(ui_GenericActionsFlexPanel, i);
-    if (child != ui_SkunkWorksTitle) {
-      lv_obj_delete(child);
-    }
-  }
-  bind_status_panel(ui_DriveBand8);
-  bind_rtps_label(ui_TopBar9);
-  bind_topbar_labels(ui_TopBar9);
-  nav_attach_chrome(ui_MenuKey8, ui_MenuOverlay8, ui_DriveBand8);
-  // Its ErrorBanner stays down: an action that needs the MCB greys out
-  // instead (action_ready_observer), which keeps the local ones reachable.
-  lv_obj_set_hidden(ui_ErrorBanner7, true);
-  lv_obj_add_event_cb(ui_SkunkWorksScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SkunkWorksScreen, actions_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED,
-                      nullptr);
-  strip_screen_overdraw(ui_SkunkWorksScreen);
-}
-
-static void diagnostics_screen_destroy_cb(void *) {
-  if (ui_DiagnosticsScreen != nullptr && lv_screen_active() != ui_DiagnosticsScreen) {
-    ui_DiagnosticsScreen_screen_destroy();
-  }
-}
-
-static void diagnostics_screen_unloaded_cb(lv_event_t *) {
-  diag_rows_clear();
-  lv_async_call(diagnostics_screen_destroy_cb, nullptr);
-}
-
-static void diagnostics_screen_ensure() {
-  if (ui_DiagnosticsScreen != nullptr) {
-    return;
-  }
-  ui_DiagnosticsScreen_screen_init();
-  // Everything in the rows panel is SquareLine's template: diagnostics_open
-  // builds one row per RAMMP_DIAG_TABLE entry instead.
-  for (int32_t i = static_cast<int32_t>(lv_obj_get_child_count(ui_DiagnosticsFlexRows)) - 1; i >= 0;
-       i--) {
-    lv_obj_delete(lv_obj_get_child(ui_DiagnosticsFlexRows, i));
-  }
-  bind_status_panel(ui_DriveBand9);
-  bind_rtps_label(ui_TopBar10);
-  bind_topbar_labels(ui_TopBar10);
-  nav_attach_chrome(ui_MenuKey9, ui_MenuOverlay9, ui_DriveBand9);
-  // The red, blinking readings are this screen's warning: the ErrorBanner
-  // would cover exactly what someone opened the screen to look at.
-  lv_obj_set_hidden(ui_ErrorBanner8, true);
-  for (lv_subject_t *subject : {&diag_rate_subject, &diag_stale_subject, &rtps_blink_subject}) {
-    lv_subject_add_observer_obj(subject, diag_freq_observer, ui_DiagnosticsFreqLabel, nullptr);
-  }
-  lv_obj_add_event_cb(ui_DiagnosticsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_DiagnosticsScreen, diagnostics_screen_unloaded_cb,
-                      LV_EVENT_SCREEN_UNLOADED, nullptr);
-  strip_screen_overdraw(ui_DiagnosticsScreen);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// SeatControlScreen: the stick straight to the seat
-//
-// Seat and Swivel on the seat screen open it, and
-// while it is up -- menu shut, MIB idle (nav_update_stick_gate) -- the ADC task
-// sends the stick on that one's own XYTwist topic, rammp/joystick/seat/xy_twist
-// or rammp/joystick/swivel/xy_twist, the way Drive sends it on
-// rt/rammp/joystick/xy_twist (which stays centred here). The bars show what is
-// sent. "<", or the stick button, goes back to the seat screen.
-/////////////////////////////////////////////////////////////////////////////
-
-static void seat_control_screen_destroy_cb(void *) {
-  if (ui_SeatControlScreen != nullptr && lv_screen_active() != ui_SeatControlScreen) {
-    ui_SeatControlScreen_screen_destroy();
-  }
-}
-
-static void seat_control_screen_unloaded_cb(lv_event_t *) {
-  lv_async_call(seat_control_screen_destroy_cb, nullptr);
-}
-
-static void seat_control_back_cb(lv_event_t *) {
-  seat_control_returning = true;
-  _ui_screen_change(&ui_SeatScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_SeatScreen_screen_init);
-}
-
-static void seat_control_screen_ensure() {
-  if (ui_SeatControlScreen != nullptr) {
-    return;
-  }
-  ui_SeatControlScreen_screen_init();
-  bind_status_panel(ui_DriveBand13);
-  bind_rtps_label(ui_TopBar13);
-  bind_topbar_labels(ui_TopBar13);
-  nav_attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
-  // The seat screen's banner: the link or the MCB lost. Losing either takes the
-  // screen home anyway (drive_screen_follow_state), with the reason.
-  bind_mcb_lost_panel(ui_ErrorBanner13);
-  // The same calibrated stick the JoystickScreen draws, -100..+100.
-  for (lv_obj_t *bar : {ui_SeatControlXBar, ui_SeatControlYBar, ui_SeatControlTwistBar}) {
-    lv_bar_set_range(bar, -100, 100);
-    lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
-  }
-  lv_bar_bind_value(ui_SeatControlXBar, &adc_x_subject);
-  lv_bar_bind_value(ui_SeatControlYBar, &adc_y_subject);
-  lv_bar_bind_value(ui_SeatControlTwistBar, &adc_twist_subject);
-  nav_claim_clicks(ui_SeatControlBack);
-  nav_focus_ring(ui_SeatControlBack);
-  nav_mirror_states(ui_SeatControlBack);
-  lv_obj_add_event_cb(ui_SeatControlBack, seat_control_back_cb, LV_EVENT_CLICKED, nullptr);
-  lv_group_add_obj(seat_control_group, ui_SeatControlBack);
-  lv_obj_add_event_cb(ui_SeatControlScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
-  lv_obj_add_event_cb(ui_SeatControlScreen, seat_control_screen_unloaded_cb,
-                      LV_EVENT_SCREEN_UNLOADED, nullptr);
-  strip_screen_overdraw(ui_SeatControlScreen);
-}
-
-static void seat_control_open(SeatStick target) {
-  // The MIB takes manual seat control only while idle, not while it drives: the
-  // gate's own test, refused here rather than opening a screen that sends nothing.
-  if (!seat_ready()) {
-    refusal_feedback();
-    return;
-  }
-  seat_control_target = target;
-  seat_control_screen_ensure();
-  const bool seat = target == SeatStick::SEAT;
-  lv_label_set_text(ui_SeatControlTitle, seat ? "Seat" : "Swivel");
-  lv_label_set_text(ui_SeatControlTopic, seat ? RAMMP_TOPIC_JOYSTICK_SEAT_XY_TWIST
-                                              : RAMMP_TOPIC_JOYSTICK_SWIVEL_XY_TWIST);
-  lv_label_set_text(ui_SeatControlHint, seat ? "Move the joystick to move the seat.\n"
-                                               "Press the joystick button, or <, to stop."
-                                             : "Move the joystick to turn the swivel.\n"
-                                               "Press the joystick button, or <, to stop.");
-  _ui_screen_change(&ui_SeatControlScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SeatControlScreen_screen_init);
-}
-
-static void direct_flush_cb(lv_display_t *disp, const lv_area_t * /*area*/, uint8_t *px_map) {
-  if (!lv_display_flush_is_last(disp)) {
-    lv_display_flush_ready(disp);
-    return;
-  }
-  auto &tab5 = espp::M5StackTab5::get();
-  // flush_ready itself arrives via the panel's on_color_trans_done; this call
-  // additionally waits for the swap before letting LVGL render again.
-  tab5.present_frame(px_map);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// Screen flip (UI Settings "Flip screen")
-//
-// Turns the picture 180 degrees for a unit mounted upside down. LVGL keeps
-// drawing upright; the P4's pixel-processing accelerator (PPA) turns the
-// finished frame over on its way to the panel.
-//
-// Normally LVGL renders straight into the DSI panel's two frame buffers and a
-// flush is just a swap (direct_flush_cb). Flipped, LVGL renders -- still in
-// DIRECT mode, so it keeps redrawing only what changed -- into one PSRAM frame
-// of its own, and each flush has the PPA rotate the whole frame into the panel
-// buffer that is not on screen, then swaps to it at vsync exactly as the
-// normal path does. So it stays tear-free, the frame buffer LVGL owns stays
-// upright (screenshots, the remote UI), and flip off is the same zero-copy
-// pipeline as before.
-//
-// Everything here is public API -- LVGL's buffer and read-callback calls,
-// ESP-IDF's PPA driver and DPI frame buffers, the board's present_frame() --
-// so neither LVGL nor the vendored board support is changed. The PPA driver
-// writes the source back from the CPU cache and invalidates the target itself.
-// Not the panel's own scan direction (MADCTL): on this DSI video-mode panel
-// that garbles the picture.
-//
-// Touch turns with the picture: the touch input's read callback is wrapped to
-// mirror the point while flipped.
-/////////////////////////////////////////////////////////////////////////////
-
-static uint8_t *panel_fb[2] = {nullptr, nullptr}; // the DSI panel's frame buffers
-static size_t panel_fb_bytes = 0;
-static int32_t panel_w = 0;
-static int32_t panel_h = 0;
-static uint8_t *flip_frame = nullptr; // LVGL's upright frame while flipped (PSRAM)
-static ppa_client_handle_t flip_ppa = nullptr;
-static int flip_back = 0; // which panel_fb the next rotated frame goes into
-static std::atomic<bool> display_flipped{false};
-static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
 static espp::Logger logger_flip({.tag = "flip", .level = espp::Logger::Verbosity::INFO});
 
-static void flip_flush_cb(lv_display_t *disp, const lv_area_t *, uint8_t *px_map) {
-  if (!lv_display_flush_is_last(disp)) {
-    lv_display_flush_ready(disp);
-    return;
-  }
-  uint8_t *target = panel_fb[flip_back];
-  bool rotated = false;
-  if (flip_ppa != nullptr) {
-    ppa_srm_oper_config_t srm = {};
-    srm.in.buffer = px_map;
-    srm.in.pic_w = panel_w;
-    srm.in.pic_h = panel_h;
-    srm.in.block_w = panel_w;
-    srm.in.block_h = panel_h;
-    srm.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm.out.buffer = target;
-    srm.out.buffer_size = panel_fb_bytes;
-    srm.out.pic_w = panel_w;
-    srm.out.pic_h = panel_h;
-    srm.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm.rotation_angle = PPA_SRM_ROTATION_ANGLE_180;
-    srm.scale_x = 1.0f;
-    srm.scale_y = 1.0f;
-    srm.mode = PPA_TRANS_MODE_BLOCKING;
-    rotated = ppa_do_scale_rotate_mirror(flip_ppa, &srm) == ESP_OK;
-  }
-  if (!rotated) {
-    // No PPA (or it refused): the same turn on the CPU, then out of the cache
-    // so the DSI DMA reads what was written.
-    const uint32_t stride = lv_draw_buf_width_to_stride(panel_w, LV_COLOR_FORMAT_RGB565);
-    lv_draw_sw_rotate(px_map, target, panel_w, panel_h, stride, stride, LV_DISPLAY_ROTATION_180,
-                      LV_COLOR_FORMAT_RGB565);
-    esp_cache_msync(target, panel_fb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-  }
-  // The same vsync-gated swap as direct_flush_cb; flush_ready arrives through
-  // the panel's on_color_trans_done.
-  espp::M5StackTab5::get().present_frame(target);
-  flip_back ^= 1;
-}
-
-// Turns the picture over, or back. LVGL task, between frames (a settings step
-// or the boot-time apply), so no flush is in flight.
-static void set_display_flipped(bool on) {
-  if (on == display_flipped.load() || panel_fb[0] == nullptr) {
-    return; // nothing to change, or DIRECT mode never came up
-  }
-  lv_display_t *disp = lv_display_get_default();
-  // In DIRECT double buffering LVGL's active buffer is the one it draws into
-  // next -- the one NOT on screen. That is where the first frame of the new
-  // mode has to go.
-  const lv_draw_buf_t *active = lv_display_get_buf_active(disp);
-  const int back = active != nullptr && active->data == panel_fb[1] ? 1 : 0;
-  if (on) {
-    if (flip_frame == nullptr) {
-      flip_frame =
-          static_cast<uint8_t *>(heap_caps_aligned_alloc(128, panel_fb_bytes, MALLOC_CAP_SPIRAM));
-      if (flip_frame == nullptr) {
-        logger_flip.error("no PSRAM for the flipped frame; staying upright");
-        return;
-      }
-    }
-    if (flip_ppa == nullptr) {
-      ppa_client_config_t cfg = {};
-      cfg.oper_type = PPA_OPERATION_SRM;
-      if (ppa_register_client(&cfg, &flip_ppa) != ESP_OK) {
-        flip_ppa = nullptr; // flip_flush_cb falls back to the CPU
-        logger_flip.warn("no PPA client; the flip will rotate on the CPU");
-      }
-    }
-    flip_back = back;
-    lv_display_set_buffers(disp, flip_frame, nullptr, panel_fb_bytes,
-                           LV_DISPLAY_RENDER_MODE_DIRECT);
-    lv_display_set_flush_cb(disp, flip_flush_cb);
-  } else {
-    // Back to rendering straight into the panel: the one not on screen first.
-    // flip_back is the next free one, so the other is showing.
-    lv_display_set_buffers(disp, panel_fb[flip_back], panel_fb[flip_back ^ 1], panel_fb_bytes,
-                           LV_DISPLAY_RENDER_MODE_DIRECT);
-    lv_display_set_flush_cb(disp, direct_flush_cb);
-  }
-  display_flipped.store(on);
-  // Everything, into the new buffers. Twice when turning back: DIRECT mode
-  // copies the last frame's changed areas forward from the other panel buffer,
-  // which still holds a rotated picture until LVGL has drawn into both once.
-  lv_obj_invalidate(lv_screen_active());
-  if (!on) {
-    lv_timer_t *again =
-        lv_timer_create([](lv_timer_t *) { lv_obj_invalidate(lv_screen_active()); }, 100, nullptr);
-    lv_timer_set_repeat_count(again, 1);
-  }
-  logger_flip.info("screen {}", on ? "flipped 180 degrees" : "upright");
-}
-
-// The touch input's own read, kept so the wrapper can call it.
-static lv_indev_read_cb_t touch_read_upright = nullptr;
-
-// A finger landing on a greyed control (a stepper at its limit). LVGL finds
-// the widget under the point but sends a DISABLED one no events at all, so
-// this is the only place that hears the press -- and answers it with the
-// refusal, like every other greyed control.
-static void touch_refuse_disabled(const lv_indev_data_t *data) {
-  static bool was_down = false;
-  const bool down = data->state == LV_INDEV_STATE_PRESSED;
-  if (down && !was_down) {
-    lv_point_t point = data->point;
-    lv_obj_t *hit = lv_indev_search_obj(lv_screen_active(), &point);
-    if (hit != nullptr && lv_obj_has_state(hit, LV_STATE_DISABLED)) {
-      refusal_feedback();
-    }
-  }
-  was_down = down;
-}
-
-static void touch_read_flip_aware(lv_indev_t *indev, lv_indev_data_t *data) {
-  touch_read_upright(indev, data);
-  if (display_flipped.load()) {
-    data->point.x = panel_w - 1 - data->point.x;
-    data->point.y = panel_h - 1 - data->point.y;
-  }
-  touch_refuse_disabled(data);
-}
-
-// Once the touch input exists: route its reads through the flip.
-static void flip_wrap_touch(lv_indev_t *touch) {
-  if (touch == nullptr || touch_read_upright != nullptr) {
-    return;
-  }
-  touch_read_upright = lv_indev_get_read_cb(touch);
-  if (touch_read_upright != nullptr) {
-    lv_indev_set_read_cb(touch, touch_read_flip_aware);
-  }
-}
+static hmi::ui::DisplayFlip display_flip({
+    .log = &logger_flip,
+    .present = [](const uint8_t *frame) { espp::M5StackTab5::get().present_frame(frame); },
+    .alloc_frame =
+        [](size_t bytes) {
+          return static_cast<uint8_t *>(heap_caps_aligned_alloc(128, bytes, MALLOC_CAP_SPIRAM));
+        },
+    .refuse = refusal_feedback,
+});
+static void set_display_flipped(bool on) { display_flip.set_flipped(on); }
 
 // The haptic motor and the click sound (components/feedback), joined to the
 // board's speaker and to LVGL's tick and timers.
@@ -4856,7 +1874,7 @@ extern "C" void app_main(void) {
   // BSP already handed those buffers to lv_display_set_buffers, but espp's
   // Display hardcodes RENDER_MODE_PARTIAL; DIRECT is what lets LVGL treat them
   // as real frame buffers (tracking dirty areas across both) so a flush is a
-  // vsync-gated flip (see direct_flush_cb) rather than a copy. DIRECT requires
+  // vsync-gated flip (see DisplayFlip) rather than a copy. DIRECT requires
   // rotation 0, which is what this panel runs at.
   bool direct_render = false; // reported by the self test
   {
@@ -4864,21 +1882,15 @@ extern "C" void app_main(void) {
     void *fb1 = nullptr;
     esp_err_t fb_err = esp_lcd_dpi_panel_get_frame_buffer(tab5.lcd_panel_handle(), 2, &fb0, &fb1);
     const size_t fb_bytes = tab5.display_width() * tab5.display_height() * sizeof(uint16_t);
-    // DIRECT mode renders into screen-sized frame buffers and direct_flush_cb
+    // DIRECT mode renders into screen-sized frame buffers and DisplayFlip
     // assumes the panel's native orientation, so it is incompatible with LVGL
     // software rotation. Assert here rather than depend on the
     // lv_display_set_rotation(ROTATION_0) call much further down.
     assert(lv_display_get_rotation(lv_display_get_default()) == LV_DISPLAY_ROTATION_0 &&
            "DIRECT render mode requires rotation 0");
     if (fb_err == ESP_OK && fb0 && fb1) {
-      lv_display_set_buffers(lv_display_get_default(), fb0, fb1, fb_bytes,
-                             LV_DISPLAY_RENDER_MODE_DIRECT);
-      lv_display_set_flush_cb(lv_display_get_default(), direct_flush_cb);
-      panel_fb[0] = static_cast<uint8_t *>(fb0);
-      panel_fb[1] = static_cast<uint8_t *>(fb1);
-      panel_fb_bytes = fb_bytes;
-      panel_w = tab5.display_width();
-      panel_h = tab5.display_height();
+      display_flip.use_panel_buffers(lv_display_get_default(), fb0, fb1, fb_bytes,
+                                     tab5.display_width(), tab5.display_height());
       direct_render = true;
       logger.info("LVGL rendering directly into the DSI frame buffers (DIRECT mode)");
     } else {
@@ -4893,10 +1905,7 @@ extern "C" void app_main(void) {
   lv_timer_set_period(lv_display_get_refr_timer(lv_display_get_default()), 16);
 
   if (kFpsInstrument) {
-    lv_display_add_event_cb(lv_display_get_default(), fps_render_start_cb, LV_EVENT_RENDER_START,
-                            nullptr);
-    lv_display_add_event_cb(lv_display_get_default(), fps_render_ready_cb, LV_EVENT_RENDER_READY,
-                            nullptr);
+    fps_meter.attach(lv_display_get_default());
     logger.info("FPS instrumentation enabled (stress={})", kFpsStress);
   }
 
@@ -5176,8 +2185,7 @@ extern "C" void app_main(void) {
       theme != ui_theme_idx && (theme == UI_THEME_DEFAULT || theme == UI_THEME_DAY)) {
     ui_theme_set(theme);
   }
-  lv_subject_init_int(&brightness_subject, settings_brightness());
-  lv_subject_add_observer(&brightness_subject, brightness_observer, nullptr);
+  brightness_view.init(settings_brightness());
   // Theme: the row switches the UI's palette; rtps_poll_cb notices the switch
   // (however it was made) and saves it, and keeps this subject in step.
   lv_subject_init_int(&theme_subject, ui_theme_idx == UI_THEME_DAY ? 1 : 0);
@@ -5210,21 +2218,9 @@ extern "C" void app_main(void) {
     lv_subject_add_observer(subject, setting_store_observer,
                             reinterpret_cast<void *>(static_cast<intptr_t>(param)));
   }
-  brightness_save_timer = lv_timer_create(brightness_save_cb, kBrightnessSaveDelayMs, nullptr);
-  lv_timer_pause(brightness_save_timer);
+  brightness_view.start_save_timer(kBrightnessSaveDelayMs);
 
-  // Bind the Settings-screen axis bars to the ADC subjects (observer pattern).
-  // Bars show the calibrated joystick position as a percentage: -100..+100,
-  // centered at 0; RTPS carries the same values as -1..+1 (see the ADC task).
-  lv_subject_init_int(&adc_x_subject, 0);
-  lv_subject_init_int(&adc_y_subject, 0);
-  lv_subject_init_int(&adc_twist_subject, 0);
-  lv_bar_set_range(ui_XAxisBar, -100, 100);
-  lv_bar_set_range(ui_YAxisBar, -100, 100);
-  lv_bar_set_range(ui_TwistBar, -100, 100);
-  lv_bar_bind_value(ui_XAxisBar, &adc_x_subject);
-  lv_bar_bind_value(ui_YAxisBar, &adc_y_subject);
-  lv_bar_bind_value(ui_TwistBar, &adc_twist_subject);
+  joystick_view.init_bars();
 
   // MCB status labels. The joystick is a slave: until the MCB says otherwise
   // the chair is not accepting drive commands, so INACTIVE/OK is the honest
@@ -5243,101 +2239,73 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&rtps_link_subject, static_cast<int32_t>(RtpsLinkState::LINK_DOWN));
   lv_subject_init_int(&rtps_blink_subject, 1);
   // Engaged until the first poll says otherwise: not knowing is not "clear".
-  lv_subject_init_int(&estop_subject, kEStopFault);
+  lv_subject_init_int(&estop_subject, static_cast<int32_t>(EStopCause::FAULT));
   lv_subject_init_int(&estop_latch_fresh_subject, 0);
   // empty = no override, so the labels start on the enum names
   lv_subject_init_string(&drive_text_subject, drive_text_buf, drive_text_prev_buf,
                          sizeof(drive_text_buf), "");
   lv_subject_init_string(&state_text_subject, state_text_buf, state_text_prev_buf,
                          sizeof(state_text_buf), "");
-  lv_subject_init_int(&speed_tenths_subject, 0);
-  lv_subject_init_string(&error_text_subject, error_text_buf, error_text_prev_buf,
-                         sizeof(error_text_buf), "");
-  lv_subject_init_string(&error_footer_subject, error_footer_buf, error_footer_prev_buf,
-                         sizeof(error_footer_buf), "");
+  drive_band.init_speed();
+  refusal_view.init_texts();
   // Every screen ui_init built, in the screen order of the header list above.
-  // The three built on demand bind their own chrome in *_screen_ensure(), and
-  // BenchMotorsScreen is destroyed a few lines after ui_init, so neither is
-  // here. One list rather than three, because a screen whose band, TopBar and
-  // chrome do not all get bound shows a frozen readout, and lining the three
-  // calls up separately is how one gets forgotten.
-  lv_subject_init_string(&clock_subject, clock_buf, clock_prev_buf, sizeof(clock_buf), "--:--");
-  lv_subject_init_string(&battery_text_subject, battery_buf, battery_prev_buf, sizeof(battery_buf),
-                         "--");
-  lv_subject_init_int(&battery_pct_subject, hmi::format::BATTERY_UNKNOWN);
-  lv_subject_init_string(&link_subject, link_buf, link_prev_buf, sizeof(link_buf),
-                         link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
+  // The ones built on demand bind their own chrome (OnDemandScreens, SeatControlView), and
+  // BenchMotorsScreen is destroyed a few lines after ui_init, so none of them is here.
+  battery_view.init();
+  topbar_view.init(link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
   struct ScreenChrome {
     lv_obj_t *bar;
     lv_obj_t *band;
     lv_obj_t *key;
     lv_obj_t *overlay;
-    bool band_goes_home;
   };
   const ScreenChrome kChrome[] = {
       // DRIVE goes "home", which while locked IS this screen; on it, the cell
       // only closes the menu. The unlock hold, or the menu's Drive row, is the way in.
-      {ui_TopBar1, ui_DriveBand1, ui_MenuKey1, ui_MenuOverlay1, true},
+      {ui_TopBar1, ui_DriveBand1, ui_MenuKey1, ui_MenuOverlay1},
       // DriveScreen too: DRIVE is how you back out of the menu without
       // picking a row, and it has to do that on the screen it goes back to.
-      {ui_TopBar2, ui_DriveBand2, ui_MenuKey2, ui_MenuOverlay2, true},
-      {ui_TopBar3, ui_DriveBand4, ui_MenuKey3, ui_MenuOverlay3, true},     // JoystickScreen
-      {ui_TopBar4, ui_DriveBand3, ui_MenuKey4, ui_MenuOverlay4, true},     // SeatScreen
-      {ui_TopBar5, ui_DriveBand11, ui_MenuKey11, ui_MenuOverlay11, true},  // BenchGateScreen
-      {ui_TopBar6, ui_DriveBand5, ui_MenuKey6, ui_MenuOverlay6, true},     // LogScreen
-      {ui_TopBar11, ui_DriveBand10, ui_MenuKey10, ui_MenuOverlay10, true}, // UpdateScreen
-      {ui_TopBar12, ui_DriveBand12, ui_MenuKey12, ui_MenuOverlay12, true}, // InternetScreen
+      {ui_TopBar2, ui_DriveBand2, ui_MenuKey2, ui_MenuOverlay2},
+      {ui_TopBar3, ui_DriveBand4, ui_MenuKey3, ui_MenuOverlay3},     // JoystickScreen
+      {ui_TopBar4, ui_DriveBand3, ui_MenuKey4, ui_MenuOverlay4},     // SeatScreen
+      {ui_TopBar5, ui_DriveBand11, ui_MenuKey11, ui_MenuOverlay11},  // BenchGateScreen
+      {ui_TopBar6, ui_DriveBand5, ui_MenuKey6, ui_MenuOverlay6},     // LogScreen
+      {ui_TopBar11, ui_DriveBand10, ui_MenuKey10, ui_MenuOverlay10}, // UpdateScreen
+      {ui_TopBar12, ui_DriveBand12, ui_MenuKey12, ui_MenuOverlay12}, // InternetScreen
   };
   for (const ScreenChrome &c : kChrome) {
-    bind_status_panel(c.band);
-    bind_rtps_label(c.bar);
-    bind_topbar_labels(c.bar);
-    nav_attach_chrome(c.key, c.overlay, c.band_goes_home ? c.band : nullptr);
+    bind_chrome(c.band, c.bar, c.key, c.overlay);
   }
   // The menu stays reachable while locked: Log, Diagnostics, UI Settings and
   // the bench tools are all useful with the chair not driving -- and without an
   // MCB at all. Locked still means nothing moves: the band reads LOCKED on every
   // screen and the stick only drives from Drive (stick_drives).
-  clock_poll_cb(nullptr); // the RTC's time, when it had one, from the first frame
-  lv_timer_create(clock_poll_cb, kClockPollMs, nullptr);
-  lv_timer_create(battery_poll_cb, kBatteryPollMs, nullptr);
-  lv_subject_add_observer_obj(&speed_tenths_subject, speed_label_observer, ui_SpeedValue, nullptr);
-  lv_subject_init_int(&drive_profile_subject, static_cast<int32_t>(rammp::DriveProfile::NORMAL));
-  bind_drive_profile_button(ui_ModeManual, &kProfileHigh);
-  bind_drive_profile_button(ui_ModeAssist, &kProfileNormal);
-  bind_drive_profile_button(ui_ModeAuto, &kProfileLow);
-  lv_subject_add_observer(&drive_profile_subject, drive_mode_publish_observer, nullptr);
+  topbar_view.start_clock();
+  battery_view.start_poll();
+  drive_band.bind();
   // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
   // taking any observer already on it with it, and bind_mcb_lost_panel below watches
   // this one so the drive screen can show a refused exit.
-  lv_subject_init_int(&entry_refused_subject, 0);
-  entry_refused_timer = lv_timer_create(entry_refused_timer_cb, kDriveRefusedShowMs, nullptr);
-  lv_timer_pause(entry_refused_timer);
+  refusal_view.init();
 
-  bind_mcb_lost_panel(ui_ErrorBanner4); // DriveScreen
-  bind_mcb_lost_panel(ui_ErrorBanner1); // SeatScreen
+  refusal_view.bind_lost_panel(ui_ErrorBanner4); // DriveScreen
+  refusal_view.bind_lost_panel(ui_ErrorBanner1); // SeatScreen
   // Initialised before the bind: the panel's observer reads it on its first
   // run. LockedScreen's banner, because a refused unlock is what it reports
-  // (entry_refusal_poll).
-  bind_entry_refused_panel(ui_ErrorBanner2); // LockedScreen
+  // (RefusalView::poll).
+  refusal_view.bind_refused_panel(ui_ErrorBanner2); // LockedScreen
   // A refusal from the menu (Seat Functions, no MCB) can happen on any screen,
   // so the screens whose banner has no other job say it too. Diagnostics and
   // Skunk Works keep theirs down on purpose; Drive, Seat and Settings have
   // their own causes to show.
-  bind_entry_refused_panel(ui_ErrorBanner5);  // LogScreen
-  bind_entry_refused_panel(ui_ErrorBanner10); // JoystickScreen
-  bind_entry_refused_panel(ui_ErrorBanner11); // BenchGateScreen
-  bind_entry_refused_panel(ui_ErrorBanner9);  // UpdateScreen
-  bind_entry_refused_panel(ui_ErrorBanner12); // InternetScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner5);  // LogScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner10); // JoystickScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner11); // BenchGateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner9);  // UpdateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner12); // InternetScreen
   // Diagnostics readings, and whether they are live: before the poll timer
   // that keeps the latter current, and before any RTPS sample can land.
-  for (auto &item : diag_value) {
-    for (auto &reading : item) {
-      lv_subject_init_int(&reading, kValueUnknown);
-    }
-  }
-  lv_subject_init_int(&diag_stale_subject, 1);
-  lv_subject_init_int(&diag_rate_subject, 0);
+  diagnostics_view.init_subjects();
   lv_timer_create(rtps_poll_cb, kRtpsPollMs, nullptr);
 
   // Calibration on the JoystickScreen: holding Calibrate or the stick button
@@ -5345,7 +2313,7 @@ extern "C" void app_main(void) {
   // joystick_cal as a tap-to-start -- only its label, which reads CANCEL during
   // a run. Its prompts blink on the RTPS indicator's phase, so this comes after
   // rtps_blink_subject is initialised.
-  nav_focusable_button(ui_CalibrateButton);
+  hmi::ui::NavView::focusable_button(ui_CalibrateButton);
   joystick_cal_init_ui({.screen = ui_JoystickScreen,
                         .button_label = ui_CalibrateButtonLabel,
                         .instructions = ui_JoystickHint,
@@ -5355,14 +2323,7 @@ extern "C" void app_main(void) {
                           play_click();
                         }});
 
-  // GPIO48 test button. The count has a built-in binding; the tint the press
-  // used to show went with the panel behind it, so the observer paints the
-  // count's own text colour instead (torn down with the object).
-  lv_subject_init_int(&button_count_subject, 0);
-  lv_subject_init_int(&button_pressed_subject, 0);
-  lv_label_bind_text(ui_ButtonCounter, &button_count_subject, "%d");
-  lv_subject_add_observer_obj(&button_pressed_subject, gpio48_panel_observer, ui_ButtonCounter,
-                              nullptr);
+  joystick_view.init_button();
 
   // GPIO48, pulled up and shorted to ground on press (board-wide convention),
   // so active LOW. Constructed after the subjects are initialized, because the
@@ -5426,57 +2387,13 @@ extern "C" void app_main(void) {
           play_click();
         }
       }});
-  joystick_indev = joystick_keypad.get_input_device();
-  // The fallback group, for the screens whose content nothing focuses: Drive,
-  // Update and Boot. It holds nothing, so the stick's LVGL half is idle there
-  // while hold_poll still reads the same latch for the exit hold.
-  joystick_group = lv_group_create();
-  // The burger menu's rows. Filled per overlay when the menu opens, because
-  // every screen carries its own instance of all seven.
-  menu_group = lv_group_create();
-  lv_indev_set_group(joystick_indev, joystick_group);
-  // A backstop for the stick losing its cursor: if its group ever has nothing
-  // focused while the screen has settled, hand it back to the screen that is
-  // up, as a fresh arrival would. Logged, because it means some path left the
-  // group behind and that path wants fixing too.
-  lv_timer_create(
-      [](lv_timer_t *) {
-        lv_group_t *g = lv_indev_get_group(joystick_indev);
-        static int lost = 0;
-        if (g != nullptr && lv_group_get_focused(g) != nullptr) {
-          lost = 0;
-          return;
-        }
-        // Only screens with the burger key, which always has something to
-        // focus (Boot and Update have none), and only when it stays lost for
-        // two checks in a row: a screen change or a row press in flight
-        // passes through an empty group on its way to SCREEN_LOADED.
-        if (nav_chrome_of(lv_screen_active()) == nullptr || nav_press_timer != nullptr ||
-            ++lost < 2) {
-          return;
-        }
-        lost = 0;
-        logger_nav.warn("the stick had nothing focused on {}; re-entering it",
-                        active_screen_name());
-        nav_arrive(lv_screen_active());
-      },
-      500, nullptr);
-  // hold-to-repeat feel. LVGL's defaults (400 ms then every 100 ms) are tuned
-  // for a keyboard and run the settings list far too fast for a joystick you
-  // steer with; these are the two knobs if it feels wrong on the bench.
-  lv_indev_set_long_press_time(joystick_keypad.get_input_device(), 500);
-  lv_indev_set_long_press_repeat_time(joystick_keypad.get_input_device(), 250);
+  nav_view.init(joystick_keypad.get_input_device());
 
-  // Where the shackle sits at rest, so the 01b rise can be undone exactly.
-  lv_obj_update_layout(ui_Shackle);
-  shackle_rest_y = lv_obj_get_y(ui_Shackle);
-  shackle_rest_h = lv_obj_get_height(ui_Shackle);
-  lv_arc_set_range(ui_LockRing, 0, kHoldMax);
-  lv_obj_set_clickable(ui_LockRing, false);
+  lock_view.init();
 
   // The three push-and-hold gestures, polled by one shared timer — only the
   // gesture whose applies() is true on the current screen can be filling at any
-  // moment. The subjects carry the fill, which is how hold_poll tells a hold
+  // moment. The subjects carry the fill, which is how HoldEngine tells a hold
   // from a tap and what the ring and Calibrate's meter are bound to.
   lv_subject_init_int(&unlock_stick_gesture.progress, 0);
   lv_subject_init_int(&unlock_button_gesture.progress, 0);
@@ -5484,115 +2401,25 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&calibrate_gesture.progress, 0);
   // The ring round the padlock fills with the stick or the button hold.
   for (HoldGesture *g : {&unlock_stick_gesture, &unlock_button_gesture}) {
-    lv_subject_add_observer_obj(&g->progress, lock_ring_hold_observer, ui_LockRing, nullptr);
+    lock_view.bind_hold(&g->progress);
   }
   // Calibrate's meter shows the hold filling, and is out of sight while it is
   // empty. Held by touch or by the stick button, it is the same fill.
-  lv_bar_set_range(ui_CalibrateFill, 0, kHoldMax);
+  lv_bar_set_range(ui_CalibrateFill, 0, hmi::ui::HOLD_MAX);
   lv_bar_bind_value(ui_CalibrateFill, &calibrate_gesture.progress);
   lv_obj_bind_flag_if_eq(ui_CalibrateFill, &calibrate_gesture.progress, LV_OBJ_FLAG_HIDDEN, 0);
   lv_obj_set_clickable(ui_CalibrateFill, false);
-  lv_timer_create(hold_poll_cb, kHoldPollMs, nullptr);
+  lv_timer_create(hold_poll_cb, hmi::ui::HOLD_POLL_MS, nullptr);
 
   // LogScreen: TextArea1 shows the serial output log_capture has kept. Its
   // ErrorBanner5 is left for menu refusals only: a link-lost
   // banner would cover the log at exactly the moment someone wants to read it.
-  log_view_init();
+  log_view.init();
   // Down at the newest line leaves the log for the burger key.
-  log_view_set_escape(nav_to_key);
+  log_view.set_escape([] { nav_view.to_key(); });
 
-  // SeatScreen. Both grids are built here rather than declared with
-  // initialisers because the ui_* globals only exist once ui_init has run.
-  //
-  // The numbers skip 3 and jump to 7: SquareLine renumbered these when the
-  // screen was renamed, and re-lettering them would be a permutation that a
-  // name-keyed rename pass cannot apply twice. Phase 5 rebuilds this screen
-  // from a SeatTile component and settles the names then; until it does, the
-  // grid below is the only place the visual order is written down.
-  seat_buttons_grid.rows = 3;
-  seat_buttons_grid.cols[0] = 2;
-  seat_buttons_grid.cell[0][0] = ui_SeatButton1; // Elevation
-  seat_buttons_grid.cell[0][1] = ui_SeatButton2; // Backseat
-  seat_buttons_grid.cols[1] = 2;
-  seat_buttons_grid.cell[1][0] = ui_SeatButton4; // Side Tilt
-  seat_buttons_grid.cell[1][1] = ui_SeatButton7; // Setback
-  seat_buttons_grid.cols[2] = 2;
-  seat_buttons_grid.cell[2][0] = ui_SeatButton5; // Static
-  seat_buttons_grid.cell[2][1] = ui_SeatButton6; // Dynamic
-
-  // Spec 04b, top to bottom: the back button, "-" and "+", the three presets.
-  seat_adjust_grid.rows = 3;
-  seat_adjust_grid.cols[0] = 1;
-  seat_adjust_grid.cell[0][0] = ui_SeatBackButton;
-  seat_adjust_grid.cols[1] = 2;
-  seat_adjust_grid.cell[1][0] = ui_SeatAdjustmentButton1;
-  seat_adjust_grid.cell[1][1] = ui_SeatAdjustmentButton2;
-  seat_adjust_grid.cols[2] = 3;
-  seat_adjust_grid.cell[2][0] = ui_SeatAdjustmentButton3;
-  seat_adjust_grid.cell[2][1] = ui_SeatAdjustmentButton4;
-  seat_adjust_grid.cell[2][2] = ui_SeatAdjustmentButton5;
-
-  // Neither page's buttons carry a FOCUSED style in the export, so joystick
-  // focus would be invisible. Recolour the 2 px border they already have, the
-  // same way the settings rows do, so it tracks the day/dark theme instead of
-  // being a hardcoded accent.
-  //
-  // The selector is spelled out rather than written `LV_PART_MAIN |
-  // LV_STATE_FOCUSED` as the C export does: C++ deprecates a bitwise OR between
-  // two different enum types, and -Werror turns that into a build failure.
-  auto style_focus = [](lv_obj_t *button) {
-    static constexpr lv_style_selector_t kFocused =
-        static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-        static_cast<lv_style_selector_t>(LV_STATE_FOCUSED);
-    ui_object_set_themeable_style_property(button, kFocused, LV_STYLE_BORDER_COLOR,
-                                           _ui_theme_color_focused);
-    ui_object_set_themeable_style_property(button, kFocused, LV_STYLE_BORDER_OPA,
-                                           _ui_theme_alpha_focused);
-  };
-
-  // The label each function button names on the adjustment page, or null for the
-  // two inert ones. Indexed to match seat_buttons_grid.
-  lv_obj_t *seat_labels[3][2] = {
-      {ui_SeatButtonLabel1, ui_SeatButtonLabel2},
-      {ui_SeatButtonLabel4, ui_SeatButtonLabel7},
-      {nullptr, nullptr},
-  };
-
-  seat_group = lv_group_create();
-  for (int r = 0; r < seat_buttons_grid.rows; r++) {
-    for (int c = 0; c < seat_buttons_grid.cols[r]; c++) {
-      lv_obj_t *button = seat_buttons_grid.cell[r][c];
-      lv_group_add_obj(seat_group, button);
-      lv_obj_add_event_cb(button, grid_key_cb, LV_EVENT_KEY, &seat_buttons_grid);
-      lv_obj_add_event_cb(button, seat_click_cb, LV_EVENT_CLICKED, seat_labels[r][c]);
-      style_focus(button);
-    }
-  }
-
-  // The adjustment page: "-"/"+" and the three presets, handled by
-  // grid_click_cb against whichever axis the function button picked, and the
-  // back button, which closes the page. The design draws them in the negative
-  // when pressed or checked; the ring is the cursor, as everywhere else.
-  seat_adjust_group = lv_group_create();
-  for (int r = 0; r < seat_adjust_grid.rows; r++) {
-    for (int c = 0; c < seat_adjust_grid.cols[r]; c++) {
-      lv_obj_t *button = seat_adjust_grid.cell[r][c];
-      lv_group_add_obj(seat_adjust_group, button);
-      lv_obj_add_event_cb(button, grid_key_cb, LV_EVENT_KEY, &seat_adjust_grid);
-      if (button == ui_SeatBackButton) {
-        lv_obj_add_event_cb(
-            button, [](lv_event_t *) { seat_show_buttons_page(); }, LV_EVENT_CLICKED, nullptr);
-      } else {
-        lv_obj_add_event_cb(button, grid_click_cb, LV_EVENT_CLICKED, &seat_adjust_grid);
-      }
-      nav_focus_ring(button);
-      nav_mirror_states(button);
-    }
-  }
-  // It covers the function buttons: its fill is what hides them.
-  keep_overlay_fill(ui_SeatAdjustmentPanel);
-  // SeatControlScreen's: only its back button, added each time the screen is built.
-  seat_control_group = lv_group_create();
+  seat_view.init_pages();
+  seat_control.init_group();
 
   // InternetScreen: Ethernet or WiFi, the network list and the password page.
   // Its two pages cover the body, so their fill is what hides it.
@@ -5601,44 +2428,18 @@ extern "C" void app_main(void) {
   internet_ui_init({
       .lvgl_mutex = &lvgl_mutex,
       .connection = &network_subject,
-      .use_group = [](lv_group_t *group) { nav_use_group(group, ui_InternetScreen); },
-      .focus_ring = nav_focus_ring,
-      .mirror_states = nav_mirror_states,
-      .claim_clicks = nav_claim_clicks,
+      .use_group = [](lv_group_t *group) { nav_view.use_group(group, ui_InternetScreen); },
+      .focus_ring = hmi::ui::NavView::focus_ring,
+      .mirror_states = mirror_states,
+      .claim_clicks = hmi::ui::NavView::claim_clicks,
       .refuse = refusal_feedback,
   });
 
-  lv_subject_init_string(&seat_function_subject, seat_function_buf, seat_function_prev_buf,
-                         sizeof(seat_function_buf), lv_label_get_text(ui_AngleSettingLabel));
-  lv_label_bind_text(ui_AngleSettingLabel, &seat_function_subject, nullptr);
-
-  // The seat values, shared by this screen and the DEBUG ACTUATORS page. These come
-  // first because binding to an lv_subject_t means storing a pointer into it: every
-  // observer below, and the settings rows built on demand later, read these.
-  seat_axis_count = static_cast<uint8_t>(rammp::kSeatAxisCount);
-  for (uint8_t i = 0; i < seat_axis_count; i++) {
-    lv_subject_init_int(&seat_axis_value[i], kValueUnknown);
-    const rammp::SeatAxisSpec &axis = rammp::kSeatAxes[i];
-    seat_axis_format[i] = {axis.short_name, axis.label,    axis.min_value, axis.max_value,
-                           axis.step,       axis.decimals, axis.unit};
-  }
-
-  // The number under each function button, and the pair on the adjustment page,
-  // read the values the MCB reports and nothing else: a press asks, and the
-  // screen moves when SeatState says the seat did. The export's placeholders
-  // ("4.0 in", "12°") are replaced the moment the first sample lands, and read
-  // "--" until then.
-  lv_obj_t *seat_values[] = {ui_SeatButtonValue1, ui_SeatButtonValue2, ui_SeatButtonValue4,
-                             ui_SeatButtonValue5};
-  for (uint8_t i = 0; i < seat_axis_count && i < std::size(seat_values); i++) {
-    lv_subject_add_observer_obj(&seat_axis_value[i], seat_button_value_observer, seat_values[i],
-                                &seat_axis_format[i]);
-    lv_subject_add_observer_obj(&seat_axis_value[i], seat_angle_observer, ui_AngleLabel, nullptr);
-  }
+  seat_view.init_values();
 
   // Hand the joystick between groups as the screen changes. Every screen
   // ui_init builds, so each route in and out is covered; the ones built on
-  // demand register it in their own *_screen_ensure().
+  // demand register it when they are built.
   for (lv_obj_t *screen : {ui_LockedScreen, ui_DriveScreen, ui_SeatScreen, ui_BenchGateScreen,
                            ui_JoystickScreen, ui_LogScreen, ui_UpdateScreen, ui_InternetScreen}) {
     lv_obj_add_event_cb(screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
@@ -5651,7 +2452,7 @@ extern "C" void app_main(void) {
   // toggles it from here on.
   lv_sysmon_hide_performance(lv_display_get_default());
 
-  // Remove the redundant nested background fills (see strip_redundant_backgrounds).
+  // Remove the redundant nested background fills (see hmi_ui/overdraw.hpp).
   strip_all_overdraw();
 
   // Leave the boot logo. Spec V1 did this with a screen-change event set in
@@ -5729,26 +2530,17 @@ extern "C" void app_main(void) {
       },
   });
 
-  rd_group = bench_pin.init();
+  bench_pin.init();
 
   // SettingsScreen: what outlives the screen, which is built on demand
   // (settings_screen_ensure). The seat values it steps are initialised further
   // up, with the seat screen that shares them.
 
-  lv_subject_init_int(&actuator_reject_subject, kActuatorRejectNone);
-  actuator_reject_timer =
-      lv_timer_create(actuator_reject_clear_cb, kActuatorRejectFlashMs, nullptr);
-  lv_timer_pause(actuator_reject_timer);
-  press_flash_timer = lv_timer_create(press_flash_cb, kPressFlashMs, nullptr);
-  lv_timer_pause(press_flash_timer);
-  setting_group = lv_group_create();
-  for (lv_subject_t &position : motor_position) {
-    lv_subject_init_int(&position, kValueUnknown);
-  }
-  lv_timer_create(motor_jog_poll_cb, kMotorJogResendMs, nullptr);
+  settings_view.init();
+  motor_rows.init();
 
   // Initialised before the screen's warning panel ever binds to it.
-  lv_subject_init_int(&setting_page_subject, SETTINGS_PAGE_UI);
+  lv_subject_init_int(settings_view.page(), SETTINGS_PAGE_UI);
 
   // SCREEN BRIGHTNESS no longer needs a button of its own: "UI Settings" in
   // the burger menu opens page 0, which is that page (setting_page_open(0) in
@@ -5757,13 +2549,13 @@ extern "C" void app_main(void) {
 
   // SkunkWorksScreen: what outlives the screen, which is built on demand
   // (actions_screen_ensure).
-  actions_group = lv_group_create();
+  actions_view.init();
 
   // DiagnosticsScreen: what outlives the screen, which is built on demand
   // (diagnostics_screen_ensure). The menu row goes through diagnostics_open
   // rather than a SquareLine screen-change action, which would build the
   // screen without any of that.
-  diag_group = lv_group_create();
+  diagnostics_view.init();
 
   // The overlay hardcodes LVGL's 14 px default font (lv_sysmon_create sets no
   // font at all), which is unreadable on a 1280x720 panel at arm's length.
@@ -5782,61 +2574,49 @@ extern "C" void app_main(void) {
   }
   if (auto touchpad = tab5.touchpad_input()) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    flip_wrap_touch(touchpad->get_touchpad_input_device());
+    display_flip.wrap_touch(touchpad->get_touchpad_input_device());
   }
 
   // start a simple thread to do the lv_task_handler every 8ms — the refresh
   // timer runs at 16ms (60 fps), polling at twice that rate keeps its firing
   // jitter well under a frame
   logger.info("Starting LVGL task...");
-  espp::Task lv_task(
-      {.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
-         // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
-         // wall clock, which the MCB's time moves (see "TopBar clock"), and
-         // wait_until on a wall clock that steps back sleeps out the whole step
-         // - the screen froze for as long as the clock went back.
-         auto start_time = std::chrono::steady_clock::now();
-         {
-           std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-           if (kFpsStress) {
-             lv_obj_invalidate(lv_screen_active());
-           }
-           lv_task_handler();
-         }
-         if (kFpsInstrument) {
-           static int64_t last_report_us = 0;
-           const int64_t now_us = esp_timer_get_time();
-           if (last_report_us == 0)
-             last_report_us = now_us;
-           if (now_us - last_report_us >= 1000000) {
-             const uint32_t frames = fps_frames.exchange(0);
-             const uint64_t total_us = fps_render_us_total.exchange(0);
-             const uint32_t max_us = fps_render_us_max.exchange(0);
-             const float secs = (now_us - last_report_us) / 1e6f;
-             last_report_us = now_us;
-             fmt::print("[FPS] {:.1f} fps | render avg {:.2f} ms | max {:.2f} ms\n", frames / secs,
-                        frames ? (total_us / 1000.0f) / frames : 0.0f, max_us / 1000.0f);
-           }
-         }
-         std::unique_lock<std::mutex> lock(m);
-         // Always yield at least one tick: once a render cycle exceeds 8 ms
-         // the deadline is already past and wait_until returns without
-         // yielding, which pins core 1 at priority 20 and starves IDLE1.
-         const auto deadline = std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
-         cv.wait_until(lock, deadline, []() { return false; });
-         return false;
-       },
-       .task_config = {
-           .name = "lv_task",
-           // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
-           // never used). The stack is internal DMA-capable RAM, which RTPS
-           // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
-           // failed to allocate and the board boot-looped. mem.stk_lvgl
-           // guards the headroom.
-           .stack_size_bytes = 16 * 1024,
-           .priority = 20,
-           .core_id = 1,
-       }});
+  espp::Task lv_task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
+                        // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
+                        // wall clock, which the MCB's time moves (see "TopBar clock"), and
+                        // wait_until on a wall clock that steps back sleeps out the whole step
+                        // - the screen froze for as long as the clock went back.
+                        auto start_time = std::chrono::steady_clock::now();
+                        {
+                          std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+                          if (kFpsStress) {
+                            lv_obj_invalidate(lv_screen_active());
+                          }
+                          lv_task_handler();
+                        }
+                        if (kFpsInstrument) {
+                          fps_meter.report_if_due();
+                        }
+                        std::unique_lock<std::mutex> lock(m);
+                        // Always yield at least one tick: once a render cycle exceeds 8 ms
+                        // the deadline is already past and wait_until returns without
+                        // yielding, which pins core 1 at priority 20 and starves IDLE1.
+                        const auto deadline =
+                            std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
+                        cv.wait_until(lock, deadline, []() { return false; });
+                        return false;
+                      },
+                      .task_config = {
+                          .name = "lv_task",
+                          // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
+                          // never used). The stack is internal DMA-capable RAM, which RTPS
+                          // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
+                          // failed to allocate and the board boot-looped. mem.stk_lvgl
+                          // guards the headroom.
+                          .stack_size_bytes = 16 * 1024,
+                          .priority = 20,
+                          .core_id = 1,
+                      }});
   if (!lv_task.start()) {
     logger.error("Failed to start LVGL task!");
     return;
@@ -5858,7 +2638,7 @@ extern "C" void app_main(void) {
   tab5.mute(false);
   tab5.volume(60.0f);
 
-  // (brightness is the saved setting, applied when brightness_subject is bound)
+  // (brightness is the saved setting, applied by brightness_view.init)
 
   // make a task to read out various data such as IMU, battery monitoring, etc.
   // and print it to screen
@@ -6196,9 +2976,9 @@ extern "C" void app_main(void) {
         // one cycle later.
         std::unique_lock<std::recursive_mutex> lock(lvgl_mutex, std::try_to_lock);
         if (lock.owns_lock()) {
-          lv_subject_set_int(&adc_x_subject, static_cast<int32_t>(stick_x * 100.0f));
-          lv_subject_set_int(&adc_y_subject, static_cast<int32_t>(stick_y * 100.0f));
-          lv_subject_set_int(&adc_twist_subject, static_cast<int32_t>(stick.z() * 100.0f));
+          lv_subject_set_int(joystick_view.x(), static_cast<int32_t>(stick_x * 100.0f));
+          lv_subject_set_int(joystick_view.y(), static_cast<int32_t>(stick_y * 100.0f));
+          lv_subject_set_int(joystick_view.twist(), static_cast<int32_t>(stick.z() * 100.0f));
         }
       }
 
@@ -6322,40 +3102,34 @@ extern "C" void app_main(void) {
     lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
     // What the MIB is actually driving with: the three profile buttons highlight from
     // this, so they follow the chair even when something else changed it.
-    lv_subject_set_int(&drive_profile_subject, static_cast<int32_t>(status.active_profile));
+    drive_band.set_profile(status.active_profile);
     // m/s on the wire, mph on the dial: the shared spec carries the real
     // quantity and the unit on the label is ours to pick.
-    lv_subject_set_int(&speed_tenths_subject, hmi::format::speed_display_tenths(status.speed));
+    drive_band.set_speed_tenths(hmi::format::speed_display_tenths(status.speed));
     // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
     // stays empty: the MIB sends one wording, and the state label is where it belongs.
     lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
     // The message's default, "No error", is the MIB not saying why: the banners take
     // an empty error_message as that and fall back to their own wording.
     static const std::string kNoError = rammp::MibStatus{}.error_message;
-    lv_subject_copy_string(&error_text_subject,
-                           status.error_message == kNoError ? "" : status.error_message.c_str());
-    lv_subject_copy_string(&error_footer_subject, status.error_footer.c_str());
+    refusal_view.set_error(status.error_message == kNoError ? "" : status.error_message.c_str(),
+                           status.error_footer.c_str());
     seat_apply_state(status.current_seat_state);
   });
   rtps_comms_on_diagnostics([](const rammp::Diagnostics &diag) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    for (size_t i = 0; i < std::min<size_t>(diag.items.size(), rammp::kDiagCount); i++) {
-      const auto &values = diag.items[i].values;
-      for (size_t f = 0; f < std::min<size_t>(values.size(), rammp::kDiagFields); f++) {
-        lv_subject_set_int(&diag_value[i][f], values[f]);
-      }
-    }
+    diagnostics_view.apply(diag);
   });
   rtps_comms_on_battery([](const rammp::BatteryState &battery) {
-    char text[sizeof(battery_buf)];
+    char text[hmi::ui::BatteryView::TEXT_SIZE];
     const std::optional<int32_t> pct =
         hmi::format::battery_text(battery.percentage, battery.voltage, text);
     if (!pct) {
       return; // nothing measured: leave it to the poll to show "--"
     }
-    battery_rx_us = esp_timer_get_time();
+    battery_view.note_received();
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    battery_show(*pct, text);
+    battery_view.show(*pct, text);
   });
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK)))) {
@@ -6365,7 +3139,7 @@ extern "C" void app_main(void) {
   }
   {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    lv_subject_copy_string(&link_subject, link_text(rtps_comms_net_link()));
+    topbar_view.set_link(link_text(rtps_comms_net_link()));
   }
 
   // The remote UI debug channel (CONFIG_HMI_REMOTE_UI, off by default). Last,
@@ -6381,7 +3155,7 @@ extern "C" void app_main(void) {
           },
       .press_select = [] { select_key.store(true); },
       .set_button = [](bool down) { stick_button_edge(down); },
-      .screen_name = [] { return active_screen_name(); },
+      .screen_name = [] { return hmi::ui::NavView::screen_name(lv_screen_active()); },
   });
 
   // loop forever
