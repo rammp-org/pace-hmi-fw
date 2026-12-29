@@ -32,8 +32,8 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 | --- | --- | --- |
 | 0 | Back up both boards; HMI, MIB and simulator work on the bench | in progress |
 | 1 | The comparison: reference against refactor on RTPS, screens, settings, updates | in progress |
-| 2 | Host tests and CI checks from the October work | |
-| 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | |
+| 2 | Host tests and CI checks from the October work | in review |
+| 3 | Low-risk components: settings, storage, calibration, formatting, feedback, logs, board | in progress |
 | 4 | Network: RTPS, Ethernet/WiFi, service link, e-stop link | |
 | 5 | Screens | |
 | 6 | Stick, then the drive logic, re-derived from the release | |
@@ -50,4 +50,15 @@ v6.1.0-alpha, and no difference that a user, the MIB or an RTPS peer can see.
 
 ## Decided unattended
 
-None yet.
+| Date | Decision | Why | To undo |
+| --- | --- | --- | --- |
+| 2026-12-28 | The old MIB flash is backed up and the MIB waits in its bootloader | Its DHCP server was offering addresses on a public network | Reset the MIB |
+| 2026-12-28 | October's tests for the About and Firmware update texts are left out | Those screens never shipped | Take them from `dev_ai_rc` |
+| 2026-12-28 | SET-054's expected value was recorded again, from the release's `settings.cpp` | The test builds its input from the setting names, and the release has 13, not 11 | |
+| 2026-12-28 | `settings.cpp` enters the coverage baseline at 67.9 % of branches; new code needs 70 % | Old code, moved unchanged | Add cases |
+
+## Found in the release
+
+| What | Evidence | State |
+| --- | --- | --- |
+| The log capture can write one byte past its heap buffer, which can crash the board at boot | `log_capture_start` uses `funopen`; `__bufio_put` in the v6.1.0-alpha image stores before it checks for room. October saw it once in 51 boots and fixed it in 9f493eb | The move keeps it as it is. The fix is a separate PR |

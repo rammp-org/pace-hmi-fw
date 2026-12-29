@@ -1,6 +1,6 @@
 #pragma once
 // The rows the firmware formats, copied as test inputs (not as goldens):
-//   settings rows   main/settings_spec.h with the names of main/main.cpp
+//   settings rows   components/settings/include/settings_spec.h with the names of main/main.cpp
 //   seat axes       RAMMP_SEAT_AXIS_TABLE, external/rammp-rtps/.../joystick_message.hpp:101-105
 //                   (with its unit: seat buttons and the adjustment page; with unit nullptr:
 //                   the DEBUG ACTUATORS rows, main/main.cpp)

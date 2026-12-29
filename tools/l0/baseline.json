@@ -32,7 +32,6 @@
     },
     "heap_raw": {
       "main/internet_ui.cpp": 1,
-      "main/log_capture.cpp": 2,
       "main/log_view.cpp": 1,
       "main/lv_mem_psram.c": 4,
       "main/main.cpp": 1,
@@ -56,14 +55,12 @@
       "main/internet_ui.cpp": 2,
       "main/internet_ui.hpp": 1,
       "main/joystick_cal.cpp": 11,
-      "main/log_capture.cpp": 7,
       "main/main.cpp": 30,
       "main/remote_ui.cpp": 15,
       "main/remote_ui.hpp": 1,
       "main/rtps_comms.cpp": 29,
       "main/selftest.cpp": 30,
-      "main/selftest.hpp": 1,
-      "main/settings.cpp": 11
+      "main/selftest.hpp": 1
     },
     "log_direct": {
       "main/main.cpp": 6,
@@ -81,7 +78,6 @@
       "main/hmi_service_link.cpp": 1,
       "main/internet_ui.cpp": 11,
       "main/joystick_cal.cpp": 16,
-      "main/log_capture.cpp": 8,
       "main/log_view.cpp": 7,
       "main/main.cpp": 171,
       "main/remote_ui.cpp": 9,
@@ -92,8 +88,7 @@
       "main/sample_ui_seat_adjustment.c": 1,
       "main/sample_ui_settings.c": 1,
       "main/sample_ui_wellness.c": 1,
-      "main/selftest.cpp": 25,
-      "main/settings.cpp": 2
+      "main/selftest.cpp": 25
     },
     "sleep_this_thread": {
       "components/service_link/src/service_link.cpp": 2,
@@ -122,6 +117,62 @@
     },
     "xtaskcreate": {
       "main/selftest.cpp": 1
+    }
+  },
+  "transfers": {
+    "components/log_capture/src/log_capture.cpp": {
+      "heap_raw": {
+        "main/log_capture.cpp@e99dc8b337cde61cd19396663110a2be5f4a93d0": [
+          "2477454d9443fd3045f88f7af7d6a9529900a8e3",
+          "42e6db5b55c4e68c56568a54174d60ea822dea91"
+        ]
+      },
+      "locks": {
+        "main/log_capture.cpp@e99dc8b337cde61cd19396663110a2be5f4a93d0": [
+          "7fc9060d211b4175fdad5c0ad5acd59b56d04d92",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194",
+          "fb7c2c9405f0b135f067e7af644db46d83c7f194"
+        ]
+      },
+      "mutable_globals": {
+        "main/log_capture.cpp@e99dc8b337cde61cd19396663110a2be5f4a93d0": [
+          "0e489061274f72ae80c0633e7184fc70bafc2ef6",
+          "1f1d8059c821cdbfed9814e17693692bf826bf16",
+          "5614147fca64c7c636b40675421291fc3bab306e",
+          "7f2d835c735b328a19208e89932755289c07b4f9",
+          "7fc9060d211b4175fdad5c0ad5acd59b56d04d92",
+          "8c2f8f2da1b41cdc3ecc8ac14070782d1a475414",
+          "c2e0c074d1a07971af85249a0222f370bed39e22",
+          "c5afb51486a48b9f12ddac79a1137f8f1b857c61"
+        ]
+      }
+    },
+    "components/settings/src/settings.cpp": {
+      "locks": {
+        "main/settings.cpp@e99dc8b337cde61cd19396663110a2be5f4a93d0": [
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "26db70a436045e93e5701ed76edb2037bfbfd87d",
+          "43eea135d299f54e0d2ba2a99b7e88b1236aaac3",
+          "43eea135d299f54e0d2ba2a99b7e88b1236aaac3"
+        ]
+      },
+      "mutable_globals": {
+        "main/settings.cpp@e99dc8b337cde61cd19396663110a2be5f4a93d0": [
+          "25640541fa0d3a5aa99c286f3c1d7330b6fbd634",
+          "43eea135d299f54e0d2ba2a99b7e88b1236aaac3"
+        ]
+      }
     }
   },
   "version": 1
