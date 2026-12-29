@@ -10,7 +10,7 @@ python3 tests/host/app/compare.py --seeds 1-1000  # more random sessions
 python3 tests/host/app/compare.py --only walk --shots ~/shots   # and save pictures of both
 ```
 
-Needs cmake, ninja, g++ and git. The first run builds both trees (about 600 files each); after
+Needs cmake, ninja, g++ 14 or later and git. The first run builds both trees (about 600 files each); after
 that a run takes seconds. A session that differs keeps its script and both traces in
 `~/hmi-build/app-compare/`, and the first difference is printed with the lines before it.
 
