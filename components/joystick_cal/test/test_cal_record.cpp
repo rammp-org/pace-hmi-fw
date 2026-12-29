@@ -98,6 +98,7 @@ TEST_CASE("CAL-105 the error messages are the words the firmware has always logg
                            message(DecodeError::NO_VERTICAL).c_str());
   TEST_ASSERT_EQUAL_STRING("expected a 'twist min center max' line",
                            message(DecodeError::NO_TWIST).c_str());
+  TEST_ASSERT_EQUAL_STRING("unknown joystick_cal error", message(DecodeError::NONE).c_str());
   TEST_ASSERT_EQUAL_STRING("unknown joystick_cal error",
                            message(static_cast<DecodeError>(99)).c_str());
 }
