@@ -9,6 +9,7 @@ and are tested on the host.
 | `hmi_ui/button_grid.hpp` | `ButtonGrid`: a page of buttons the joystick walks (the seat pages, the PIN pad). The walk is `grid_step` in `hmi_models` |
 | `hmi_ui/seat_view.hpp` | `SeatView`: the seat screen's function buttons and its adjustment page |
 | `hmi_ui/nav_port.hpp` | `NavPort`: what a view may ask of navigation |
+| `hmi_ui/nav_view.hpp` | `NavView`: the burger menu on every screen, and the stick's cursor |
 | `hmi_ui/settings_view.hpp` | `SettingsView`: the settings and actuators pages, and their -/+ rows |
 | `hmi_ui/motor_rows.hpp` | `MotorRows`: the actuators page's motor rows, and their hold-to-run jog |
 | `hmi_ui/actions_view.hpp` | `ActionsView`: Skunk Works, a grid of one-press actions |

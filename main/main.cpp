@@ -75,6 +75,7 @@
 #include "hmi_ui/lock_view.hpp"
 #include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
+#include "hmi_ui/nav_view.hpp"
 #include "hmi_ui/overdraw.hpp"
 #include "hmi_ui/refusal_view.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
@@ -215,9 +216,6 @@ static std::atomic<uint32_t> joy_flick{0};
 // An indev can own exactly one group, so the joystick's group follows the
 // active screen. The swap happens on LV_EVENT_SCREEN_LOADED, so it covers
 // every route between the screens.
-static lv_indev_t *joystick_indev = nullptr;
-static lv_group_t *joystick_group = nullptr;
-static lv_group_t *menu_group = nullptr;         // the menu overlay's rows
 static lv_group_t *rd_group = nullptr;           // the bench gate's PIN keypad
 static lv_group_t *seat_control_group = nullptr; // SeatControlScreen: its back button
 
@@ -251,10 +249,6 @@ static std::atomic<bool> stick_invert_y{false};
 static std::atomic<bool> stick_swap{false};
 // UI Settings "Sounds". Read by play_click from the touch task as well as LVGL's.
 static std::atomic<bool> sounds_on{true};
-
-// The burger menu's overlay while it is up, else null. Up here because the
-// hold gestures ask whether it is open before they apply.
-static lv_obj_t *nav_menu_open = nullptr;
 
 // Whether the stick may drive the chair right now: the Drive screen is up, the
 // menu is shut and drive is active. Written on the LVGL task by
@@ -302,18 +296,6 @@ static bool button_takes_over = false;
 static std::atomic<SeatStick> stick_seat{SeatStick::NONE};
 // What SeatControlScreen was opened for: Seat or Swivel on the Seat screen. LVGL task.
 static SeatStick seat_control_target = SeatStick::SEAT;
-
-// Defined with the burger menu (see "The burger menu, and moving around with
-// the joystick"); declared here for the screens and gestures above it.
-static void nav_use_group(lv_group_t *g, const lv_obj_t *screen);
-static void nav_arrive(const lv_obj_t *screen);
-// Open the menu on the next screen to load: the burger key on Drive asks the
-// MIB to stop first, and the menu follows once it has, over the Locked screen.
-static bool nav_menu_on_arrival = false;
-static void nav_to_key();
-static void nav_home();
-static void nav_focus_ring(lv_obj_t *obj);
-static void nav_update_stick_gate();
 
 // The haptic motor and the click sound (components/feedback). Set by init_cues;
 // until then, and on a board with no motor, haptic_play does nothing.
@@ -383,6 +365,39 @@ static constexpr hmi::ui::SharedSubjects shared_subjects{
 };
 static constinit hmi::ui::StatusBandView status_band({.shared = &shared_subjects});
 static constinit hmi::ui::RtpsLabelView rtps_label({.shared = &shared_subjects});
+
+// The burger menu and the stick's cursor (hmi_ui/nav_view.hpp). What it asks of the rest is
+// defined further down.
+static void nav_update_stick_gate();
+static bool nav_key_waits_for_mib();
+static bool nav_home_refused();
+static void nav_open_dest(hmi::ui::NavDest dest);
+static void nav_enter_screen(const lv_obj_t *screen);
+static void nav_arrived(const lv_obj_t *screen);
+static void nav_refuse(hmi::ui::Refused which);
+static void action_ready_observer(lv_observer_t *observer, lv_subject_t *subject);
+static bool mcb_ready();
+static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
+static constinit hmi::ui::NavView nav_view({
+    .shared = &shared_subjects,
+    .estop = &estop_subject,
+    .menu_slide = &menu_slide_subject,
+    .gate_update = nav_update_stick_gate,
+    .mcb_ready = mcb_ready,
+    .ready_observer = action_ready_observer,
+    .refuse_seat = [] { nav_refuse(hmi::ui::Refused::SEAT); },
+    .refuse_drive = [] { nav_refuse(hmi::ui::Refused::DRIVE_MENU); },
+    .key_waits_for_mib = nav_key_waits_for_mib,
+    .home_refused = nav_home_refused,
+    .open_dest = nav_open_dest,
+    .enter_screen = nav_enter_screen,
+    .arrived = nav_arrived,
+    .cursor_lost =
+        [](const lv_obj_t *screen) {
+          logger_nav.warn("the stick had nothing focused on {}; re-entering it",
+                          hmi::ui::NavView::screen_name(screen));
+        },
+});
 
 /////////////////////////////////////////////////////////////////////////////
 // Joystick mapping
@@ -918,7 +933,7 @@ static void lock_open();
 // says no.
 static bool unlock_applies() {
   return lv_subject_get_int(&locked_subject) != 0 && !lock_view.waiting() &&
-         lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr && mcb_ready();
+         lv_screen_active() == ui_LockedScreen && !nav_view.menu_is_open() && mcb_ready();
 }
 
 // Holding the stick forward on the Locked screen: how driving is asked for by
@@ -1016,7 +1031,7 @@ static constinit hmi::ui::RefusalView refusal_view({
     .mib_mode = mib_mode,
     .start_is_stick = drive_start_stick,
     .start_held = drive_start_held,
-    .menu_open = [] { return nav_menu_open != nullptr; },
+    .menu_open = [] { return nav_view.menu_is_open(); },
     .play_warning = [] { play_refusal(true); },
     .refuse = refusal_feedback,
     .now_us = esp_timer_get_time,
@@ -1130,8 +1145,8 @@ static void drive_screen_follow_state() {
   // Push assist is a screen of its own, the Locked one with the mode's banner, and it
   // is left only through the MIB: whatever else was up goes, the menu with it.
   if (connected && locked && state == rammp::MibSystemState::PUSH_ASSIST &&
-      (lv_screen_active() != ui_LockedScreen || nav_menu_open != nullptr)) {
-    nav_home();
+      (lv_screen_active() != ui_LockedScreen || nav_view.menu_is_open())) {
+    nav_view.home();
     return;
   }
   if (driving && locked) {
@@ -1158,7 +1173,7 @@ static void drive_screen_follow_state() {
     drive_exit_then_menu = false;
     // Before set_locked: an instant screen change loads the Locked screen, and
     // runs nav_arrive, inside it.
-    nav_menu_on_arrival = then_menu;
+    nav_view.open_menu_on_arrival(then_menu);
     set_locked(true);
     if (!asked && !mib_mode()) {
       // The link going is not the MIB deciding anything: say which it was.
@@ -1175,7 +1190,7 @@ static void drive_screen_follow_state() {
   if ((screen == ui_SeatScreen ||
        (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen)) &&
       !mcb_ready()) {
-    nav_home();
+    nav_view.home();
     refusal_view.raise(Refused::SEAT);
     return;
   }
@@ -1282,7 +1297,7 @@ static void drive_exit_ask(bool then_menu) {
 static HoldGesture drive_exit_gesture{
     .armed = &joy_button_armed,
     .is_held = joy_button_held,
-    .applies = [] { return lv_screen_active() == ui_DriveScreen && nav_menu_open == nullptr; },
+    .applies = [] { return lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open(); },
     // Ask only. drive_screen_follow_state closes the screen once the MIB actually
     // stops driving, so a MIB that does not stop cannot leave someone looking at the
     // main screen while the chair is still moving.
@@ -1323,7 +1338,7 @@ static bool calibrate_armed = true;
 static HoldGesture calibrate_gesture{
     .armed = &calibrate_armed,
     .is_held = calibrate_held,
-    .applies = [] { return lv_screen_active() == ui_JoystickScreen && nav_menu_open == nullptr; },
+    .applies = [] { return lv_screen_active() == ui_JoystickScreen && !nav_view.menu_is_open(); },
     .completed = [] { joystick_cal_toggle(); },
     // The button doubles as select, so a tap must not tick the fill.
     .grace_ms = hmi::ui::HOLD_GRACE_MS,
@@ -1360,9 +1375,11 @@ static void seat_step(size_t row, int direction);
 static void seat_request(rammp::SeatAxis axis, int32_t target);
 
 static constexpr hmi::ui::NavPort nav_port{
-    .to_key = hmi::ui::Fn<void()>{nav_to_key},
-    .use_group = hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{nav_use_group},
-    .focus_ring = nav_focus_ring,
+    .to_key = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
+    .use_group =
+        hmi::ui::Fn<void(lv_group_t *, const lv_obj_t *)>{
+            [](lv_group_t *g, const lv_obj_t *screen) { nav_view.use_group(g, screen); }},
+    .focus_ring = hmi::ui::NavView::focus_ring,
 };
 
 static constinit hmi::ui::SeatView seat_view({
@@ -1380,7 +1397,7 @@ static void nav_style_pin_key(lv_obj_t *key);
 static hmi::ui::BenchPinView bench_pin{{
     .pin = "1234",
     .accepted = hmi::ui::Fn<void()>{[] { setting_page_open(kActuatorsPage); }},
-    .off_bottom = hmi::ui::Fn<void()>{nav_to_key},
+    .off_bottom = hmi::ui::Fn<void()>{[] { nav_view.to_key(); }},
     .style_key = nav_style_pin_key,
 }};
 
@@ -1572,7 +1589,7 @@ static void action_seat_up() { seat_step(rammp::index_of(rammp::SeatAxis::ELEVAT
 // home, where the Locked screen shows the mode or the refusal.
 static void action_push_assist() {
   push_assist_ask();
-  nav_home();
+  nav_view.home();
 }
 
 static void action_restart_hmi() {
@@ -1644,187 +1661,15 @@ static constinit hmi::ui::DiagnosticsView diagnostics_view({
 static void diag_poll() { diagnostics_view.poll(); }
 
 /////////////////////////////////////////////////////////////////////////////
-// The burger menu, and moving around with the joystick
-//
-// Spec V2 gives every screen but BootScreen the same chrome: a TopBar across
-// the top, a DriveBand under it, a MenuKey in the bottom 162 px, and a
-// MenuOverlay that exactly covers the 720x921 body between them and starts
-// hidden. Tapping the key slides the overlay up over the body; the TopBar, the
-// band and the key itself do not move, which is what the spec means by
-// "sticky".
-//
-// The joystick reaches all of it. Every screen's focus group ends with that
-// screen's burger key: push down past the last row (or key, or log line) and
-// the key is focused; push up from it and you are back where you were. The
-// stick button presses whatever is focused -- a row, a button, the key. In the
-// open menu, up and down walk the rows, and left (or the key) closes it.
-//
-// The Drive screen is the exception, because there the stick drives: nothing
-// on it takes focus but its key, which has no focus ring, so a short press of
-// the stick button opens the menu and a hold still stops the chair
-// (drive_exit_gesture). The button selects on RELEASE, and only for a press
-// shorter than a hold's grace, so a hold never also clicks.
-//
-// What the cursor looks like: rows (menu, settings, diagnostics) go negative,
-// the spec's own "selected"; buttons get a ring in the theme's focus colour,
-// because on a button the negative already means pressed -- a drive mode
-// filled is the one selected, and the key filled white is "menu open".
-//
-// Every screen carries its own instance of all four pieces of chrome, so
-// nav_attach_chrome is called once per screen -- from app_main for the screens
-// ui_init builds, and from the *_screen_ensure() functions for the ones built
-// on demand.
-//
-// This lives in main.cpp rather than a ui_nav.cpp: every destination is a
-// file-static here (the *_open functions, the focus groups, the PIN gate), and
-// a header exporting all of them to one caller would be more coupling than the
-// split removes.
+// Moving around: what the menu (hmi_ui/nav_view.hpp) asks of the rest
 /////////////////////////////////////////////////////////////////////////////
-
-// The overlay sits over the body; sliding it clear of the screen bottom is the
-// closed position. 921 px in 280 ms is the spec's transition.
-static constexpr int32_t kMenuShownY = 195;
-static constexpr int32_t kMenuHiddenY = 195 + 921;
-static constexpr uint32_t kMenuSlideMs = 280;
-// p21 "ROW PRESS": the row holds negative this long before anything moves.
-static constexpr uint32_t kRowPressMs = 300;
-// p21 "HOME BUTTON": a dissolve from any screen back to Drive.
-static constexpr uint32_t kHomeFadeMs = 120;
-
-// The nine destinations, in the order MenuOverlay draws them, and the child id
-// of each row. Adding a row in SquareLine means a line in each of these two and
-// a case in nav_go -- the row order is the menu order, nothing else encodes it.
-enum NavDest {
-  NAV_DRIVE, // "Drive": the Drive screen, or Locked (where it is asked for)
-  NAV_SEAT,  // "Seat Functions"
-  // The rest alphabetically.
-  NAV_BENCH,    // "Bench", behind the PIN gate
-  NAV_DIAG,     // "Diagnostics"
-  NAV_INTERNET, // "Internet Settings": Ethernet or WiFi, and which network
-  NAV_JOYSTICK, // "Joystick", the test screen with CALIBRATE on it
-  NAV_LOG,      // "Log"
-  NAV_SKUNK,    // "Skunk Works"
-  NAV_SETTINGS, // "UI Settings"
-  NAV_DEST_COUNT,
-};
-
-static const uint32_t kNavRowIds[NAV_DEST_COUNT] = {
-    UI_COMP_MENUOVERLAY_ROW1, UI_COMP_MENUOVERLAY_ROW2, UI_COMP_MENUOVERLAY_ROW3,
-    UI_COMP_MENUOVERLAY_ROW4, UI_COMP_MENUOVERLAY_ROW5, UI_COMP_MENUOVERLAY_ROW6,
-    UI_COMP_MENUOVERLAY_ROW7, UI_COMP_MENUOVERLAY_ROW8, UI_COMP_MENUOVERLAY_ROW9,
-};
-
-// Each screen's key and overlay, filled in as nav_attach_chrome wires them, so
-// "the burger key on the screen that is up" is one lookup. The screens built on
-// demand come and go, so an entry is emptied when its key is deleted.
-struct NavChrome {
-  lv_obj_t *screen;
-  lv_obj_t *key;
-  lv_obj_t *overlay;
-};
-static NavChrome nav_chrome[16];
-
-static NavChrome *nav_chrome_of(const lv_obj_t *screen) {
-  NavChrome *const end = std::end(nav_chrome);
-  NavChrome *const found = std::find_if(std::begin(nav_chrome), end, [screen](const NavChrome &c) {
-    return c.screen != nullptr && c.screen == screen;
-  });
-  return found != end ? found : nullptr;
-}
-
-static void nav_chrome_forget_cb(lv_event_t *e) {
-  const lv_obj_t *key = lv_event_get_target_obj(e);
-  std::replace_if(
-      std::begin(nav_chrome), std::end(nav_chrome),
-      [key](const NavChrome &c) { return c.key == key; }, NavChrome{});
-}
-
-// The group the screen underneath uses, so closing the menu can hand it back.
-static lv_group_t *nav_screen_group = nullptr;
-
-// A row picked and holding negative, waiting out kRowPressMs; and the row whose
-// press the destination's own overlay replays on arrival, sliding away.
-static lv_timer_t *nav_press_timer = nullptr;
-static int nav_drop_row = -1;
-
-// --- the look ------------------------------------------------------------------
-
-// The joystick's cursor on a button: a second outline in the theme's text
-// colour, a gap outside the button's own stroke. Not the theme's blue "focused"
-// colour, which all but vanishes on black -- and the spec's rule is that no
-// control uses colour to say it is chosen. Themeable, so it follows a day/night
-// switch.
-//
-// Set for FOCUS_KEY as well as FOCUSED: a focus the keypad caused carries both,
-// and LVGL ranks FOCUS_KEY above FOCUSED, so the default theme's own FOCUS_KEY
-// outline -- two dim blue pixels -- would otherwise win over this one.
-static void nav_ring_style(lv_obj_t *obj, int32_t width, int32_t pad) {
-  for (lv_state_t state : {LV_STATE_FOCUSED, LV_STATE_FOCUS_KEY}) {
-    const lv_style_selector_t sel =
-        static_cast<lv_style_selector_t>(LV_PART_MAIN) | static_cast<lv_style_selector_t>(state);
-    if (width > 0) {
-      ui_object_set_themeable_style_property(obj, sel, LV_STYLE_OUTLINE_COLOR,
-                                             _ui_theme_color_text);
-      ui_object_set_themeable_style_property(obj, sel, LV_STYLE_OUTLINE_OPA, _ui_theme_alpha_text);
-    }
-    lv_obj_set_style_outline_width(obj, width, sel);
-    lv_obj_set_style_outline_pad(obj, pad, sel);
-  }
-}
-
-static void nav_focus_ring(lv_obj_t *obj) { nav_ring_style(obj, 4, 6); }
 
 // A key of the PIN pad: the same focus ring as every other button, and a press is the key's
 // negative (the export's PRESSED style), carried to its label.
 static void nav_style_pin_key(lv_obj_t *key) {
-  nav_focus_ring(key);
+  hmi::ui::NavView::focus_ring(key);
   mirror_states(key);
   clear_click_focusable_recursive(key);
-}
-
-// The burger key spans the screen edge to edge, so an outside ring would be
-// off-screen and an inside one on the key itself would be painted over by its
-// Ground. The ring goes on the Ground, inset -- the Ground sees the key's
-// focus through mirror_states -- and the key's own outline is switched off.
-static void nav_key_focus_ring(lv_obj_t *key) {
-  nav_ring_style(key, 0, 0);
-  lv_obj_t *ground = ui_comp_get_child(key, UI_COMP_MENUKEY_GROUND);
-  nav_ring_style(ground, 4, -14);
-  // With the menu open the key is CHECKED, which fills its ground with the text
-  // colour -- and a ring in the text colour on that is invisible. Focused AND
-  // checked, the ring takes the background colour instead. LVGL ranks a style
-  // by its state bits, and FOCUSED|CHECKED outranks FOCUSED alone.
-  const lv_style_selector_t open_and_focused = static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-                                               static_cast<lv_style_selector_t>(LV_STATE_FOCUSED) |
-                                               static_cast<lv_style_selector_t>(LV_STATE_CHECKED);
-  ui_object_set_themeable_style_property(ground, open_and_focused, LV_STYLE_OUTLINE_COLOR,
-                                         _ui_theme_color_background);
-  ui_object_set_themeable_style_property(ground, open_and_focused, LV_STYLE_OUTLINE_OPA,
-                                         _ui_theme_alpha_background);
-  lv_obj_set_style_outline_width(ground, 4, open_and_focused);
-  lv_obj_set_style_outline_pad(ground, -14, open_and_focused);
-}
-
-// --- groups --------------------------------------------------------------------
-
-// Makes `g` the joystick's group, with `screen`'s burger key appended as its
-// last member. Removed and re-added every time rather than once, because the
-// list screens rebuild their rows on every visit and the key has to stay after
-// them for "down past the last row" to reach it.
-static void nav_use_group(lv_group_t *g, const lv_obj_t *screen) {
-  lv_group_set_wrap(g, false);
-  if (NavChrome *c = nav_chrome_of(screen)) {
-    lv_group_add_obj(g, c->key); // removes it from wherever it was first
-  }
-  nav_screen_group = g;
-  lv_indev_set_group(joystick_indev, g);
-}
-
-// Down past the end of a list, grid or log: on to the burger key.
-static void nav_to_key() {
-  if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-    lv_group_focus_obj(c->key);
-  }
 }
 
 // Only the stick may drive, and only on the Drive screen with the menu shut:
@@ -1833,251 +1678,17 @@ static void nav_to_key() {
 // the MCB a centred stick whenever it is false.
 static void nav_update_stick_gate() {
   stick_drives.store(lv_subject_get_int(&locked_subject) == 0 &&
-                     lv_screen_active() == ui_DriveScreen && nav_menu_open == nullptr);
+                     lv_screen_active() == ui_DriveScreen && !nav_view.menu_is_open());
   // The seat stick the same way, and only while the MIB would take manual seat
   // control (seat_ready: IDLE). Re-checked on every rtps_poll tick, so a MIB that
   // starts driving or faults cuts the seat stick within one tick.
   const bool seat = ui_SeatControlScreen != nullptr && lv_screen_active() == ui_SeatControlScreen &&
-                    nav_menu_open == nullptr && seat_ready();
+                    !nav_view.menu_is_open() && seat_ready();
   stick_seat.store(seat ? seat_control_target : SeatStick::NONE);
 }
 
-// --- the menu ------------------------------------------------------------------
-
-static void nav_menu_anim_cb(void *obj, int32_t y) {
-  lv_obj_set_y(static_cast<lv_obj_t *>(obj), y);
-}
-
-static void nav_menu_hide_cb(lv_anim_t *a) {
-  auto *overlay = static_cast<lv_obj_t *>(a->var);
-  lv_obj_set_hidden(overlay, true);
-  // A row replayed on arrival (nav_drop_row) goes back to resting once it is
-  // out of sight, ready for the next time this overlay opens.
-  for (uint32_t id : kNavRowIds) {
-    lv_obj_remove_state(ui_comp_get_child(overlay, id), LV_STATE_CHECKED);
-  }
-}
-
-static void nav_menu_slide(lv_obj_t *overlay, int32_t from, int32_t to, bool hide_after) {
-  lv_anim_delete(overlay, nav_menu_anim_cb);
-  // Instant unless UI Settings turns the slide on: straight to where the
-  // slide would have ended, hidden if that is where it was going.
-  if (lv_subject_get_int(&menu_slide_subject) == 0) {
-    lv_obj_set_y(overlay, to);
-    if (hide_after) {
-      lv_anim_t done;
-      lv_anim_init(&done);
-      lv_anim_set_var(&done, overlay);
-      nav_menu_hide_cb(&done);
-    }
-    return;
-  }
-  lv_obj_set_y(overlay, from);
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, overlay);
-  lv_anim_set_exec_cb(&a, nav_menu_anim_cb);
-  lv_anim_set_values(&a, from, to);
-  lv_anim_set_duration(&a, kMenuSlideMs);
-  lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
-  if (hide_after) {
-    lv_anim_set_completed_cb(&a, nav_menu_hide_cb);
-  }
-  lv_anim_start(&a);
-}
-
-static void nav_key_open_look(const lv_obj_t *screen, bool open) {
-  if (NavChrome *c = nav_chrome_of(screen)) {
-    lv_obj_set_state(c->key, LV_STATE_CHECKED, open);
-  }
-}
-
-// Closes the menu over the screen that is up and gives the stick back to it,
-// on the key the menu was opened from.
-static void nav_close_menu() {
-  if (nav_menu_open == nullptr) {
-    return;
-  }
-  lv_obj_t *overlay = nav_menu_open;
-  nav_menu_open = nullptr;
-  if (nav_press_timer != nullptr) {
-    lv_timer_delete(nav_press_timer);
-    nav_press_timer = nullptr;
-  }
-  nav_key_open_look(lv_screen_active(), false);
-  nav_menu_slide(overlay, lv_obj_get_y(overlay), kMenuHiddenY, true);
-  lv_group_remove_all_objs(menu_group);
-  if (nav_screen_group != nullptr) {
-    nav_use_group(nav_screen_group, lv_screen_active());
-    nav_to_key();
-  }
-  nav_update_stick_gate();
-}
-
-static void nav_open_menu(lv_obj_t *overlay) {
-  if (nav_menu_open != nullptr) {
-    return;
-  }
-  nav_menu_open = overlay;
-  lv_obj_set_hidden(overlay, false);
-  nav_menu_slide(overlay, kMenuHiddenY, kMenuShownY, false);
-  nav_key_open_look(lv_screen_active(), true);
-
-  // The rows belong to whichever overlay is up, so the group is rebuilt rather
-  // than filled once: every screen has its own instance of all seven. The key
-  // goes last, so down from the bottom row reaches it and a press closes.
-  lv_group_remove_all_objs(menu_group);
-  // The menu wraps: down from the burger key is the top row again, up from
-  // the top row is the key. It is the one list short enough that going round
-  // is quicker than going back.
-  lv_group_set_wrap(menu_group, true);
-  for (uint32_t id : kNavRowIds) {
-    lv_group_add_obj(menu_group, ui_comp_get_child(overlay, id));
-  }
-  if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-    lv_group_add_obj(menu_group, c->key);
-  }
-  lv_indev_set_group(joystick_indev, menu_group);
-  lv_group_focus_obj(ui_comp_get_child(overlay, kNavRowIds[0]));
-  nav_update_stick_gate();
-}
-
-// Where DRIVE in the band goes: the Drive screen while the chair is driving,
-// the Locked screen -- where holding the stick button asks for it -- while it is not. Either way
-// it is where the chair's state is, which is what "home" has to mean.
-static void nav_home() {
-  nav_close_menu();
-  if (lv_subject_get_int(&locked_subject) != 0) {
-    _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
-                      &ui_LockedScreen_screen_init);
-  } else {
-    _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kHomeFadeMs, 0,
-                      &ui_DriveScreen_screen_init);
-  }
-}
-
-// Swaps the screen underneath. The overlay that was up belonged to the screen
-// being left and goes with it; the destination's own overlay replays the drop
-// (nav_drop_row, in screen_loaded_cb), which is the spec's "the screen
-// underneath swaps to the destination, then the panel drops".
-static void nav_go(NavDest dest) {
-  const lv_obj_t *const before = lv_screen_active();
-  if (nav_menu_open != nullptr) {
-    lv_obj_set_hidden(nav_menu_open, true);
-    for (uint32_t id : kNavRowIds) {
-      lv_obj_remove_state(ui_comp_get_child(nav_menu_open, id), LV_STATE_CHECKED);
-    }
-    nav_key_open_look(lv_screen_active(), false);
-    lv_group_remove_all_objs(menu_group);
-    nav_menu_open = nullptr;
-    nav_drop_row = dest;
-  }
-  switch (dest) {
-  case NAV_DRIVE:
-    // Where driving is: Drive while the chair drives, the Locked screen -- with
-    // the hold that asks for it -- while it does not.
-    if (lv_subject_get_int(&locked_subject) != 0) {
-      _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                        &ui_LockedScreen_screen_init);
-    } else {
-      _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                        &ui_DriveScreen_screen_init);
-    }
-    break;
-  case NAV_SEAT:
-    _ui_screen_change(&ui_SeatScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_SeatScreen_screen_init);
-    break;
-  case NAV_SKUNK:
-    actions_view.open();
-    break;
-  case NAV_LOG:
-    _ui_screen_change(&ui_LogScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_LogScreen_screen_init);
-    break;
-  case NAV_DIAG:
-    diagnostics_view.open();
-    break;
-  case NAV_BENCH:
-    // The PIN gate, not the motors: passing it is what opens the actuator page.
-    _ui_screen_change(&ui_BenchGateScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_BenchGateScreen_screen_init);
-    break;
-  case NAV_SETTINGS:
-    setting_page_open(0);
-    break;
-  case NAV_INTERNET:
-    _ui_screen_change(&ui_InternetScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_InternetScreen_screen_init);
-    break;
-  case NAV_JOYSTICK:
-    _ui_screen_change(&ui_JoystickScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                      &ui_JoystickScreen_screen_init);
-    break;
-  case NAV_DEST_COUNT:
-    break;
-  }
-  // A row picked on its own screen (UI Settings from UI Settings): LVGL skips
-  // a load of the screen already up, so SCREEN_LOADED never comes, and the
-  // stick would be left on the menu's group -- emptied above -- with nothing
-  // to focus until another screen loaded. Arrive by hand instead.
-  // Filled by name, not by position, so reordering the menu cannot shift it.
-  lv_obj_t *dest_screens[NAV_DEST_COUNT] = {};
-  dest_screens[NAV_DRIVE] =
-      lv_subject_get_int(&locked_subject) != 0 ? ui_LockedScreen : ui_DriveScreen;
-  dest_screens[NAV_SEAT] = ui_SeatScreen;
-  dest_screens[NAV_BENCH] = ui_BenchGateScreen;
-  dest_screens[NAV_DIAG] = ui_DiagnosticsScreen;
-  dest_screens[NAV_INTERNET] = ui_InternetScreen;
-  dest_screens[NAV_JOYSTICK] = ui_JoystickScreen;
-  dest_screens[NAV_LOG] = ui_LogScreen;
-  dest_screens[NAV_SKUNK] = ui_SkunkWorksScreen;
-  dest_screens[NAV_SETTINGS] = ui_SettingsScreen;
-  if (dest < NAV_DEST_COUNT && dest_screens[dest] == before && lv_screen_active() == before) {
-    nav_arrive(before);
-  }
-  nav_update_stick_gate();
-}
-
-static void nav_press_done_cb(lv_timer_t *t) {
-  nav_press_timer = nullptr; // repeat count 1: LVGL deletes it after this
-  nav_go(static_cast<NavDest>(reinterpret_cast<intptr_t>(lv_timer_get_user_data(t))));
-}
-
-// A row picked, by touch or by the stick button: it turns negative and holds
-// kRowPressMs, then the screen underneath changes.
-static void nav_row_cb(lv_event_t *e) {
-  if (nav_press_timer != nullptr) {
-    return; // one pick at a time
-  }
-  // Seat Functions needs the MCB, as the old seat page did: refused on the
-  // spot rather than opening a screen whose every button would be refused in
-  // turn.
-  const auto dest = static_cast<NavDest>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  if (dest == NAV_SEAT && !mcb_ready()) {
-    // Refused where it was picked: the menu stays up, the row stays greyed,
-    // and the reason is waiting on the banner underneath once it closes.
-    refusal_feedback();
-    refusal_view.raise(Refused::SEAT);
-    return;
-  }
-  // Drive the same way, while there is a drive to ask for: driving already,
-  // the row only goes back to the Drive screen.
-  if (dest == NAV_DRIVE && lv_subject_get_int(&locked_subject) != 0 && !mcb_ready()) {
-    refusal_feedback();
-    refusal_view.raise(Refused::DRIVE_MENU);
-    return;
-  }
-  lv_obj_add_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-  nav_press_timer = lv_timer_create(nav_press_done_cb, kRowPressMs, lv_event_get_user_data(e));
-  lv_timer_set_repeat_count(nav_press_timer, 1);
-}
-
-// The key toggles; user_data is the overlay on the same screen.
-static void nav_key_cb(lv_event_t *e) {
-  auto *overlay = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
-  if (nav_menu_open == overlay) {
-    nav_close_menu();
-    return;
-  }
+// The burger key, with the menu shut: whether it has to wait for the MIB.
+static bool nav_key_waits_for_mib() {
   // While driving, the menu is the way off the Drive screen, and whether
   // driving stops is the MIB's call. So the key asks it to stop, and the menu
   // opens over the Locked screen once it has (drive_screen_follow_state). If
@@ -2086,15 +1697,39 @@ static void nav_key_cb(lv_event_t *e) {
     if (drive_exit_until_us == 0) {
       drive_exit_ask(true);
     }
-    return;
+    return true;
   }
   // Push assist is the same: leaving its screen asks the MIB to end it, and the menu
   // opens once it has (push_assist_poll). If the MIB keeps it, the screen stays.
   if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
     push_assist_exit_then_open_menu();
-    return;
+    return true;
   }
-  nav_open_menu(overlay);
+  return false;
+}
+
+static void nav_refuse(Refused which) {
+  refusal_feedback();
+  refusal_view.raise(which);
+}
+
+static bool nav_home_refused() {
+  // The push assist screen is left only through the MIB (nav_key_waits_for_mib).
+  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
+    refusal_feedback();
+    return true;
+  }
+  return false;
+}
+
+static void nav_open_dest(hmi::ui::NavDest dest) {
+  if (dest == hmi::ui::NavDest::SKUNK) {
+    actions_view.open();
+  } else if (dest == hmi::ui::NavDest::DIAG) {
+    diagnostics_view.open();
+  } else {
+    setting_page_open(0);
+  }
 }
 
 // Push assist's requests, on the rtps poll's 250 ms tick: the Skunk Works tile's
@@ -2124,9 +1759,7 @@ static void push_assist_poll() {
     // Left. The burger key asked for the menu, over the Locked screen it is on.
     push_assist_exit_since_us.store(0);
     if (push_assist_exit_then_menu) {
-      if (NavChrome *c = nav_chrome_of(lv_screen_active())) {
-        nav_open_menu(c->overlay);
-      }
+      nav_view.open_menu_here();
     }
     push_assist_exit_then_menu = false;
   } else if (now - since >= kDriveAnswerUs) {
@@ -2137,153 +1770,6 @@ static void push_assist_poll() {
   }
 }
 
-// The stick on a menu row. The keypad indev hands arrows to the focused object
-// rather than moving the group, so the walk is done here. Right is "go", like
-// the chevron says; left closes, like the key.
-static void nav_row_key_cb(lv_event_t *e) {
-  lv_obj_t *row = lv_event_get_target_obj(e);
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    lv_group_focus_prev(lv_obj_get_group(row));
-    return;
-  case LV_KEY_DOWN:
-    lv_group_focus_next(lv_obj_get_group(row));
-    return;
-  case LV_KEY_RIGHT:
-    lv_obj_send_event(row, LV_EVENT_CLICKED, nullptr);
-    return;
-  case LV_KEY_LEFT:
-  case LV_KEY_ESC:
-    nav_close_menu();
-    return;
-  default:
-    return;
-  }
-}
-
-// The stick on the burger key. It is always last in its group: up goes back
-// to whatever is above; down goes on only in the open menu, which wraps round
-// to its top row (a screen's own group does not wrap, so there it stays put).
-static void nav_key_key_cb(lv_event_t *e) {
-  const uint32_t key = lv_event_get_key(e);
-  lv_group_t *g = lv_obj_get_group(lv_event_get_target_obj(e));
-  if (key == LV_KEY_UP || key == LV_KEY_LEFT) {
-    lv_group_focus_prev(g);
-  } else if (key == LV_KEY_DOWN || key == LV_KEY_RIGHT) {
-    lv_group_focus_next(g);
-  }
-}
-
-// A plain button in a screen's group (Calibrate): down to the
-// next member -- in practice, the key.
-static void nav_button_key_cb(lv_event_t *e) {
-  const uint32_t key = lv_event_get_key(e);
-  lv_group_t *g = lv_obj_get_group(lv_event_get_target_obj(e));
-  if (key == LV_KEY_DOWN || key == LV_KEY_RIGHT) {
-    lv_group_focus_next(g);
-  } else if (key == LV_KEY_UP || key == LV_KEY_LEFT) {
-    lv_group_focus_prev(g);
-  }
-}
-
-// A button that sits in a screen's focus group: ringed when the cursor is on
-// it, inverted when pressed, and walkable with the stick.
-static void nav_focusable_button(lv_obj_t *button) {
-  nav_focus_ring(button);
-  mirror_states(button);
-  lv_obj_add_event_cb(button, nav_button_key_cb, LV_EVENT_KEY, nullptr);
-}
-
-static void nav_band_cb(lv_event_t *) {
-  // The push assist screen is left only through the MIB (nav_key_cb).
-  if (mib_mode() == rammp::MibSystemState::PUSH_ASSIST) {
-    refusal_feedback();
-    return;
-  }
-  nav_home();
-}
-
-// Only the outermost object of a composite stays clickable, so the whole of it
-// is the hit target rather than whichever child happens to be under the finger.
-//
-// All the way down, not one level: LVGL hit-tests the DEEPEST clickable object
-// under the point, and lv_obj_create() makes every container clickable. The
-// burger key is a Ground holding three Bars, and the three bars are what a
-// finger actually lands on -- clearing only Ground left the key dead in the
-// middle, which is the whole of it anyone aims at.
-static void nav_clear_clickable(lv_obj_t *obj) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    lv_obj_set_clickable(child, false);
-    nav_clear_clickable(child);
-  }
-}
-
-static void nav_claim_clicks(lv_obj_t *obj) {
-  clear_click_focusable_recursive(obj);
-  nav_clear_clickable(obj);
-  lv_obj_set_clickable(obj, true);
-}
-
-// One screen's chrome. `band` is the DriveBand whose DRIVE cell goes home.
-static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) {
-  lv_obj_t *screen = lv_obj_get_screen(key);
-  // This screen's slot if it had one (a screen rebuilt on demand), else the
-  // first free one.
-  NavChrome *const slot =
-      std::find_if(std::begin(nav_chrome), std::end(nav_chrome), [screen](const NavChrome &c) {
-        return c.screen == nullptr || c.screen == screen;
-      });
-  if (slot != std::end(nav_chrome)) {
-    *slot = {screen, key, overlay};
-  }
-  lv_obj_add_event_cb(key, nav_chrome_forget_cb, LV_EVENT_DELETE, nullptr);
-
-  keep_overlay_fill(overlay);
-  nav_claim_clicks(key);
-  mirror_states(key);
-  // Not on the Drive screen: there the key is the only thing that ever holds
-  // focus, and a ring round it for as long as someone drives is noise.
-  if (screen != ui_DriveScreen) {
-    nav_key_focus_ring(key);
-  } else {
-    nav_ring_style(key, 0, 0); // not even the theme's
-  }
-  lv_obj_add_event_cb(key, nav_key_cb, LV_EVENT_CLICKED, overlay);
-  lv_obj_add_event_cb(key, nav_key_key_cb, LV_EVENT_KEY, nullptr);
-
-  for (int i = 0; i < NAV_DEST_COUNT; i++) {
-    lv_obj_t *row = ui_comp_get_child(overlay, kNavRowIds[i]);
-    nav_claim_clicks(row);
-    // Exported in its focused preview state; the group is left as the only
-    // writer of LV_STATE_FOCUSED, and the mirror carries it to the labels.
-    set_focused_recursive(row, false);
-    mirror_states(row);
-    nav_ring_style(row, 0, 0); // the row's negative is its cursor; no outline
-    lv_obj_add_event_cb(row, nav_row_cb, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    lv_obj_add_event_cb(row, nav_row_key_cb, LV_EVENT_KEY, nullptr);
-  }
-  // Drive and Seat Functions grey while the MCB could not act on them, the same
-  // test and the same look as the MCB tiles on Skunk Works -- still walkable,
-  // so the cursor never sticks on one, and refused by nav_row_cb if picked.
-  for (NavDest gated : {NAV_DRIVE, NAV_SEAT}) {
-    lv_obj_t *row = ui_comp_get_child(overlay, kNavRowIds[gated]);
-    lv_obj_set_style_opa(row, LV_OPA_40, hmi::ui::ActionsView::UNAVAILABLE_STYLE);
-    for (lv_subject_t *subject : {&estop_subject, &rtps_link_subject, &mib_state_subject}) {
-      lv_subject_add_observer_obj(subject, action_ready_observer, row, nullptr);
-    }
-  }
-
-  if (band != nullptr) {
-    nav_claim_clicks(ui_comp_get_child(band, UI_COMP_DRIVEBAND_DRIVECELL));
-    lv_obj_add_event_cb(ui_comp_get_child(band, UI_COMP_DRIVEBAND_DRIVECELL), nav_band_cb,
-                        LV_EVENT_CLICKED, nullptr);
-  }
-}
-
-// Hands the joystick to the screen being shown and puts the cursor at its top.
-// Called on load; closing the menu restores the group without this reset.
 static void nav_enter_screen(const lv_obj_t *screen) {
   if (screen == ui_SeatScreen) {
     // Back from SeatControlScreen: on Seat or Swivel, whichever opened it.
@@ -2295,10 +1781,10 @@ static void nav_enter_screen(const lv_obj_t *screen) {
     // The back button is the only thing the cursor ever holds: the stick is
     // moving the seat, and its arrows land on a button with no key handler, so
     // they walk nothing. The stick button clicks it, which is "stop".
-    nav_use_group(seat_control_group, screen);
+    nav_view.use_group(seat_control_group, screen);
     lv_group_focus_obj(ui_SeatControlBack);
   } else if (screen == ui_BenchGateScreen) {
-    nav_use_group(rd_group, screen);
+    nav_view.use_group(rd_group, screen);
     bench_pin.focus(0);
   } else if (screen == ui_SettingsScreen) {
     settings_view.arrive(screen);
@@ -2309,82 +1795,22 @@ static void nav_enter_screen(const lv_obj_t *screen) {
   } else if (screen == ui_InternetScreen) {
     internet_ui_on_load(); // its own groups, one per page
   } else if (screen == ui_LogScreen && log_view_group() != nullptr) {
-    nav_use_group(log_view_group(), screen);
+    nav_view.use_group(log_view_group(), screen);
     log_view_on_load();
   } else {
     // The screens with at most a button or two of their own share one group,
     // refilled for whichever is up.
-    lv_group_remove_all_objs(joystick_group);
+    lv_group_remove_all_objs(nav_view.shared_group());
     if (screen == ui_JoystickScreen) {
-      lv_group_add_obj(joystick_group, ui_CalibrateButton);
+      lv_group_add_obj(nav_view.shared_group(), ui_CalibrateButton);
     }
-    nav_use_group(joystick_group, screen);
+    nav_view.use_group(nav_view.shared_group(), screen);
   }
 }
 
-// Replays the row press on the destination's own overlay: shown where the old
-// one was, the picked row negative, then slid away over the new screen.
-static void nav_drop_menu(const lv_obj_t *screen) {
-  const int row = nav_drop_row;
-  nav_drop_row = -1;
-  NavChrome *c = nav_chrome_of(screen);
-  if (row < 0 || c == nullptr) {
-    return;
-  }
-  lv_obj_set_hidden(c->overlay, false);
-  lv_obj_add_state(ui_comp_get_child(c->overlay, kNavRowIds[row]), LV_STATE_CHECKED);
-  nav_menu_slide(c->overlay, kMenuShownY, kMenuHiddenY, true);
-}
+static void screen_loaded_cb(lv_event_t *e) { nav_view.arrive(lv_event_get_target_obj(e)); }
 
-// The active screen, by name. Only the remote UI asks, but the table is worth
-// having in one place: a screen missing from it reports "?" rather than lying.
-static const char *active_screen_name() {
-  const lv_obj_t *screen = lv_screen_active();
-  struct Named {
-    lv_obj_t *const *obj;
-    const char *name;
-  };
-  static const Named kScreens[] = {
-      {&ui_BootScreen, "BootScreen"},
-      {&ui_LockedScreen, "LockedScreen"},
-      {&ui_DriveScreen, "DriveScreen"},
-      {&ui_SeatScreen, "SeatScreen"},
-      {&ui_JoystickScreen, "JoystickScreen"},
-      {&ui_BenchGateScreen, "BenchGateScreen"},
-      {&ui_BenchMotorsScreen, "BenchMotorsScreen"},
-      {&ui_LogScreen, "LogScreen"},
-      {&ui_InternetScreen, "InternetScreen"},
-      {&ui_UpdateScreen, "UpdateScreen"},
-      {&ui_SettingsScreen, "SettingsScreen"},
-      {&ui_SkunkWorksScreen, "SkunkWorksScreen"},
-      {&ui_DiagnosticsScreen, "DiagnosticsScreen"},
-      {&ui_SeatControlScreen, "SeatControlScreen"},
-  };
-  const Named *const found = std::find_if(std::begin(kScreens), std::end(kScreens),
-                                          [screen](const Named &e) { return *e.obj == screen; });
-  return found != std::end(kScreens) ? found->name : "?";
-}
-
-static void screen_loaded_cb(lv_event_t *e) { nav_arrive(lv_event_get_target_obj(e)); }
-
-// Everything that happens when a screen comes up: on SCREEN_LOADED, or by
-// hand from nav_go when the destination was already the screen up.
-static void nav_arrive(const lv_obj_t *screen) {
-  // The overlay that was up belonged to the screen being left. It was closed on
-  // the way out, but a screen reached any other way (the unlock timer, a
-  // completed hold) has to leave the menu behind too.
-  nav_menu_open = nullptr;
-  nav_enter_screen(screen);
-  nav_drop_menu(screen);
-  // The burger key on Drive asked the MIB to stop, and it has: the menu the
-  // key was pressed for, over the Locked screen that came up.
-  if (nav_menu_on_arrival) {
-    nav_menu_on_arrival = false;
-    if (NavChrome *c = nav_chrome_of(screen)) {
-      nav_open_menu(c->overlay);
-    }
-  }
-  nav_update_stick_gate();
+static void nav_arrived(const lv_obj_t *screen) {
   // The PIN is asked again on every visit rather than latching once per boot.
   if (screen == ui_BenchGateScreen) {
     bench_pin.reset();
@@ -2451,7 +1877,7 @@ static void settings_screen_ensure() {
   status_band.bind(ui_DriveBand7);
   rtps_label.bind(ui_TopBar8);
   bind_topbar_labels(ui_TopBar8);
-  nav_attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
+  nav_view.attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
   refusal_view.bind_to_cause(ui_ErrorBanner6, setting_warning_observer);
   lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer, ui_ErrorBanner6,
                               nullptr);
@@ -2480,7 +1906,7 @@ static void actions_screen_ensure() {
   status_band.bind(ui_DriveBand8);
   rtps_label.bind(ui_TopBar9);
   bind_topbar_labels(ui_TopBar9);
-  nav_attach_chrome(ui_MenuKey8, ui_MenuOverlay8, ui_DriveBand8);
+  nav_view.attach_chrome(ui_MenuKey8, ui_MenuOverlay8, ui_DriveBand8);
   // Its ErrorBanner stays down: an action that needs the MCB greys out
   // instead (action_ready_observer), which keeps the local ones reachable.
   lv_obj_set_hidden(ui_ErrorBanner7, true);
@@ -2515,7 +1941,7 @@ static void diagnostics_screen_ensure() {
   status_band.bind(ui_DriveBand9);
   rtps_label.bind(ui_TopBar10);
   bind_topbar_labels(ui_TopBar10);
-  nav_attach_chrome(ui_MenuKey9, ui_MenuOverlay9, ui_DriveBand9);
+  nav_view.attach_chrome(ui_MenuKey9, ui_MenuOverlay9, ui_DriveBand9);
   // The red, blinking readings are this screen's warning: the ErrorBanner
   // would cover exactly what someone opened the screen to look at.
   lv_obj_set_hidden(ui_ErrorBanner8, true);
@@ -2560,7 +1986,7 @@ static void seat_control_screen_ensure() {
   status_band.bind(ui_DriveBand13);
   rtps_label.bind(ui_TopBar13);
   bind_topbar_labels(ui_TopBar13);
-  nav_attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
+  nav_view.attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
   // The seat screen's banner: the link or the MCB lost. Losing either takes the
   // screen home anyway (drive_screen_follow_state), with the reason.
   refusal_view.bind_lost_panel(ui_ErrorBanner13);
@@ -2572,8 +1998,8 @@ static void seat_control_screen_ensure() {
   lv_bar_bind_value(ui_SeatControlXBar, &adc_x_subject);
   lv_bar_bind_value(ui_SeatControlYBar, &adc_y_subject);
   lv_bar_bind_value(ui_SeatControlTwistBar, &adc_twist_subject);
-  nav_claim_clicks(ui_SeatControlBack);
-  nav_focus_ring(ui_SeatControlBack);
+  hmi::ui::NavView::claim_clicks(ui_SeatControlBack);
+  hmi::ui::NavView::focus_ring(ui_SeatControlBack);
   mirror_states(ui_SeatControlBack);
   lv_obj_add_event_cb(ui_SeatControlBack, seat_control_back_cb, LV_EVENT_CLICKED, nullptr);
   lv_group_add_obj(seat_control_group, ui_SeatControlBack);
@@ -2604,7 +2030,6 @@ static void seat_control_open(SeatStick target) {
                     &ui_SeatControlScreen_screen_init);
 }
 
-static espp::Logger logger_nav({.tag = "nav", .level = espp::Logger::Verbosity::INFO});
 static espp::Logger logger_flip({.tag = "flip", .level = espp::Logger::Verbosity::INFO});
 
 static hmi::ui::DisplayFlip display_flip({
@@ -3127,7 +2552,7 @@ extern "C" void app_main(void) {
     status_band.bind(c.band);
     rtps_label.bind(c.bar);
     bind_topbar_labels(c.bar);
-    nav_attach_chrome(c.key, c.overlay, c.band_goes_home ? c.band : nullptr);
+    nav_view.attach_chrome(c.key, c.overlay, c.band_goes_home ? c.band : nullptr);
   }
   // The menu stays reachable while locked: Log, Diagnostics, UI Settings and
   // the bench tools are all useful with the chair not driving -- and without an
@@ -3171,7 +2596,7 @@ extern "C" void app_main(void) {
   // joystick_cal as a tap-to-start -- only its label, which reads CANCEL during
   // a run. Its prompts blink on the RTPS indicator's phase, so this comes after
   // rtps_blink_subject is initialised.
-  nav_focusable_button(ui_CalibrateButton);
+  hmi::ui::NavView::focusable_button(ui_CalibrateButton);
   joystick_cal_init_ui({.screen = ui_JoystickScreen,
                         .button_label = ui_CalibrateButtonLabel,
                         .instructions = ui_JoystickHint,
@@ -3252,46 +2677,7 @@ extern "C" void app_main(void) {
           play_click();
         }
       }});
-  joystick_indev = joystick_keypad.get_input_device();
-  // The fallback group, for the screens whose content nothing focuses: Drive,
-  // Update and Boot. It holds nothing, so the stick's LVGL half is idle there
-  // while HoldEngine still reads the same latch for the exit hold.
-  joystick_group = lv_group_create();
-  // The burger menu's rows. Filled per overlay when the menu opens, because
-  // every screen carries its own instance of all seven.
-  menu_group = lv_group_create();
-  lv_indev_set_group(joystick_indev, joystick_group);
-  // A backstop for the stick losing its cursor: if its group ever has nothing
-  // focused while the screen has settled, hand it back to the screen that is
-  // up, as a fresh arrival would. Logged, because it means some path left the
-  // group behind and that path wants fixing too.
-  lv_timer_create(
-      [](lv_timer_t *) {
-        lv_group_t *g = lv_indev_get_group(joystick_indev);
-        static int lost = 0;
-        if (g != nullptr && lv_group_get_focused(g) != nullptr) {
-          lost = 0;
-          return;
-        }
-        // Only screens with the burger key, which always has something to
-        // focus (Boot and Update have none), and only when it stays lost for
-        // two checks in a row: a screen change or a row press in flight
-        // passes through an empty group on its way to SCREEN_LOADED.
-        if (nav_chrome_of(lv_screen_active()) == nullptr || nav_press_timer != nullptr ||
-            ++lost < 2) {
-          return;
-        }
-        lost = 0;
-        logger_nav.warn("the stick had nothing focused on {}; re-entering it",
-                        active_screen_name());
-        nav_arrive(lv_screen_active());
-      },
-      500, nullptr);
-  // hold-to-repeat feel. LVGL's defaults (400 ms then every 100 ms) are tuned
-  // for a keyboard and run the settings list far too fast for a joystick you
-  // steer with; these are the two knobs if it feels wrong on the bench.
-  lv_indev_set_long_press_time(joystick_keypad.get_input_device(), 500);
-  lv_indev_set_long_press_repeat_time(joystick_keypad.get_input_device(), 250);
+  nav_view.init(joystick_keypad.get_input_device());
 
   lock_view.init();
 
@@ -3320,7 +2706,7 @@ extern "C" void app_main(void) {
   // banner would cover the log at exactly the moment someone wants to read it.
   log_view_init();
   // Down at the newest line leaves the log for the burger key.
-  log_view_set_escape(nav_to_key);
+  log_view_set_escape([] { nav_view.to_key(); });
 
   seat_view.init_pages();
   // SeatControlScreen's: only its back button, added each time the screen is built.
@@ -3333,10 +2719,10 @@ extern "C" void app_main(void) {
   internet_ui_init({
       .lvgl_mutex = &lvgl_mutex,
       .connection = &network_subject,
-      .use_group = [](lv_group_t *group) { nav_use_group(group, ui_InternetScreen); },
-      .focus_ring = nav_focus_ring,
+      .use_group = [](lv_group_t *group) { nav_view.use_group(group, ui_InternetScreen); },
+      .focus_ring = hmi::ui::NavView::focus_ring,
       .mirror_states = mirror_states,
-      .claim_clicks = nav_claim_clicks,
+      .claim_clicks = hmi::ui::NavView::claim_clicks,
       .refuse = refusal_feedback,
   });
 
@@ -4060,7 +3446,7 @@ extern "C" void app_main(void) {
           },
       .press_select = [] { select_key.store(true); },
       .set_button = [](bool down) { stick_button_edge(down); },
-      .screen_name = [] { return active_screen_name(); },
+      .screen_name = [] { return hmi::ui::NavView::screen_name(lv_screen_active()); },
   });
 
   // loop forever
