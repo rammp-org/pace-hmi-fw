@@ -6,6 +6,7 @@
 // STK-030..034  the pure stages
 // STK-040..043  the button's edges
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -47,17 +48,17 @@ struct Io {
   std::optional<CalibrationMv> take_new_calibration() { return w.take_new_calibration(); }
   float smooth_twist_mv(float mv) { return w.smooth(mv); }
   void note_raw_mv(float h, float v, float t) { w.note('r', h, v, t); }
-  bool calibrating() { return w.in.calibrating; }
-  bool swap() { return w.in.swap; }
-  bool invert_x() { return w.in.invert_x; }
-  bool invert_y() { return w.in.invert_y; }
-  int sensitivity() { return w.in.sensitivity; }
-  bool ends_mode() { return w.in.takes_over || w.in.push_assist; }
-  bool push_assist() { return w.in.push_assist; }
-  bool start_is_button() { return w.in.start_is_button; }
+  bool calibrating() const { return w.in.calibrating; }
+  bool swap() const { return w.in.swap; }
+  bool invert_x() const { return w.in.invert_x; }
+  bool invert_y() const { return w.in.invert_y; }
+  int sensitivity() const { return w.in.sensitivity; }
+  bool ends_mode() const { return w.in.takes_over || w.in.push_assist; }
+  bool push_assist() const { return w.in.push_assist; }
+  bool start_is_button() const { return w.in.start_is_button; }
   void refuse_push() { w.refused_push = true; }
-  uint32_t key() { return w.key; }
-  uint32_t remote_key() { return w.in.remote_key; }
+  uint32_t key() const { return w.key; }
+  uint32_t remote_key() const { return w.in.remote_key; }
   void set_key(uint32_t key) { w.key = key; }
   void set_flick(uint32_t key) { w.flick = key; }
   void show(const Position &p) {
@@ -65,16 +66,16 @@ struct Io {
               static_cast<int32_t>(p.twist * 100.0f)};
   }
   void centred() { w.wait_centre = false; }
-  bool button_pressed() { return w.button; }
+  bool button_pressed() const { return w.button; }
   void exit_push_assist() { w.note('e'); }
-  bool takes_over() { return w.in.takes_over; }
-  bool drives() { return w.in.drives; }
-  bool wait_centre() { return w.wait_centre; }
+  bool takes_over() const { return w.in.takes_over; }
+  bool drives() const { return w.in.drives; }
+  bool wait_centre() const { return w.wait_centre; }
   bool publish(const Position &p, bool pressed) {
     w.note('p', p.x, p.y, p.twist, pressed ? 1 : 0);
     return w.in.publishes;
   }
-  SeatTarget seat_target() { return static_cast<SeatTarget>(w.in.seat); }
+  SeatTarget seat_target() const { return static_cast<SeatTarget>(w.in.seat); }
   void publish_seat(SeatTarget target, const Position &p, bool pressed) {
     w.note(target == SeatTarget::SEAT ? 's' : 'w', p.x, p.y, p.twist, pressed ? 1 : 0);
   }
@@ -184,20 +185,21 @@ struct Hand {
   std::array<float, 3> mv{1507.0f, 1510.0f, 1477.0f};
   std::array<float, 3> goal = mv;
   RawReadsMv next(std::mt19937 &rng) {
-    constexpr std::array<float, 3> REST{1507.0f, 1510.0f, 1477.0f};
-    if (rng() % 12 == 0) {
+    constexpr std::array<float, 3> LET_GO{1507.0f, 1510.0f, 1477.0f};
+    const auto below = [&rng](unsigned n) { return static_cast<unsigned>(rng() % n); };
+    if (below(12) == 0) {
       for (size_t i = 0; i < goal.size(); ++i) {
-        goal[i] = rng() % 2 == 0 ? REST[i] : static_cast<float>(rng() % 3300);
+        goal[i] = below(2) == 0 ? LET_GO[i] : static_cast<float>(below(3300));
       }
     }
     std::array<std::optional<float>, 3> read;
     for (size_t i = 0; i < mv.size(); ++i) {
       mv[i] += (goal[i] - mv[i]) * 0.5f;
-      read[i] = mv[i] + static_cast<float>(rng() % 9) - 4.0f;
-      if (rng() % 300 == 0) {
+      read[i] = mv[i] + static_cast<float>(below(9)) - 4.0f;
+      if (below(300) == 0) {
         read[i].reset();
-      } else if (rng() % 500 == 0) {
-        read[i] = rng() % 2 == 0 ? -500.0f : 5000.0f;
+      } else if (below(500) == 0) {
+        read[i] = below(2) == 0 ? -500.0f : 5000.0f;
       }
     }
     return {.horizontal_mv = read[0], .vertical_mv = read[1], .twist_mv = read[2]};
@@ -222,11 +224,10 @@ struct Bench {
   }
   /// The drive command of the last cycle; empty if there was none.
   [[nodiscard]] std::optional<Position> sent(char kind = 'p') const {
-    for (const Event &e : w.events) {
-      if (e.kind == kind) {
-        return Position{std::bit_cast<float>(e.bits[0]), std::bit_cast<float>(e.bits[1]),
-                        std::bit_cast<float>(e.bits[2])};
-      }
+    const auto e = std::ranges::find(w.events, kind, &Event::kind);
+    if (e != w.events.end()) {
+      return Position{std::bit_cast<float>(e->bits[0]), std::bit_cast<float>(e->bits[1]),
+                      std::bit_cast<float>(e->bits[2])};
     }
     return std::nullopt;
   }
