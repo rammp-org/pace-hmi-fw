@@ -68,6 +68,7 @@
 #include "hmi_ui/colours.hpp"
 #include "hmi_ui/diagnostics_view.hpp"
 #include "hmi_ui/display_flip.hpp"
+#include "hmi_ui/estop_cause.hpp"
 #include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/hold_gesture.hpp"
 #include "hmi_ui/link_state.hpp"
@@ -75,6 +76,7 @@
 #include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/overdraw.hpp"
+#include "hmi_ui/refusal_view.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
 #include "hmi_ui/seat_view.hpp"
 #include "hmi_ui/settings_view.hpp"
@@ -138,16 +140,9 @@ static char drive_text_prev_buf[rammp::kMcbTextLen];
 static char state_text_buf[rammp::kMcbTextLen];
 static char state_text_prev_buf[rammp::kMcbTextLen];
 
-// Drive-screen readouts the MCB owns: the big speed number, and the body and
-// footer of the error banner. Speed is carried as tenths so the wire stays
-// integer; the label formats it as N.N.
+// The big speed number on the Drive screen, which the MCB owns. Carried as tenths so the
+// wire stays integer; the label formats it as N.N.
 static lv_subject_t speed_tenths_subject;
-static lv_subject_t error_text_subject;
-static lv_subject_t error_footer_subject;
-static char error_text_buf[rammp::kErrorTextLen];
-static char error_text_prev_buf[rammp::kErrorTextLen];
-static char error_footer_buf[rammp::kErrorFooterLen];
-static char error_footer_prev_buf[rammp::kErrorFooterLen];
 
 // Joystick button, mirrored out of the LVGL world so the ADC task can publish
 // it alongside the stick position without taking the LVGL lock.
@@ -169,20 +164,17 @@ static lv_subject_t rtps_link_subject;
 // 0/1 blink phase for the indicator, flipped by the same poll timer
 static lv_subject_t rtps_blink_subject;
 // The e-stop, as the screens read it (hmi_estop.hpp), set by the same poll timer:
-// kEStopNone unless something stops driving. mcb_ready() and every warning banner
+// NONE unless something stops driving. mcb_ready() and every warning banner
 // read it first, so an engaged stop refuses drive and seat and says why.
-enum : int32_t {
-  kEStopNone = 0,
-  kEStopLocal = 1,  // this HMI's switch; held until the MIB clears it
-  kEStopRemote = 2, // the MIB says the stop is latched
-  kEStopFault = 3,  // the switch input is not armed: no switch, no driving
-  kEStopNoLink = 4, // rammp::kEStopNeedsMib and no EStop from the MIB
-};
-static lv_subject_t estop_subject;
+static lv_subject_t estop_subject; // int: EStopCause (hmi_ui/estop_cause.hpp)
 // 1 while e-stop messages from the MIB's latch are arriving (estop::NodeStatus::latch_fresh):
 // then they, not MibStatus, say whether the stop is latched. Set by the same poll timer.
 static lv_subject_t estop_latch_fresh_subject;
 static char estop_remote_text[rammp::kErrorTextLen]; // the MIB's "source: reason"
+using hmi::ui::EStopCause;
+static EStopCause estop_cause() {
+  return static_cast<EStopCause>(lv_subject_get_int(&estop_subject));
+}
 
 // GPIO48 test button: press count (bound to the ButtonCounter label) and
 // current pressed state (drives the ButtonPanel background via an observer)
@@ -535,15 +527,15 @@ static void push_assist_poll(); // push assist requests, with the burger key
 static void estop_poll() {
   static espp::Logger estop_logger({.tag = "estop", .level = espp::Logger::Verbosity::INFO});
   const estop::NodeStatus s = hmi_estop.status();
-  int32_t cause = kEStopNone;
+  EStopCause cause = EStopCause::NONE;
   if (s.engaged) {
-    cause = kEStopLocal;
+    cause = EStopCause::LOCAL;
   } else if (s.latch_engaged) {
-    cause = kEStopRemote;
+    cause = EStopCause::REMOTE;
   } else if (!s.armed) {
-    cause = kEStopFault;
+    cause = EStopCause::FAULT;
   } else if (rammp::kEStopNeedsMib && !s.latch_fresh) {
-    cause = kEStopNoLink;
+    cause = EStopCause::NO_LINK;
   }
 
   static std::optional<estop::NodeStatus> last;
@@ -571,8 +563,8 @@ static void estop_poll() {
     last = s;
   }
 
-  bool changed = cause != lv_subject_get_int(&estop_subject);
-  if (cause == kEStopRemote) {
+  bool changed = static_cast<int32_t>(cause) != lv_subject_get_int(&estop_subject);
+  if (cause == EStopCause::REMOTE) {
     char text[sizeof(estop_remote_text)];
     lv_snprintf(text, sizeof(text), rammp::kHmiEStopRemoteFmt, s.latch_source, s.latch_reason);
     if (std::strcmp(text, estop_remote_text) != 0) {
@@ -581,7 +573,7 @@ static void estop_poll() {
     }
   }
   if (changed) {
-    lv_subject_set_int(&estop_subject, cause);
+    lv_subject_set_int(&estop_subject, static_cast<int32_t>(cause));
   }
   const int32_t fresh = s.latch_fresh ? 1 : 0;
   if (fresh != lv_subject_get_int(&estop_latch_fresh_subject)) {
@@ -922,7 +914,7 @@ static void lock_open();
 
 // The Locked screen's hold applies only while there is something to ask -- a
 // MIB that is not ready gets the refusal once the push is a hold instead
-// (entry_refusal_poll), rather than a ring that fills for a second and then
+// (RefusalView::poll), rather than a ring that fills for a second and then
 // says no.
 static bool unlock_applies() {
   return lv_subject_get_int(&locked_subject) != 0 && !lock_view.waiting() &&
@@ -980,7 +972,7 @@ static void diagnostics_screen_ensure();
 // driving from the Drive screen, with another node blending in.
 static bool mcb_ready() {
   const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-  return lv_subject_get_int(&estop_subject) == kEStopNone &&
+  return estop_cause() == EStopCause::NONE &&
          static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
              RtpsLinkState::CONNECTED &&
          (state == rammp::MibSystemState::IDLE || state == rammp::MibSystemState::ENABLED ||
@@ -990,7 +982,7 @@ static bool mcb_ready() {
 // The MIB disables manual seat control while it is driving, so the seat screen asks for
 // more than mcb_ready(): IDLE exactly. INITIALIZING and ERROR are barred by both.
 static bool seat_ready() {
-  return lv_subject_get_int(&estop_subject) == kEStopNone &&
+  return estop_cause() == EStopCause::NONE &&
          static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
              RtpsLinkState::CONNECTED &&
          static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject)) ==
@@ -1011,390 +1003,24 @@ static std::optional<rammp::MibSystemState> mib_mode() {
   return std::nullopt;
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// Saying why driving is not permitted
-//
-// One cause, several ErrorBanners. On the Locked screen, and on the screens a
-// menu refusal can happen over: why a request to drive, or to open Seat
-// Functions, was refused - the unlock hold is gated in applies(), so a refused
-// one otherwise does nothing at all. On the DriveScreen and the SeatScreen: why
-// it was cut short, by the link dropping or the MCB faulting. All word the
-// cause from hmi_rtps_spec.hpp.
-//
-// entry_refused_subject records only THAT a request was refused. The banners work
-// out WHY from the link and state subjects whenever any of them changes, so
-// they always name the current cause - cable back in but no DHCP lease yet,
-// say - rather than the one at the moment it first went wrong.
-/////////////////////////////////////////////////////////////////////////////
+// Saying why driving is not permitted (hmi_ui/refusal_view.hpp).
+using hmi::ui::Refused;
 
-static constexpr uint32_t kDriveRefusedShowMs = 3000; // how long one refusal stays up
-static constexpr uint32_t kExitRefusedShowMs = 2000;  // a refused exit gets its own dwell
-// Which push was refused, so the panel can say which.
-enum : int32_t {
-  kRefusedNone = 0,
-  kRefusedDrive = 1, // a push barred before it was sent; the cause is read live
-  kRefusedSeat = 2,
-  // These three are the MIB's own doing, so they stay up for their whole window
-  // rather than clearing the moment mcb_ready() comes back true - the chair being
-  // fine again is exactly what makes them worth reading.
-  kRefusedDriveNotGranted = 3, // asked to drive, never got ENABLED
-  kRefusedDriveStopped = 4,    // was driving, the MIB stopped it
-  kRefusedExit = 5,            // asked to stop, the MIB is still driving
-  kRefusedDriveLost = 6,       // was driving, then the link went; cause read live
-  // Drive picked from the menu while the MCB could not drive. Like kRefusedSeat:
-  // no push holds it up, so it stays its window unless the cause clears.
-  kRefusedDriveMenu = 7,
-  // Asked for push assist (the Skunk Works tile), never got PUSH_ASSIST. The MIB's
-  // own doing, like kRefusedDriveNotGranted.
-  kRefusedPushAssist = 8,
-};
-static lv_subject_t entry_refused_subject; // kRefused*; panel up unless None
-// Created paused and re-armed by each refusal, like haptic_label_timer, so a
-// second push restarts the countdown rather than stacking a timer.
-static lv_timer_t *entry_refused_timer = nullptr;
-
-static_assert(sizeof(rammp::kHmiEthFailedText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiLinkDownText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiWifiFailedText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiWifiDownText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiNoIpText) <= rammp::kErrorTextLen &&
-                  sizeof(rammp::kHmiNoPeerText) <= rammp::kErrorTextLen,
-              "refusal body outgrows the banner it shares with MCB faults");
-static_assert(sizeof(rammp::kHmiEthFailedFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiLinkDownFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiWifiFailedFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiWifiDownFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiNoIpFooter) <= rammp::kErrorFooterLen &&
-                  sizeof(rammp::kHmiNoPeerFooter) <= rammp::kErrorFooterLen,
-              "refusal footer outgrows the banner it shares with MCB faults");
-
-struct RefusalText {
-  const char *body;
-  const char *footer;
-};
-
-static RefusalText link_refusal_text(RtpsLinkState link) {
-  const bool wifi = rtps_comms_net_link() == NetLink::WIFI;
-  switch (link) {
-  case RtpsLinkState::NET_FAILED:
-    return wifi ? RefusalText{rammp::kHmiWifiFailedText, rammp::kHmiWifiFailedFooter}
-                : RefusalText{rammp::kHmiEthFailedText, rammp::kHmiEthFailedFooter};
-  case RtpsLinkState::LINK_DOWN:
-    return wifi ? RefusalText{rammp::kHmiWifiDownText, rammp::kHmiWifiDownFooter}
-                : RefusalText{rammp::kHmiLinkDownText, rammp::kHmiLinkDownFooter};
-  case RtpsLinkState::NO_IP:
-    return {rammp::kHmiNoIpText, rammp::kHmiNoIpFooter};
-  case RtpsLinkState::NO_PEER:
-    return {rammp::kHmiNoPeerText, rammp::kHmiNoPeerFooter};
-  case RtpsLinkState::CONNECTED:
-    break;
-  }
-  return {"", ""}; // only asked when not CONNECTED
-}
-
-// Fills an ErrorBanner with why driving is not permitted right now. The
-// titles are the caller's, because the same cause reads differently as a
-// refused push and as a drive cut short; so is visibility.
-static void fill_drive_blocked_panel(lv_obj_t *panel, const char *link_title,
-                                     const char *mcb_title) {
-  lv_obj_t *title = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERTITLE);
-  lv_obj_t *body = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERMESSAGE);
-  lv_obj_t *footer = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERFOOTER);
-
-  // The e-stop outranks everything, as in mcb_ready(): whatever else is wrong,
-  // that is what stops the chair, and it needs the MIB to clear.
-  if (const int32_t estop = lv_subject_get_int(&estop_subject); estop != kEStopNone) {
-    const char *text = estop == kEStopLocal    ? rammp::kHmiEStopLocalText
-                       : estop == kEStopRemote ? estop_remote_text
-                       : estop == kEStopFault  ? rammp::kHmiEStopFaultText
-                                               : rammp::kHmiEStopLinkText;
-    lv_label_set_text(title,
-                      estop == kEStopNoLink ? rammp::kHmiEStopLinkTitle : rammp::kHmiEStopTitle);
-    lv_label_set_text(body, text);
-    lv_label_set_text(footer, estop == kEStopFault    ? rammp::kHmiEStopFaultFooter
-                              : estop == kEStopNoLink ? rammp::kHmiEStopLinkFooter
-                                                      : rammp::kHmiEStopFooter);
-    return;
-  }
-
-  // The link comes first, as in mcb_ready(): with no live link the state
-  // subject is only the last thing the MCB said, not what it is saying now.
-  const auto link = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject));
-  if (link != RtpsLinkState::CONNECTED) {
-    const RefusalText text = link_refusal_text(link);
-    lv_label_set_text(title, link_title);
-    lv_label_set_text(body, text.body);
-    lv_label_set_text(footer, text.footer);
-  } else {
-    const auto state = static_cast<rammp::MibSystemState>(lv_subject_get_int(&mib_state_subject));
-    const char *error_text = lv_subject_get_string(&error_text_subject);
-    lv_label_set_text(title, mcb_title);
-    if (error_text[0] != '\0') {
-      lv_label_set_text(body, error_text);
-    } else {
-      lv_label_set_text_fmt(body, rammp::kHmiMcbNoTextFmt, static_cast<unsigned>(state),
-                            rammp::to_string(state));
-    }
-    lv_label_set_text(footer, lv_subject_get_string(&error_footer_subject));
-  }
-}
-
-// Fills a panel with a reason that is the MIB's own: its error_message when it sent
-// one, and the given fallback when it did not. Used for the refusals that happen with
-// the link up, where fill_drive_blocked_panel's "what is wrong with the link" half has
-// nothing to say.
-static void fill_mib_reason_panel(lv_obj_t *panel, const char *title, const char *fallback_body,
-                                  const char *fallback_footer) {
-  lv_obj_t *title_label = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERTITLE);
-  lv_obj_t *body = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERMESSAGE);
-  lv_obj_t *footer = ui_comp_get_child(panel, UI_COMP_ERRORBANNER_BANNERBOX_BANNERFOOTER);
-  const char *error_text = lv_subject_get_string(&error_text_subject);
-  const char *error_footer = lv_subject_get_string(&error_footer_subject);
-
-  lv_label_set_text(title_label, title);
-  lv_label_set_text(body, error_text[0] != '\0' ? error_text : fallback_body);
-  lv_label_set_text(footer, error_footer[0] != '\0' ? error_footer : fallback_footer);
-}
-
-// Fills a panel with the MIB mode in force (mib_mode), if any. Returns whether
-// there was one, so the caller shows the panel.
-static bool fill_mib_mode_panel(lv_obj_t *panel) {
-  const auto mode = mib_mode();
-  if (!mode) {
-    return false;
-  }
-  // While the latch's own messages arrive they are the e-stop's word: estop_subject has
-  // already shown it, and cleared it on release. MibStatus is slower (2 Hz), so for up to
-  // 500 ms after a release it still says ESTOP; without this, its banner flashes up just
-  // as the stop clears. With no e-stop messages, MibStatus is all there is, so it shows.
-  if (*mode == rammp::MibSystemState::ESTOP &&
-      lv_subject_get_int(&estop_latch_fresh_subject) != 0) {
-    return false;
-  }
-  switch (*mode) {
-  case rammp::MibSystemState::ESTOP:
-    fill_mib_reason_panel(panel, rammp::kHmiEStopTitle, rammp::kHmiMibEStopText,
-                          rammp::kHmiEStopFooter);
-    break;
-  case rammp::MibSystemState::PUSH_ASSIST:
-    // The footer names what ends it, which is whatever "Start driving" picks.
-    fill_mib_reason_panel(panel, rammp::kHmiPushAssistTitle, rammp::kHmiPushAssistText,
-                          drive_start_stick() ? rammp::kHmiPushAssistStickFooter
-                                              : rammp::kHmiPushAssistButtonFooter);
-    break;
-  default:
-    fill_mib_reason_panel(panel, rammp::kHmiAutonomousTitle, rammp::kHmiAutonomousText,
-                          rammp::kHmiAutonomousFooter);
-    break;
-  }
-  return true;
-}
-
-// Binds `cb` on `panel` to every subject the cause depends on, so the subject
-// argument each observer gets is ignored: whichever fired, the answer depends
-// on all of them.
-static void bind_to_drive_blocked_cause(lv_obj_t *panel, lv_observer_cb_t cb) {
-  keep_overlay_fill(panel);
-  for (lv_subject_t *subject : {&estop_subject, &estop_latch_fresh_subject, &rtps_link_subject,
-                                &mib_state_subject, &error_text_subject, &error_footer_subject}) {
-    lv_subject_add_observer_obj(subject, cb, panel, nullptr);
-  }
-}
-
-// Shows or hides a banner, sounding the refusal when one comes up on the
-// screen in front: a warning or an error arriving is heard as well as read.
-// Only on the rise, because every cause subject re-runs the observers.
-static void banner_show(lv_obj_t *panel, bool up) {
-  const bool was_up = !lv_obj_is_hidden(panel);
-  lv_obj_set_hidden(panel, !up);
-  if (up && !was_up && lv_obj_get_screen(panel) == lv_screen_active()) {
-    play_refusal(true);
-  }
-}
-
-// Locked, and the screens a menu refusal lands on. Says which request was
-// refused, and hides itself the moment
-// the MCB is ready again, so it never claims a fault that has already cleared.
-static void entry_refused_panel_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  // Every show and hide goes through here. On the Locked screen the banner
-  // takes the top of the body, which is where the padlock is, and half a
-  // padlock under a fault reads as a drawing glitch -- so the padlock and its
-  // ring step aside while the banner is up.
-  auto shown = [panel](bool up) {
-    banner_show(panel, up);
-    if (panel == ui_ErrorBanner2) {
-      for (lv_obj_t *art : {ui_LockRing, ui_Shackle, ui_LockBody, ui_LockKeyhole}) {
-        lv_obj_set_hidden(art, up);
-      }
-      // Nothing drives from the push assist screen, so it does not say how to.
-      lv_obj_set_hidden(ui_DriveHint, up && mib_mode() == rammp::MibSystemState::PUSH_ASSIST);
-    }
-  };
-  // An engaged e-stop is up for as long as it holds, asked or not: it is the one
-  // warning that must never wait for a push to be seen.
-  if (lv_subject_get_int(&estop_subject) != kEStopNone) {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkRefusedTitle, rammp::kHmiMcbRefusedTitle);
-    shown(true);
-    return;
-  }
-  // The MIB's own modes, the same way: up while the MIB reports them, and they
-  // say why any refusal behind them happened.
-  if (fill_mib_mode_panel(panel)) {
-    shown(true);
-    return;
-  }
-  const int32_t refused = lv_subject_get_int(&entry_refused_subject);
-  if (refused == kRefusedNone || refused == kRefusedExit) {
-    // kRefusedExit belongs to the DriveScreen's own panel, not this one.
-    shown(false);
-    return;
-  }
-  // The MIB's own refusals: shown for their window whatever the state says now,
-  // because "driving stopped" is worth reading precisely when all is well again.
-  if (refused == kRefusedDriveNotGranted || refused == kRefusedDriveStopped) {
-    const bool stopped = refused == kRefusedDriveStopped;
-    // "Again" means whichever hold "Start driving" picks.
-    const char *const stopped_footer =
-        drive_start_stick() ? rammp::kHmiDriveStoppedPushFooter : rammp::kHmiDriveStoppedFooter;
-    fill_mib_reason_panel(panel,
-                          stopped ? rammp::kHmiDriveStoppedTitle : rammp::kHmiDriveNotGrantedTitle,
-                          stopped ? rammp::kHmiDriveStoppedText : rammp::kHmiDriveNotGrantedText,
-                          stopped ? stopped_footer : rammp::kHmiDriveNotGrantedFooter);
-    shown(true);
-    return;
-  }
-  if (refused == kRefusedPushAssist) {
-    fill_mib_reason_panel(panel, rammp::kHmiPushAssistRefusedTitle,
-                          rammp::kHmiPushAssistRefusedText, rammp::kHmiDriveNotGrantedFooter);
-    shown(true);
-    return;
-  }
-  if (mcb_ready()) {
-    shown(false);
-    return;
-  }
-  if (refused == kRefusedSeat) {
-    fill_drive_blocked_panel(panel, rammp::kHmiSeatLinkRefusedTitle,
-                             rammp::kHmiSeatMcbRefusedTitle);
-  } else if (refused == kRefusedDriveLost) {
-    fill_drive_blocked_panel(panel, rammp::kHmiDriveLostLinkTitle, rammp::kHmiDriveLostMcbTitle);
-  } else {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkRefusedTitle, rammp::kHmiMcbRefusedTitle);
-  }
-  shown(true);
-}
-
-static void bind_entry_refused_panel(lv_obj_t *panel) {
-  keep_overlay_fill(panel);
-  if (panel == nullptr) {
-    return;
-  }
-  lv_subject_add_observer_obj(&entry_refused_subject, entry_refused_panel_observer, panel, nullptr);
-  bind_to_drive_blocked_cause(panel, entry_refused_panel_observer);
-}
-
-// DriveScreen and SeatScreen. No push to wait for here: entry already required a live
-// link and an OK state, so anything else means it was lost mid-drive. The banner stays up for as
-// long as that lasts rather than timing out, and clears by itself when the link and state recover.
-// A state neither board knows counts as not OK (mcb_ready compares against OK), so it raises the
-// banner rather than silently hiding it.
-static void drive_screen_warning_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  // The e-stop before a refused exit: it is the reason the chair is stopping.
-  if (lv_subject_get_int(&estop_subject) != kEStopNone) {
-    fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-    banner_show(panel, true);
-    return;
-  }
-  // A MIB mode is not a fault: say which, for the moment before Locked takes over.
-  if (fill_mib_mode_panel(panel)) {
-    banner_show(panel, true);
-    return;
-  }
-  // A refused exit: the MIB is still driving, so the screen stays and says why.
-  if (lv_subject_get_int(&entry_refused_subject) == kRefusedExit &&
-      lv_screen_active() == ui_DriveScreen) {
-    fill_mib_reason_panel(panel, rammp::kHmiExitRefusedTitle, rammp::kHmiExitRefusedText,
-                          rammp::kHmiExitRefusedFooter);
-    banner_show(panel, true);
-    return;
-  }
-  if (mcb_ready()) {
-    banner_show(panel, false);
-    return;
-  }
-  fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-  banner_show(panel, true);
-}
-
-static void bind_mcb_lost_panel(lv_obj_t *panel) {
-  keep_overlay_fill(panel);
-  if (panel == nullptr) {
-    return;
-  }
-  // Also on the refusal subject: a refused exit is raised with the link and state
-  // unchanged, so nothing else would bring this panel back.
-  lv_subject_add_observer_obj(&entry_refused_subject, drive_screen_warning_observer, panel,
-                              nullptr);
-  bind_to_drive_blocked_cause(panel, drive_screen_warning_observer);
-}
-
-static void entry_refused_clear() {
-  lv_timer_pause(entry_refused_timer);
-  lv_subject_set_int(&entry_refused_subject, 0);
-}
-
-static void entry_refused_timer_cb(lv_timer_t *) { entry_refused_clear(); }
-
-// Defined below, with the drive gestures that raise most of these.
-static void entry_refused_show(int32_t which, uint32_t show_ms);
-
-// Runs from hold_poll_cb, on the same input and cadence as the gesture it
-// shadows.
-static void entry_refusal_poll() {
-  // Holding the stick forward (or the button, per "Start driving") on the Locked
-  // screen is the unlock gesture, so a hold there with the MCB not ready is a
-  // refused attempt to drive. A hold, not a press: under hmi::ui::HOLD_GRACE_MS the button
-  // is a tap, which only selects, and the stick a flick, which only moves focus.
-  // Once per press, timed here rather than read off the armed flags, which the
-  // gestures own and which cannot tell a fresh press from a held one.
-  static int64_t pressed_at_us = 0;
-  static bool refused_this_press = false;
-  const int64_t now = esp_timer_get_time();
-  if (!drive_start_held()) {
-    pressed_at_us = 0;
-    refused_this_press = false;
-  } else if (pressed_at_us == 0) {
-    pressed_at_us = now;
-  }
-  const bool pushed = pressed_at_us != 0 && !refused_this_press &&
-                      now - pressed_at_us >= static_cast<int64_t>(hmi::ui::HOLD_GRACE_MS) * 1000;
-
-  const bool attempt = lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr &&
-                       lv_subject_get_int(&locked_subject) != 0;
-  const int32_t page = attempt ? kRefusedDrive : kRefusedNone;
-  const int32_t refused = lv_subject_get_int(&entry_refused_subject);
-  if (pushed && page != kRefusedNone && !mcb_ready()) {
-    // Through the helper, so this always gets its own dwell back after a refusal
-    // that asked for a shorter one.
-    refused_this_press = true;
-    entry_refused_show(page, kDriveRefusedShowMs);
-    // Distinct from the STRONG_CLICK a completed hold gives, so a refusal can
-    // be felt as well as read.
-    refusal_feedback();
-  } else if ((refused == kRefusedDrive && (refused != page || mcb_ready())) ||
-             ((refused == kRefusedSeat || refused == kRefusedDriveLost ||
-               refused == kRefusedDriveMenu) &&
-              mcb_ready())) {
-    // A refused drive is tied to the push on the Locked screen, so it goes
-    // with it. A refused seat comes from the menu -- no push to hold it up --
-    // so it stays its window (entry_refused_timer) unless the cause clears.
-    // Clear rather than merely hide, so a cause that clears and then recurs
-    // inside the window does not bring the panel back without a new push.
-    entry_refused_clear();
-  }
-}
+static constinit hmi::ui::RefusalView refusal_view({
+    .shared = &shared_subjects,
+    .estop = &estop_subject,
+    .estop_fresh = &estop_latch_fresh_subject,
+    .estop_remote_text = estop_remote_text,
+    .wifi = [] { return rtps_comms_net_link() == NetLink::WIFI; },
+    .mcb_ready = mcb_ready,
+    .mib_mode = mib_mode,
+    .start_is_stick = drive_start_stick,
+    .start_held = drive_start_held,
+    .menu_open = [] { return nav_menu_open != nullptr; },
+    .play_warning = [] { play_refusal(true); },
+    .refuse = refusal_feedback,
+    .now_us = esp_timer_get_time,
+});
 
 // The MIB decides whether the chair drives: the joystick asks with a DriveCommand and
 // shows the DriveScreen only once MibStatus says ENABLED. Two windows, because saying
@@ -1433,16 +1059,6 @@ static void drive_publish() {
 static void drive_ask(rammp::DriveRequest request) {
   drive_request.store(request);
   drive_publish();
-}
-
-// Both refusals read the same: see entry_refusal_poll. The dwell is the caller's,
-// because a refused exit is asked to stay up for less time than a refused entry, and
-// the timer is shared - so the period has to be set on every raise, not once.
-static void entry_refused_show(int32_t which, uint32_t show_ms) {
-  lv_subject_set_int(&entry_refused_subject, which);
-  lv_timer_set_period(entry_refused_timer, show_ms);
-  lv_timer_reset(entry_refused_timer);
-  lv_timer_resume(entry_refused_timer);
 }
 
 // Push assist rides DriveCommand as push_assist on a DISABLE (rammp-rtps#18: a DISABLE
@@ -1501,7 +1117,7 @@ static void push_assist_exit_then_open_menu() {
 // disagree with the chair, which is the one thing it must never do.
 //
 // Closing wants a live link as well as a state: with the link down the last state is
-// not news, so the screen stays up and drive_screen_warning_observer says the link is
+// not news, so the screen stays up and RefusalView::lost_observer says the link is
 // gone. Tipping someone off the driving screen on a blip is worse than the banner.
 static void drive_screen_follow_state() {
   const bool connected = static_cast<RtpsLinkState>(lv_subject_get_int(&rtps_link_subject)) ==
@@ -1546,10 +1162,10 @@ static void drive_screen_follow_state() {
     set_locked(true);
     if (!asked && !mib_mode()) {
       // The link going is not the MIB deciding anything: say which it was.
-      // kRefusedDriveLost reads the cause live ("RTPS LINK") and clears when
-      // the MCB is back; kRefusedDriveStopped is the MIB's own decision. A MIB
+      // Refused::DRIVE_LOST reads the cause live ("RTPS LINK") and clears when
+      // the MCB is back; Refused::DRIVE_STOPPED is the MIB's own decision. A MIB
       // mode needs neither: its own banner says why.
-      entry_refused_show(connected ? kRefusedDriveStopped : kRefusedDriveLost, kDriveRefusedShowMs);
+      refusal_view.raise(connected ? Refused::DRIVE_STOPPED : Refused::DRIVE_LOST);
     }
     return;
   }
@@ -1560,7 +1176,7 @@ static void drive_screen_follow_state() {
        (ui_SeatControlScreen != nullptr && screen == ui_SeatControlScreen)) &&
       !mcb_ready()) {
     nav_home();
-    entry_refused_show(kRefusedSeat, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::SEAT);
     return;
   }
   // Asked, and the answer window has passed without ENABLED: the refusal is on
@@ -1582,13 +1198,13 @@ static void drive_wait_poll() {
     // request stays latched, so a stop granted later is still their doing.
     drive_exit_until_us = 0;
     drive_exit_then_menu = false; // refused: no menu, even if it stops later
-    entry_refused_show(kRefusedExit, kExitRefusedShowMs);
+    refusal_view.raise(Refused::EXIT, hmi::ui::RefusalView::EXIT_SHOW_MS);
   }
   if (drive_wait_warn_us != 0 && now >= drive_wait_warn_us) {
     // A MibStatus has been and gone and the chair still is not driving. That is as
     // much as can be known this early, and it is enough to say so.
     drive_wait_warn_us = 0;
-    entry_refused_show(kRefusedDriveNotGranted, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::DRIVE_NOT_GRANTED);
   }
   if (drive_wait_until_us == 0 || now < drive_wait_until_us) {
     return; // not waiting on a request, or still inside its window
@@ -1606,7 +1222,7 @@ static void drive_wait_poll() {
 // it is driving, and the deadline is only how long to wait before giving up.
 static void drive_request_enter() {
   if (!mcb_ready()) {
-    entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::DRIVE);
     return;
   }
   const int64_t now = esp_timer_get_time();
@@ -1625,7 +1241,7 @@ static void activate_drive() {
   }
   if (!mcb_ready()) {
     lock_view.rest();
-    entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::DRIVE);
     refusal_feedback();
     return;
   }
@@ -1730,7 +1346,7 @@ static constinit hmi::ui::HoldEngine hold_engine({
           play_click();
         },
     .overlay_up = selftest_ui_visible,
-    .before_poll = entry_refusal_poll,
+    .before_poll = [] { refusal_view.poll(); },
 });
 
 static void hold_poll_cb(lv_timer_t *) { hold_engine.poll_all(kHoldGestures); }
@@ -1909,11 +1525,11 @@ static void setting_page_open(int32_t page) { settings_view.open_page(page); }
 static void setting_warning_observer(lv_observer_t *observer, lv_subject_t *) {
   lv_obj_t *panel = lv_observer_get_target_obj(observer);
   if (lv_subject_get_int(settings_view.page()) != kActuatorsPage || seat_ready()) {
-    banner_show(panel, false);
+    refusal_view.show(panel, false);
     return;
   }
-  fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
-  banner_show(panel, true);
+  refusal_view.fill_lost(panel);
+  refusal_view.show(panel, true);
 }
 
 // The latest Motors sample, handed from the RTPS task to the LVGL task. Its own lock,
@@ -1980,9 +1596,9 @@ static void action_idle_observer(lv_observer_t *observer, lv_subject_t *) {
 // What a tile needs to be live, in the order of actions_spec.h's last column.
 static void (*const kActionNeeds[])(lv_obj_t *) = {
     nullptr,
-    [](lv_obj_t *tile) { bind_to_drive_blocked_cause(tile, action_ready_observer); }, // mcb_ready()
+    [](lv_obj_t *tile) { refusal_view.bind_to_cause(tile, action_ready_observer); }, // mcb_ready()
     // the MIB idle (seat_ready() reads exactly that)
-    [](lv_obj_t *tile) { bind_to_drive_blocked_cause(tile, action_idle_observer); },
+    [](lv_obj_t *tile) { refusal_view.bind_to_cause(tile, action_idle_observer); },
 };
 
 // In actions_spec.h order.
@@ -2440,14 +2056,14 @@ static void nav_row_cb(lv_event_t *e) {
     // Refused where it was picked: the menu stays up, the row stays greyed,
     // and the reason is waiting on the banner underneath once it closes.
     refusal_feedback();
-    entry_refused_show(kRefusedSeat, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::SEAT);
     return;
   }
   // Drive the same way, while there is a drive to ask for: driving already,
   // the row only goes back to the Drive screen.
   if (dest == NAV_DRIVE && lv_subject_get_int(&locked_subject) != 0 && !mcb_ready()) {
     refusal_feedback();
-    entry_refused_show(kRefusedDriveMenu, kDriveRefusedShowMs);
+    refusal_view.raise(Refused::DRIVE_MENU);
     return;
   }
   lv_obj_add_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
@@ -2497,7 +2113,7 @@ static void push_assist_poll() {
       push_assist_wait_until_us = 0; // granted: the mode's own banner is up
     } else if (now >= push_assist_wait_until_us) {
       push_assist_wait_until_us = 0;
-      entry_refused_show(kRefusedPushAssist, kDriveRefusedShowMs);
+      refusal_view.raise(Refused::PUSH_ASSIST);
     }
   }
   const int64_t since = push_assist_exit_since_us.load();
@@ -2836,7 +2452,7 @@ static void settings_screen_ensure() {
   rtps_label.bind(ui_TopBar8);
   bind_topbar_labels(ui_TopBar8);
   nav_attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
-  bind_to_drive_blocked_cause(ui_ErrorBanner6, setting_warning_observer);
+  refusal_view.bind_to_cause(ui_ErrorBanner6, setting_warning_observer);
   lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer, ui_ErrorBanner6,
                               nullptr);
   lv_obj_add_event_cb(ui_SettingsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
@@ -2947,7 +2563,7 @@ static void seat_control_screen_ensure() {
   nav_attach_chrome(ui_MenuKey13, ui_MenuOverlay13, ui_DriveBand13);
   // The seat screen's banner: the link or the MCB lost. Losing either takes the
   // screen home anyway (drive_screen_follow_state), with the reason.
-  bind_mcb_lost_panel(ui_ErrorBanner13);
+  refusal_view.bind_lost_panel(ui_ErrorBanner13);
   // The same calibrated stick the JoystickScreen draws, -100..+100.
   for (lv_obj_t *bar : {ui_SeatControlXBar, ui_SeatControlYBar, ui_SeatControlTwistBar}) {
     lv_bar_set_range(bar, -100, 100);
@@ -3469,7 +3085,7 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&rtps_link_subject, static_cast<int32_t>(RtpsLinkState::LINK_DOWN));
   lv_subject_init_int(&rtps_blink_subject, 1);
   // Engaged until the first poll says otherwise: not knowing is not "clear".
-  lv_subject_init_int(&estop_subject, kEStopFault);
+  lv_subject_init_int(&estop_subject, static_cast<int32_t>(EStopCause::FAULT));
   lv_subject_init_int(&estop_latch_fresh_subject, 0);
   // empty = no override, so the labels start on the enum names
   lv_subject_init_string(&drive_text_subject, drive_text_buf, drive_text_prev_buf,
@@ -3477,10 +3093,7 @@ extern "C" void app_main(void) {
   lv_subject_init_string(&state_text_subject, state_text_buf, state_text_prev_buf,
                          sizeof(state_text_buf), "");
   lv_subject_init_int(&speed_tenths_subject, 0);
-  lv_subject_init_string(&error_text_subject, error_text_buf, error_text_prev_buf,
-                         sizeof(error_text_buf), "");
-  lv_subject_init_string(&error_footer_subject, error_footer_buf, error_footer_prev_buf,
-                         sizeof(error_footer_buf), "");
+  refusal_view.init_texts();
   // Every screen ui_init built, in the screen order of the header list above.
   // The three built on demand bind their own chrome in *_screen_ensure(), and
   // BenchMotorsScreen is destroyed a few lines after ui_init, so neither is
@@ -3531,25 +3144,23 @@ extern "C" void app_main(void) {
   // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
   // taking any observer already on it with it, and bind_mcb_lost_panel below watches
   // this one so the drive screen can show a refused exit.
-  lv_subject_init_int(&entry_refused_subject, 0);
-  entry_refused_timer = lv_timer_create(entry_refused_timer_cb, kDriveRefusedShowMs, nullptr);
-  lv_timer_pause(entry_refused_timer);
+  refusal_view.init();
 
-  bind_mcb_lost_panel(ui_ErrorBanner4); // DriveScreen
-  bind_mcb_lost_panel(ui_ErrorBanner1); // SeatScreen
+  refusal_view.bind_lost_panel(ui_ErrorBanner4); // DriveScreen
+  refusal_view.bind_lost_panel(ui_ErrorBanner1); // SeatScreen
   // Initialised before the bind: the panel's observer reads it on its first
   // run. LockedScreen's banner, because a refused unlock is what it reports
-  // (entry_refusal_poll).
-  bind_entry_refused_panel(ui_ErrorBanner2); // LockedScreen
+  // (RefusalView::poll).
+  refusal_view.bind_refused_panel(ui_ErrorBanner2); // LockedScreen
   // A refusal from the menu (Seat Functions, no MCB) can happen on any screen,
   // so the screens whose banner has no other job say it too. Diagnostics and
   // Skunk Works keep theirs down on purpose; Drive, Seat and Settings have
   // their own causes to show.
-  bind_entry_refused_panel(ui_ErrorBanner5);  // LogScreen
-  bind_entry_refused_panel(ui_ErrorBanner10); // JoystickScreen
-  bind_entry_refused_panel(ui_ErrorBanner11); // BenchGateScreen
-  bind_entry_refused_panel(ui_ErrorBanner9);  // UpdateScreen
-  bind_entry_refused_panel(ui_ErrorBanner12); // InternetScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner5);  // LogScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner10); // JoystickScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner11); // BenchGateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner9);  // UpdateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner12); // InternetScreen
   // Diagnostics readings, and whether they are live: before the poll timer
   // that keeps the latter current, and before any RTPS sample can land.
   diagnostics_view.init_subjects();
@@ -4406,9 +4017,8 @@ extern "C" void app_main(void) {
     // The message's default, "No error", is the MIB not saying why: the banners take
     // an empty error_message as that and fall back to their own wording.
     static const std::string kNoError = rammp::MibStatus{}.error_message;
-    lv_subject_copy_string(&error_text_subject,
-                           status.error_message == kNoError ? "" : status.error_message.c_str());
-    lv_subject_copy_string(&error_footer_subject, status.error_footer.c_str());
+    refusal_view.set_error(status.error_message == kNoError ? "" : status.error_message.c_str(),
+                           status.error_footer.c_str());
     seat_apply_state(status.current_seat_state);
   });
   rtps_comms_on_diagnostics([](const rammp::Diagnostics &diag) {

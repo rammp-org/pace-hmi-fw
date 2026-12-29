@@ -11,6 +11,7 @@ idf_component_register(SRCS "src/actions_view.cpp"
                             "src/lock_view.cpp"
                             "src/motor_rows.cpp"
                             "src/overdraw.cpp"
+                            "src/refusal_view.cpp"
                             "src/rtps_label_view.cpp"
                             "src/seat_view.cpp"
                             "src/settings_view.cpp"
@@ -18,7 +19,7 @@ idf_component_register(SRCS "src/actions_view.cpp"
                             "src/topbar_view.cpp"
                             "src/widget_tree.cpp"
                        INCLUDE_DIRS "include"
-                       REQUIRES esp_driver_ppa hmi_format hmi_models logger lvgl rammp_rtps_messages settings
+                       REQUIRES esp_driver_ppa hmi_format hmi_models hmi_rtps_spec logger lvgl rammp_rtps_messages settings
                        PRIV_REQUIRES esp_mm esp_timer ui)
 
 fw_component_options(${COMPONENT_LIB})
