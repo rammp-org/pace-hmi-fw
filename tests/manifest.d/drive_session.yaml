@@ -1,0 +1,17 @@
+# L1 host app for components/drive_session (cases DRV-xxx in components/drive_session/test): the
+# release's drive logic, copied verbatim, beside the component with the same user, MIB and clock.
+# spec-deviation(TS-UNIT-01): host-native g++, not the IDF linux target (owner, 2026-10-06).
+# safety: true -- it asks the MIB to drive and to stop, and opens the stick's gate.
+- id: L1-DRV
+  title: drive session, step for step the release's, and its requirements
+  level: L1
+  path: components/drive_session/test
+  requirements: [REQ-DRV-01, REQ-DRV-02, REQ-DRV-03, REQ-DRV-04, REQ-DRV-05, REQ-DRV-06,
+                 REQ-DRV-07, REQ-DRV-08, REQ-DRV-09, REQ-DRV-10, REQ-DRV-11]
+  resources: [host]
+  timeout_s: 300
+  expected_s: 60
+  repeat: 1
+  pass_threshold: 1
+  safety: true
+  artifact: test

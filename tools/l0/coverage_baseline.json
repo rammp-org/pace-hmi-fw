@@ -1,6 +1,14 @@
 {
   "comment": "L1 coverage floor per file, percent (tools/l0/coverage_gate.py). Raised by `update`, never lowered; branches null = gcov n/a.",
   "files": {
+    "components/drive_session/src/drive_session.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "components/drive_session/src/mib_view.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
     "components/feedback/src/click_sound.cpp": {
       "lines": 100.0,
       "branches": 96.3

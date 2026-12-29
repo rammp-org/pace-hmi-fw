@@ -21,7 +21,7 @@
     "fn_over_60": {
       "components/joystick/src/joystick.cpp": 1,
       "components/service_link/src/service_link.cpp": 1,
-      "main/main.cpp": 2,
+      "main/main.cpp": 1,
       "main/remote_ui.cpp": 1,
       "main/sample_ui_navigation.c": 1,
       "main/selftest.cpp": 2
@@ -39,7 +39,7 @@
       "main/remote_ui.hpp": 1
     },
     "lines": {
-      "main/main.cpp": 1891,
+      "main/main.cpp": 1748,
       "main/selftest.cpp": 1045
     },
     "locks": {
@@ -68,7 +68,7 @@
       "main/health.cpp": 1,
       "main/internet_ui.cpp": 11,
       "main/joystick_cal.cpp": 15,
-      "main/main.cpp": 75,
+      "main/main.cpp": 65,
       "main/remote_ui.cpp": 9,
       "main/sample_ui_drive_mode.c": 2,
       "main/sample_ui_home.c": 2,

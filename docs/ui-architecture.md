@@ -140,7 +140,7 @@ sequenceDiagram
 - A greyed row (Drive or Seat Functions while the MCB cannot act) refuses on the spot: the
   menu stays open, the refusal sounds, and the reason waits on the banner underneath.
 - While **driving**, the key does not open the menu. It asks the MIB to stop
-  (`drive_exit_ask(true)`), and the menu opens over the Locked screen once driving has
+  (`DriveSession::ask_to_stop(true)`), and the menu opens over the Locked screen once driving has
   actually stopped. If the MIB keeps driving, the Drive screen stays and says EXIT REFUSED.
 
 ## 4. Moving around: touch, stick and button
@@ -225,8 +225,9 @@ flowchart LR
 - **Nothing on screen claims what the chair has not confirmed.** A drive mode button lights
   when `MibStatus.active_profile` says so, not when it is tapped; a seat number moves when
   the next status says the seat moved.
-- **`drive_screen_follow_state`** keeps the screens honest: the Drive screen is up exactly
-  while the MIB says ENABLED. Driving stopping by itself brings back Locked with the reason.
+- **`DriveSession::tick`** (`components/drive_session`) keeps the screens honest: the Drive
+  screen is up exactly while the MIB says ENABLED. Driving stopping by itself brings back Locked
+  with the reason.
 - **Banners**: every warning goes through `banner_show`, which also plays the refusal
   sound when one appears on the screen in front.
 
