@@ -4,7 +4,7 @@ idf_component_register(SRC_DIRS "."
                                      rtps cdr w5500 esp_eth esp_netif esp_event lwip esp_app_format
                                      esp_wifi esp_hosted
                                      rammp_rtps_messages estop_core
-                                     service_link hmi_format hmi_ui settings storage log_capture littlefs esp_partition
+                                     service_link hmi_format hmi_ui settings storage log_capture joystick_cal littlefs esp_partition
                                      espcoredump
                        EMBED_TXTFILES click.wav)
 

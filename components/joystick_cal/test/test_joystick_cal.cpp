@@ -1,4 +1,4 @@
-// L1 characterisation of the joystick calibration as it is at dev_refactor fa3f13a
+// L1 characterisation of the joystick calibration as it is at v6.1.0-alpha
 // (main/joystick_cal.cpp): the file codec, the plausibility check, the boot log line the bench
 // greps for, and the calibration run. Every case goes through main/joystick_cal.hpp only, with
 // LVGL and the storage partition replaced by the fakes in fakes/ (see the Makefile).

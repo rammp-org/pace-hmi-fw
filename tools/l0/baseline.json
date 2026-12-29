@@ -77,7 +77,7 @@
       "main/hmi_rtps_spec.hpp": 5,
       "main/hmi_service_link.cpp": 1,
       "main/internet_ui.cpp": 11,
-      "main/joystick_cal.cpp": 16,
+      "main/joystick_cal.cpp": 15,
       "main/log_view.cpp": 7,
       "main/main.cpp": 171,
       "main/remote_ui.cpp": 9,
