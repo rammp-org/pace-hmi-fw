@@ -4,7 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <string>
 #include <system_error>
 
 #include "esp_littlefs.h"
@@ -64,7 +64,13 @@ void storage_migrate_legacy() {
       continue;
     }
     std::ifstream in(entry.path(), std::ios::binary);
-    const std::string contents{std::istreambuf_iterator<char>(in), {}};
+    // By hand, not with istreambuf_iterator: the iterator may hold no buffer, and the compiler
+    // warns about that path (-Wnull-dereference).
+    std::filebuf &file = *in.rdbuf();
+    std::string contents;
+    for (auto c = file.sbumpc(); c != std::filebuf::traits_type::eof(); c = file.sbumpc()) {
+      contents.push_back(std::filebuf::traits_type::to_char_type(c));
+    }
     const std::string name = entry.path().filename().string();
     if (in.good() || in.eof()) {
       copied += storage_write(name, contents) ? 1 : 0;
