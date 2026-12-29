@@ -32,6 +32,10 @@
     "components/hmi_models/src/pin.cpp": {
       "lines": 100.0,
       "branches": 100.0
+    },
+    "components/settings/src/settings.cpp": {
+      "lines": 97.92,
+      "branches": 67.86
     }
   }
 }

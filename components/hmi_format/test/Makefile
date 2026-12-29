@@ -28,7 +28,7 @@ TEST_SRCS       := $(HERE)/test_hmi_format.cpp \
                    $(HERE)/lvgl_host_shim.cpp \
                    $(HERE)/test_screens.cpp \
                    $(HERE)/legacy_screens.cpp
-INCLUDES        := $(HERE) $(COMP)/include $(REPO)/main # settings_spec.h only
+INCLUDES        := $(HERE) $(COMP)/include $(REPO)/components/settings/include # settings_spec.h only
 SYS_INCLUDES    := $(REPO)/managed_components/espp__format/include \
                    $(REPO)/managed_components/espp__format/detail/fmt/include
 COVER_SRCS      := $(SRCS_UNDER_TEST)
