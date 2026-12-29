@@ -1,5 +1,7 @@
 # hmi_format: pure text formatting for the screens (no LVGL, host-tested in test/).
-idf_component_register(SRCS "src/diag.cpp"
+idf_component_register(SRCS "src/battery.cpp"
+                            "src/diag.cpp"
+                            "src/motor.cpp"
                             "src/net.cpp"
                             "src/speed.cpp"
                             "src/stepper.cpp"
