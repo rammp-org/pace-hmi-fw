@@ -60,11 +60,13 @@
 #include "hmi_format/stepper.hpp"
 #include "hmi_format/topbar.hpp"
 #include "hmi_service_link.hpp"
+#include "hmi_ui/actions_view.hpp"
 #include "hmi_ui/battery_view.hpp"
 #include "hmi_ui/bench_pin_view.hpp"
 #include "hmi_ui/brightness_view.hpp"
 #include "hmi_ui/button_grid.hpp"
 #include "hmi_ui/colours.hpp"
+#include "hmi_ui/diagnostics_view.hpp"
 #include "hmi_ui/display_flip.hpp"
 #include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/link_state.hpp"
@@ -1095,9 +1097,7 @@ static constexpr int32_t kActuatorsPage = hmi::ui::SettingsView::ACTUATORS_PAGE;
 static void setting_page_open(int32_t page);
 static void settings_screen_ensure();
 static void actions_screen_ensure();
-static void actions_open();
 static void diagnostics_screen_ensure();
-static void diagnostics_open();
 
 // Is the MCB currently telling us the chair is fit to drive, or to move the
 // seat? Requires a live
@@ -2093,22 +2093,8 @@ static std::optional<rammp::Motors> motors_take() { // UI task
   return std::move(motors_rx);
 }
 
-/////////////////////////////////////////////////////////////////////////////
-// SkunkWorksScreen: a grid of one-press actions
+// SkunkWorksScreen (hmi_ui/actions_view.hpp).
 //
-// The menu's Skunk Works row. One tile per entry in actions_spec.h: the spec
-// gives each its title, subtitle and whether it needs the MCB; kActionRun below
-// says what it does. The stick walks the tiles as a grid; the stick button (or
-// a tap) runs the focused one.
-//
-// A button that needs the MCB greys out while mcb_ready() is false, so it says
-// nothing would happen before anyone presses it - and the local actions stay
-// reachable, which a full-screen banner would not allow.
-//
-// Like the SettingsScreen, the screen and its tiles exist only
-// while it is up - see "Screens built on demand".
-/////////////////////////////////////////////////////////////////////////////
-
 // What each action does. LVGL task (a click).
 static void action_haptic_test() {
   haptic_play(espp::Drv2605::Waveform::ALERT_1000MS, hmi::feedback::kHapticBuzzSlots);
@@ -2133,6 +2119,26 @@ static void action_restart_hmi() {
   esp_restart();
 }
 
+// Greys an MCB action while the MCB could not act on it. Bound to every
+// subject mcb_ready() reads, so it follows the link and the state both.
+static void action_ready_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_set_state(lv_observer_get_target_obj(observer), hmi::ui::ActionsView::UNAVAILABLE,
+                   !mcb_ready());
+}
+// The same for a tile that needs the MIB idle.
+static void action_idle_observer(lv_observer_t *observer, lv_subject_t *) {
+  lv_obj_set_state(lv_observer_get_target_obj(observer), hmi::ui::ActionsView::UNAVAILABLE,
+                   !seat_ready());
+}
+
+// What a tile needs to be live, in the order of actions_spec.h's last column.
+static void (*const kActionNeeds[])(lv_obj_t *) = {
+    nullptr,
+    [](lv_obj_t *tile) { bind_to_drive_blocked_cause(tile, action_ready_observer); }, // mcb_ready()
+    // the MIB idle (seat_ready() reads exactly that)
+    [](lv_obj_t *tile) { bind_to_drive_blocked_cause(tile, action_idle_observer); },
+};
+
 // In actions_spec.h order.
 static void (*const kActionRun[])() = {
     action_haptic_test, // ACTION_HAPTIC_TEST
@@ -2145,378 +2151,35 @@ static void (*const kActionRun[])() = {
 static_assert(std::size(kActionRun) == ACTION_COUNT,
               "every actions_spec.h entry needs its function here");
 
-// What a tile needs to be live (actions_spec.h's last column).
-enum class ActionNeeds : uint8_t {
-  kNothing = 0,
-  kMcb = 1,  // mcb_ready()
-  kIdle = 2, // the MIB idle (seat_ready() reads exactly that)
-};
-
-struct ActionSpec {
-  const char *title;
-  const char *subtitle;
-  ActionNeeds needs;
-};
-
-static constexpr ActionSpec kActionSpecs[] = {
+static const hmi::ui::ActionsView::Tile kActionTiles[] = {
 #define ACTIONS_ROW(name_, title_, subtitle_, needs_)                                              \
-  {title_, subtitle_, static_cast<ActionNeeds>(needs_)},
+  {title_, subtitle_, kActionNeeds[needs_], kActionRun[ACTION_##name_]},
     ACTIONS_TABLE(ACTIONS_ROW)
 #undef ACTIONS_ROW
 };
+static_assert(ACTION_COUNT <= hmi::ui::ActionsView::TILES_MAX);
 
-static lv_obj_t *action_buttons[ACTION_COUNT];
-static int action_button_count; // buttons on screen; 0 while it is not up
-static int action_cursor;       // which button the joystick is on
-static int action_cols = 1;     // tiles per row, measured once they are laid out
-static lv_group_t *actions_group = nullptr;
+static constinit hmi::ui::ActionsView actions_view({
+    .nav = &nav_port,
+    .tiles = kActionTiles,
+    .count = ACTION_COUNT,
+    .screen_ensure = actions_screen_ensure,
+    .refuse = refusal_feedback,
+});
 
-// A tile the MCB could not act on right now. Not LV_STATE_DISABLED: LVGL drops
-// every input event aimed at a disabled object, LV_EVENT_KEY included, so the
-// joystick's cursor landing on a greyed tile could never leave it again. A
-// user state greys it the same way and leaves it walkable; action_click_cb is
-// what refuses to run it.
-static constexpr lv_state_t kActionUnavailable = LV_STATE_USER_2;
-static constexpr lv_style_selector_t kActionUnavailableStyle =
-    static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-    static_cast<lv_style_selector_t>(kActionUnavailable);
-
-// Clamped rather than wrapped, for the reason in grid_key_cb.
-static void action_focus(int index) {
-  if (action_button_count == 0) {
-    return;
-  }
-  action_cursor = std::clamp(index, 0, action_button_count - 1);
-  lv_group_focus_obj(action_buttons[action_cursor]);
-}
-
-// Greys an MCB action while the MCB could not act on it. Bound to every
-// subject mcb_ready() reads, so it follows the link and the state both.
-static void action_ready_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_set_state(lv_observer_get_target_obj(observer), kActionUnavailable, !mcb_ready());
-}
-// The same for a tile that needs the MIB idle.
-static void action_idle_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_set_state(lv_observer_get_target_obj(observer), kActionUnavailable, !seat_ready());
-}
-
-// A tap, or the stick button on the focused one (the keypad indev turns ENTER
-// into LV_EVENT_CLICKED). A greyed tile takes the press and does nothing.
-static void action_click_cb(lv_event_t *e) {
-  lv_obj_t *button = lv_event_get_target_obj(e);
-  if (lv_obj_has_state(button, kActionUnavailable)) {
-    refusal_feedback(); // felt, like a refusal
-    return;
-  }
-  const auto index = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(e)));
-  action_focus(index);
-  kActionRun[index]();
-}
-
-// The tiles are a grid (the flex panel wraps them action_cols to a row), so
-// the stick walks them as one: up and down a row, left and right along it.
-// The keypad indev hands arrow keys to the focused object rather than moving
-// the group itself.
-static void action_key_cb(lv_event_t *e) {
-  // The cursor is the tile that holds focus: coming back up from the burger
-  // key, the group moved focus without telling action_cursor.
-  const lv_obj_t *here = lv_event_get_target_obj(e);
-  for (int i = 0; i < action_button_count; i++) {
-    if (action_buttons[i] == here) {
-      action_cursor = i;
-    }
-  }
-  const int col = action_cursor % action_cols;
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    if (action_cursor >= action_cols) {
-      action_focus(action_cursor - action_cols);
-    }
-    return;
-  case LV_KEY_DOWN:
-    if (action_cursor + action_cols >= action_button_count) {
-      // No tile below. On the last row that means the burger key; on a
-      // short last row seen from above, the last tile.
-      if (action_cursor / action_cols == (action_button_count - 1) / action_cols) {
-        nav_to_key();
-      } else {
-        action_focus(action_button_count - 1);
-      }
-      return;
-    }
-    action_focus(action_cursor + action_cols);
-    return;
-  case LV_KEY_LEFT:
-    if (col > 0) {
-      action_focus(action_cursor - 1);
-    }
-    return;
-  case LV_KEY_RIGHT:
-    if (col + 1 < action_cols && action_cursor + 1 < action_button_count) {
-      action_focus(action_cursor + 1);
-    }
-    return;
-  default:
-    return;
-  }
-}
-
-// Deleting a button takes its observers and events with it and drops it from
-// actions_group; the theme manager forgets it too.
-static void actions_clear() {
-  for (int i = 0; i < action_button_count; i++) {
-    lv_obj_delete(action_buttons[i]);
-  }
-  action_button_count = 0;
-  action_cursor = 0;
-}
-
-// Builds the buttons and shows the screen. LVGL task (a hold gesture).
-static void actions_open() {
-  actions_screen_ensure(); // built on demand: see "Screens built on demand"
-  actions_clear();
-  for (int i = 0; i < ACTION_COUNT; i++) {
-    const ActionSpec &spec = kActionSpecs[i];
-    lv_obj_t *button = ui_SlotTile_create(ui_GenericActionsFlexPanel);
-    action_buttons[action_button_count++] = button;
-    lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTTITLE), spec.title);
-    lv_label_set_text(ui_comp_get_child(button, UI_COMP_SLOTTILE_SLOTBOX_SLOTSUBTITLE),
-                      spec.subtitle);
-    // The same cursor as every other button; greyed fades the whole tile.
-    nav_focus_ring(button);
-    lv_obj_set_style_opa(button, LV_OPA_40, kActionUnavailableStyle);
-    if (spec.needs == ActionNeeds::kMcb) {
-      bind_to_drive_blocked_cause(button, action_ready_observer);
-    } else if (spec.needs == ActionNeeds::kIdle) {
-      bind_to_drive_blocked_cause(button, action_idle_observer);
-    }
-    lv_group_add_obj(actions_group, button);
-    lv_obj_add_event_cb(button, action_key_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(button, action_click_cb, LV_EVENT_CLICKED,
-                        reinterpret_cast<void *>(static_cast<intptr_t>(i)));
-    // Only the button takes part in focus; see clear_click_focusable_recursive.
-    clear_click_focusable_recursive(button);
-  }
-  // Tiles per row: however many share the first tile's row once the flex
-  // panel has wrapped them. Measured rather than assumed, so a SquareLine
-  // change to the tile or the panel width needs nothing here.
-  action_cols = 1;
-  if (action_button_count > 0) {
-    lv_obj_update_layout(ui_GenericActionsFlexPanel);
-    const int32_t first_y = lv_obj_get_y(action_buttons[0]);
-    action_cols = 0;
-    for (int i = 0; i < action_button_count && lv_obj_get_y(action_buttons[i]) == first_y; i++) {
-      action_cols++;
-    }
-  }
-  _ui_screen_change(&ui_SkunkWorksScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SkunkWorksScreen_screen_init);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// DiagnosticsScreen: live readings from the MCB
-//
-// Opened from the DIAGNOSTICS settings row, left by pulling and holding. One
-// row per entry in RAMMP_DIAG_TABLE (messages/joystick_message.hpp): short label, label,
-// and up to three readings, each under its unit. The MCB publishes them all on
-// rammp::kMcbDiagnostics every rammp::kDiagPeriod; they land in
-// diag_value (subjects, set under the LVGL lock by the RTPS handler in
-// app_main) and the rows observe them.
-//
-// DiagnosticsFreqLabel shows how fast they are arriving ("2.0 Hz - Live").
-// Once nothing has arrived for rammp::kDiagTimeout - or nothing ever has -
-// every row's text and the label turn red and blink: readings the MCB stopped
-// sending must not sit there looking current.
-//
-// The red comes through LV_STATE_USER_1. The labels' text colours are themed
-// for DEFAULT and FOCUSED, and a style on a higher state outranks both without
-// touching anything the theme manager re-applies on a theme change.
-//
-// Built on demand like the settings and actions screens (see "Screens built
-// on demand").
-/////////////////////////////////////////////////////////////////////////////
-
-static_assert(rammp::kDiagFields == 3, "the DiagnosticComponent has exactly three readings");
-
-// Each reading's container, units label and value label in the component.
-struct DiagFieldIds {
-  int container;
-  int units;
-  int value;
-};
-static constexpr DiagFieldIds kDiagFieldIds[rammp::kDiagFields] = {
-    {UI_COMP_DIAGROW_CELL1, UI_COMP_DIAGROW_CELL1_UNIT1, UI_COMP_DIAGROW_CELL1_VALUE1},
-    {UI_COMP_DIAGROW_CELL2, UI_COMP_DIAGROW_CELL2_UNIT2, UI_COMP_DIAGROW_CELL2_VALUE2},
-    {UI_COMP_DIAGROW_CELL3, UI_COMP_DIAGROW_CELL3_UNIT3, UI_COMP_DIAGROW_CELL3_VALUE3},
-};
-
-// Readings, raw, [table row][reading]; kValueUnknown until the MCB sends one.
-// Static: the rows' observers point at them, and they keep updating with no
-// screen up.
-static lv_subject_t diag_value[rammp::kDiagCount][rammp::kDiagFields];
-static lv_subject_t diag_stale_subject; // 1 = nothing within rammp::kDiagTimeout, or ever
-static lv_subject_t diag_rate_subject;  // arrival rate, tenths of a Hz
-
-// Which reading a value observer shows; static so an observer can point at it.
-struct DiagField {
-  uint8_t item;
-  uint8_t field;
-};
-static DiagField diag_fields[rammp::kDiagCount][rammp::kDiagFields];
-
-static lv_obj_t *diag_rows[rammp::kDiagCount];
-static int diag_row_count; // rows on screen; 0 while it is not up
-static int diag_cursor;    // which row the joystick is on
-static lv_group_t *diag_group = nullptr;
-
-static constexpr lv_style_selector_t kDiagStale = static_cast<lv_style_selector_t>(LV_PART_MAIN) |
-                                                  static_cast<lv_style_selector_t>(LV_STATE_USER_1);
-static constexpr uint32_t kDiagStaleColour = 0xFF5050; // the self test's FAIL red
-
-// Keeps diag_stale_subject and diag_rate_subject current. LVGL task, from
-// rtps_poll_cb: staleness has to be polled - nothing happens when a sample
-// fails to arrive.
-static void diag_poll() {
-  const RtpsDiagStats stats = rtps_comms_diag_stats();
-  const bool stale =
-      stats.last_us == 0 ||
-      esp_timer_get_time() - stats.last_us >
-          std::chrono::duration_cast<std::chrono::microseconds>(rammp::kDiagTimeout).count();
-  lv_subject_set_int(&diag_stale_subject, stale ? 1 : 0);
-  lv_subject_set_int(&diag_rate_subject, stale ? 0 : stats.rate_tenths_hz);
-}
-
-// A reading, scaled by its decimals. stepper_format's StepperSpec carries the
-// decimals; the rest of it does not apply here.
-static void diag_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *field = static_cast<const DiagField *>(lv_observer_get_user_data(observer));
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const int32_t raw = lv_subject_get_int(subject);
-  if (raw == kValueUnknown) {
-    lv_label_set_text(label, "--");
-    return;
-  }
-  const rammp::DiagSpec &spec = rammp::kDiagItems[field->item];
-  const StepperSpec format{nullptr, nullptr, 0, 0, 0, spec.decimals[field->field], nullptr};
-  char text[24];
-  hmi::format::stepper_format(format, raw, text);
-  lv_label_set_text(label, text);
-}
-
-static lv_opa_t diag_blink_opa() {
-  return lv_subject_get_int(&rtps_blink_subject) ? LV_OPA_COVER : LV_OPA_TRANSP;
-}
-
-// Every label under `obj` takes LV_STATE_USER_1 while stale, whose style is
-// red text at the blink's opacity.
-static void diag_mark_stale(lv_obj_t *obj, bool stale, lv_opa_t opa) {
-  for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
-    lv_obj_t *child = lv_obj_get_child(obj, i);
-    if (lv_obj_check_type(child, &lv_label_class)) {
-      lv_obj_set_style_text_color(child, lv_color_hex(kDiagStaleColour), kDiagStale);
-      lv_obj_set_style_text_opa(child, opa, kDiagStale);
-      lv_obj_set_state(child, LV_STATE_USER_1, stale);
-    }
-    diag_mark_stale(child, stale, opa);
-  }
-}
-
-// Bound to each row, on the stale and blink subjects both.
-static void diag_row_stale_observer(lv_observer_t *observer, lv_subject_t *) {
-  diag_mark_stale(lv_observer_get_target_obj(observer),
-                  lv_subject_get_int(&diag_stale_subject) != 0, diag_blink_opa());
-}
-
-// DiagnosticsFreqLabel, on the rate, stale and blink subjects.
-static void diag_freq_observer(lv_observer_t *observer, lv_subject_t *) {
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const bool stale = lv_subject_get_int(&diag_stale_subject) != 0;
-  if (stale) {
-    lv_label_set_text(label, "No data");
-  } else {
-    char text[32];
-    hmi::format::diag_rate_text(lv_subject_get_int(&diag_rate_subject), text);
-    lv_label_set_text(label, text);
-  }
-  lv_obj_set_style_text_color(label, lv_color_hex(kDiagStaleColour), kDiagStale);
-  lv_obj_set_style_text_opa(label, diag_blink_opa(), kDiagStale);
-  lv_obj_set_state(label, LV_STATE_USER_1, stale);
-}
-
-// Clamped rather than wrapped, for the reason in grid_key_cb.
-static void diag_focus(int index) {
-  if (diag_row_count == 0) {
-    return;
-  }
-  diag_cursor = std::clamp(index, 0, diag_row_count - 1);
-  lv_group_focus_obj(diag_rows[diag_cursor]);
-}
-
-// Up/down walk the rows, which scrolls a long table into view.
-static void diag_key_cb(lv_event_t *e) {
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_UP:
-    diag_focus(diag_cursor - 1);
-    return;
-  case LV_KEY_DOWN:
-    if (diag_cursor + 1 >= diag_row_count) {
-      nav_to_key(); // below the last row is the burger key
-      return;
-    }
-    diag_focus(diag_cursor + 1);
-    return;
-  default:
-    return;
-  }
-}
-
-// Deleting a row takes its observers and events with it and drops it from
-// diag_group; the theme manager forgets it too.
-static void diag_rows_clear() {
-  for (int i = 0; i < diag_row_count; i++) {
-    lv_obj_delete(diag_rows[i]);
-  }
-  diag_row_count = 0;
-  diag_cursor = 0;
-}
-
-// Builds the rows and shows the screen. LVGL task (a click).
-static void diagnostics_open() {
-  diagnostics_screen_ensure(); // built on demand: see "Screens built on demand"
-  diag_rows_clear();
-  const auto &specs = rammp::kDiagItems;
-  for (uint8_t i = 0; i < rammp::kDiagCount; i++) {
-    lv_obj_t *row = ui_DiagRow_create(ui_DiagnosticsFlexRows);
-    diag_rows[diag_row_count++] = row;
-    lv_label_set_text(ui_comp_get_child(row, UI_COMP_DIAGROW_DIAGHEAD_DIAGNAMES_DIAGSHORT),
-                      specs[i].short_name);
-    lv_label_set_text(ui_comp_get_child(row, UI_COMP_DIAGROW_DIAGHEAD_DIAGNAMES_DIAGLABEL),
-                      specs[i].label);
-    for (uint8_t f = 0; f < rammp::kDiagFields; f++) {
-      if (specs[i].unit[f][0] == '\0') { // a reading this item does not have
-        lv_obj_set_hidden(ui_comp_get_child(row, kDiagFieldIds[f].container), true);
-        continue;
-      }
-      lv_label_set_text(ui_comp_get_child(row, kDiagFieldIds[f].units), specs[i].unit[f]);
-      diag_fields[i][f] = {i, f};
-      lv_subject_add_observer_obj(&diag_value[i][f], diag_value_observer,
-                                  ui_comp_get_child(row, kDiagFieldIds[f].value),
-                                  &diag_fields[i][f]);
-    }
-    lv_subject_add_observer_obj(&diag_stale_subject, diag_row_stale_observer, row, nullptr);
-    lv_subject_add_observer_obj(&rtps_blink_subject, diag_row_stale_observer, row, nullptr);
-    lv_group_add_obj(diag_group, row);
-    lv_obj_add_event_cb(row, diag_key_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(row, hmi::ui::row_focus_cb, LV_EVENT_FOCUSED, nullptr);
-    lv_obj_add_event_cb(row, hmi::ui::row_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
-    // Exported in its focused preview state, like the actuator rows; the
-    // focus callbacks are left as the only writers of LV_STATE_FOCUSED.
-    set_focused_recursive(row, false);
-    clear_click_focusable_recursive(row);
-  }
-  _ui_screen_change(&ui_DiagnosticsScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_DiagnosticsScreen_screen_init);
-}
+static constinit hmi::ui::DiagnosticsView diagnostics_view({
+    .nav = &nav_port,
+    .stats =
+        [] {
+          const RtpsDiagStats stats = rtps_comms_diag_stats();
+          return hmi::ui::DiagnosticsView::Stats{stats.last_us, stats.rate_tenths_hz};
+        },
+    .timeout_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(rammp::kDiagTimeout).count(),
+    .blink = &rtps_blink_subject,
+    .screen_ensure = diagnostics_screen_ensure,
+});
+static void diag_poll() { diagnostics_view.poll(); }
 
 /////////////////////////////////////////////////////////////////////////////
 // The burger menu, and moving around with the joystick
@@ -2863,13 +2526,13 @@ static void nav_go(NavDest dest) {
     _ui_screen_change(&ui_SeatScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_SeatScreen_screen_init);
     break;
   case NAV_SKUNK:
-    actions_open();
+    actions_view.open();
     break;
   case NAV_LOG:
     _ui_screen_change(&ui_LogScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0, &ui_LogScreen_screen_init);
     break;
   case NAV_DIAG:
-    diagnostics_open();
+    diagnostics_view.open();
     break;
   case NAV_BENCH:
     // The PIN gate, not the motors: passing it is what opens the actuator page.
@@ -3144,7 +2807,7 @@ static void nav_attach_chrome(lv_obj_t *key, lv_obj_t *overlay, lv_obj_t *band) 
   // so the cursor never sticks on one, and refused by nav_row_cb if picked.
   for (NavDest gated : {NAV_DRIVE, NAV_SEAT}) {
     lv_obj_t *row = ui_comp_get_child(overlay, kNavRowIds[gated]);
-    lv_obj_set_style_opa(row, LV_OPA_40, kActionUnavailableStyle);
+    lv_obj_set_style_opa(row, LV_OPA_40, hmi::ui::ActionsView::UNAVAILABLE_STYLE);
     for (lv_subject_t *subject : {&estop_subject, &rtps_link_subject, &mib_state_subject}) {
       lv_subject_add_observer_obj(subject, action_ready_observer, row, nullptr);
     }
@@ -3178,11 +2841,9 @@ static void nav_enter_screen(const lv_obj_t *screen) {
   } else if (screen == ui_SettingsScreen) {
     settings_view.arrive(screen);
   } else if (screen == ui_SkunkWorksScreen) {
-    nav_use_group(actions_group, screen);
-    action_focus(0);
+    actions_view.arrive(screen);
   } else if (screen == ui_DiagnosticsScreen) {
-    nav_use_group(diag_group, screen);
-    diag_focus(0);
+    diagnostics_view.arrive(screen);
   } else if (screen == ui_InternetScreen) {
     internet_ui_on_load(); // its own groups, one per page
   } else if (screen == ui_LogScreen && log_view_group() != nullptr) {
@@ -3312,7 +2973,7 @@ static void actions_screen_destroy_cb(void *) {
 }
 
 static void actions_screen_unloaded_cb(lv_event_t *) {
-  actions_clear();
+  actions_view.clear();
   lv_async_call(actions_screen_destroy_cb, nullptr);
 }
 
@@ -3344,7 +3005,7 @@ static void actions_screen_ensure() {
   }
   ui_SkunkWorksScreen_screen_init();
   // Everything in the flex panel but the title is a placeholder drawn in
-  // SquareLine: actions_open builds one button per actions_spec.h entry.
+  // SquareLine: ActionsView::open builds one button per actions_spec.h entry.
   // Deleted without naming them, so adding or removing placeholders in
   // SquareLine needs no change here.
   for (int32_t i = static_cast<int32_t>(lv_obj_get_child_count(ui_GenericActionsFlexPanel)) - 1;
@@ -3374,7 +3035,7 @@ static void diagnostics_screen_destroy_cb(void *) {
 }
 
 static void diagnostics_screen_unloaded_cb(lv_event_t *) {
-  diag_rows_clear();
+  diagnostics_view.rows_clear();
   lv_async_call(diagnostics_screen_destroy_cb, nullptr);
 }
 
@@ -3396,9 +3057,7 @@ static void diagnostics_screen_ensure() {
   // The red, blinking readings are this screen's warning: the ErrorBanner
   // would cover exactly what someone opened the screen to look at.
   lv_obj_set_hidden(ui_ErrorBanner8, true);
-  for (lv_subject_t *subject : {&diag_rate_subject, &diag_stale_subject, &rtps_blink_subject}) {
-    lv_subject_add_observer_obj(subject, diag_freq_observer, ui_DiagnosticsFreqLabel, nullptr);
-  }
+  diagnostics_view.bind_freq(ui_DiagnosticsFreqLabel);
   lv_obj_add_event_cb(ui_DiagnosticsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
   lv_obj_add_event_cb(ui_DiagnosticsScreen, diagnostics_screen_unloaded_cb,
                       LV_EVENT_SCREEN_UNLOADED, nullptr);
@@ -4047,13 +3706,7 @@ extern "C" void app_main(void) {
   bind_entry_refused_panel(ui_ErrorBanner12); // InternetScreen
   // Diagnostics readings, and whether they are live: before the poll timer
   // that keeps the latter current, and before any RTPS sample can land.
-  for (auto &item : diag_value) {
-    for (auto &reading : item) {
-      lv_subject_init_int(&reading, kValueUnknown);
-    }
-  }
-  lv_subject_init_int(&diag_stale_subject, 1);
-  lv_subject_init_int(&diag_rate_subject, 0);
+  diagnostics_view.init_subjects();
   lv_timer_create(rtps_poll_cb, kRtpsPollMs, nullptr);
 
   // Calibration on the JoystickScreen: holding Calibrate or the stick button
@@ -4349,13 +4002,13 @@ extern "C" void app_main(void) {
 
   // SkunkWorksScreen: what outlives the screen, which is built on demand
   // (actions_screen_ensure).
-  actions_group = lv_group_create();
+  actions_view.init();
 
   // DiagnosticsScreen: what outlives the screen, which is built on demand
   // (diagnostics_screen_ensure). The menu row goes through diagnostics_open
   // rather than a SquareLine screen-change action, which would build the
   // screen without any of that.
-  diag_group = lv_group_create();
+  diagnostics_view.init();
 
   // The overlay hardcodes LVGL's 14 px default font (lv_sysmon_create sets no
   // font at all), which is unreadable on a 1280x720 panel at arm's length.
@@ -4919,12 +4572,7 @@ extern "C" void app_main(void) {
   });
   rtps_comms_on_diagnostics([](const rammp::Diagnostics &diag) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    for (size_t i = 0; i < std::min<size_t>(diag.items.size(), rammp::kDiagCount); i++) {
-      const auto &values = diag.items[i].values;
-      for (size_t f = 0; f < std::min<size_t>(values.size(), rammp::kDiagFields); f++) {
-        lv_subject_set_int(&diag_value[i][f], values[f]);
-      }
-    }
+    diagnostics_view.apply(diag);
   });
   rtps_comms_on_battery([](const rammp::BatteryState &battery) {
     char text[hmi::ui::BatteryView::TEXT_SIZE];

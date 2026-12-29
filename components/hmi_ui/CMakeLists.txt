@@ -1,8 +1,10 @@
 # hmi_ui: the screens' views, everything drawn with LVGL that has moved out of main (CS-UI-02).
-idf_component_register(SRCS "src/battery_view.cpp"
+idf_component_register(SRCS "src/actions_view.cpp"
+                            "src/battery_view.cpp"
                             "src/bench_pin_view.cpp"
                             "src/brightness_view.cpp"
                             "src/button_grid.cpp"
+                            "src/diagnostics_view.cpp"
                             "src/display_flip.cpp"
                             "src/fps_meter.cpp"
                             "src/motor_rows.cpp"
