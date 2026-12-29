@@ -6799,6 +6799,13 @@ extern "C" void app_main(void) {
     auto horiz_mv = read_mean_mv(xy_adc, horiz_channel, kXyOversample); // ADC1_CH1 (GPIO17)
     // twist pot on ADC2 (GPIO52), averaged (kTwistOversample) then lowpassed
     auto twist_mv = read_mean_mv(twist_adc, twist_channel, kTwistOversample);
+    if constexpr (kBenchStickInject) {
+      if (const auto injected = remote_ui_stick()) {
+        horiz_mv = injected->horizontal;
+        vert_mv = injected->vertical;
+        twist_mv = injected->twist;
+      }
+    }
 
     bool adc_published = false;
     if (vert_mv && horiz_mv && twist_mv) {

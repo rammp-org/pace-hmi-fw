@@ -19,6 +19,16 @@ menu "RAMMP HMI"
             (which is not in git) while working on the UI, not in
             sdkconfig.defaults -- that one ships.
 
+    config HMI_BENCH_STICK_INJECT
+        bool "Bench: the remote UI can replace the stick's raw reads"
+        depends on HMI_REMOTE_UI
+        default n
+        help
+            Adds the remote UI's STICK verb, which feeds raw stick millivolts through the
+            real calibration, gates and publish path. With it a PC on the network COMMANDS
+            MOTION, so it is for a bench with a simulated MIB (or one with no motor power)
+            and never for sdkconfig.defaults.
+
     config HMI_WIFI_SSID
         string "WiFi network name (SSID)"
         default ""
