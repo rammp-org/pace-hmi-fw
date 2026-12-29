@@ -53,7 +53,9 @@
 #include "boot_logo.h"
 #include "health.hpp"
 #include "hmi_estop.hpp"
+#include "hmi_format/battery.hpp"
 #include "hmi_format/diag.hpp"
+#include "hmi_format/motor.hpp"
 #include "hmi_format/speed.hpp"
 #include "hmi_format/stepper.hpp"
 #include "hmi_format/topbar.hpp"
@@ -936,12 +938,9 @@ static const char *link_text(NetLink link) {
 }
 
 // The chair's battery in the top bar, from the MIB's /base/battery_state. The Tab5 has none
-// of its own (PoE powered). battery_pct_subject: 0..100, or kBatteryNoPercent while the MIB
-// sends a voltage but no percentage yet, or kBatteryUnknown with no fresh message. The text
+// of its own (PoE powered). battery_pct_subject: 0..100, or BATTERY_NO_PERCENT while the MIB
+// sends a voltage but no percentage yet, or BATTERY_UNKNOWN with no fresh message. The text
 // is "63%", "25.1 V" or "--".
-static constexpr int32_t kBatteryNoPercent = -1;
-static constexpr int32_t kBatteryUnknown = -2;
-static constexpr int32_t kBatteryLowPercent = 20;     // below this: the warning colour
 static constexpr int64_t kBatteryStaleUs = 5'000'000; // no message for this long: "--"
 static constexpr uint32_t kBatteryPollMs = 1000;
 static constexpr lv_state_t kBatteryLowState = LV_STATE_USER_1;
@@ -952,8 +951,7 @@ static char battery_prev_buf[12];
 static std::atomic<int64_t> battery_rx_us{0}; // esp_timer time of the last message; 0 = never
 
 static bool battery_low() {
-  const int32_t pct = lv_subject_get_int(&battery_pct_subject);
-  return pct >= 0 && pct < kBatteryLowPercent;
+  return hmi::format::battery_low(lv_subject_get_int(&battery_pct_subject));
 }
 
 // Bar and label: the level, and the warning colour (kBatteryLowState) below 20%.
@@ -985,9 +983,9 @@ static void battery_show(int32_t pct, const char *text) {
 
 static void battery_poll_cb(lv_timer_t *) {
   const int64_t rx = battery_rx_us.load();
-  if (lv_subject_get_int(&battery_pct_subject) != kBatteryUnknown &&
+  if (lv_subject_get_int(&battery_pct_subject) != hmi::format::BATTERY_UNKNOWN &&
       (rx == 0 || esp_timer_get_time() - rx > kBatteryStaleUs)) {
-    battery_show(kBatteryUnknown, "--");
+    battery_show(hmi::format::BATTERY_UNKNOWN, "--");
   }
 }
 
@@ -2987,30 +2985,21 @@ static void setting_page_open(int32_t page) {
 
 static constexpr uint32_t kMotorJogResendMs = 100; // the spec: at least every 100 ms
 
-static void motor_state_name(const rammp::MotorSummary &m, char *out, size_t out_size) {
-  if (m.online == 0) {
-    lv_snprintf(out, out_size, "OFF");
-    return;
-  }
-  switch (m.state) {
-  case rammp::BoardState::DISARMED:
-    lv_snprintf(out, out_size, "DIS");
-    return;
-  case rammp::BoardState::ARMED:
-    lv_snprintf(out, out_size, "ARM");
-    return;
-  case rammp::BoardState::SAFE_STOPPING:
-    lv_snprintf(out, out_size, "STP");
-    return;
-  case rammp::BoardState::HOLDING:
-    lv_snprintf(out, out_size, "HLD");
-    return;
-  case rammp::BoardState::FAULT:
-    lv_snprintf(out, out_size, "F%u", static_cast<unsigned>(m.fault_code));
-    return;
-  }
-  lv_snprintf(out, out_size, "?%u", static_cast<unsigned>(m.state));
+static void motor_state_name(const rammp::MotorSummary &m, std::span<char> out) {
+  hmi::format::motor_state_text(m.online != 0, static_cast<hmi::format::MotorState>(m.state),
+                                static_cast<uint8_t>(m.fault_code), out);
 }
+static_assert(static_cast<int>(hmi::format::MotorState::DISARMED) ==
+                      static_cast<int>(rammp::BoardState::DISARMED) &&
+                  static_cast<int>(hmi::format::MotorState::ARMED) ==
+                      static_cast<int>(rammp::BoardState::ARMED) &&
+                  static_cast<int>(hmi::format::MotorState::SAFE_STOPPING) ==
+                      static_cast<int>(rammp::BoardState::SAFE_STOPPING) &&
+                  static_cast<int>(hmi::format::MotorState::HOLDING) ==
+                      static_cast<int>(rammp::BoardState::HOLDING) &&
+                  static_cast<int>(hmi::format::MotorState::FAULT) ==
+                      static_cast<int>(rammp::BoardState::FAULT),
+              "hmi_format's MotorState must match the shared spec's BoardState");
 
 // The latest Motors sample, handed from the RTPS task to the LVGL task. Its own lock,
 // held only for the copy: an RTPS worker must never wait on lvgl_mutex. A screen build
@@ -3040,7 +3029,7 @@ static void motors_apply(const rammp::Motors &m) {
       info.axis_id = motor.axis_id;
       lv_snprintf(info.label, sizeof(info.label), "%s", motor.label.c_str());
     }
-    motor_state_name(motor, info.state, sizeof(info.state));
+    motor_state_name(motor, info.state);
     lv_subject_set_int(&motor_position[i],
                        motor.online != 0 ? static_cast<int32_t>(std::lround(motor.position * 10.0f))
                                          : kValueUnknown);
@@ -5297,7 +5286,7 @@ extern "C" void app_main(void) {
   lv_subject_init_string(&clock_subject, clock_buf, clock_prev_buf, sizeof(clock_buf), "--:--");
   lv_subject_init_string(&battery_text_subject, battery_buf, battery_prev_buf, sizeof(battery_buf),
                          "--");
-  lv_subject_init_int(&battery_pct_subject, kBatteryUnknown);
+  lv_subject_init_int(&battery_pct_subject, hmi::format::BATTERY_UNKNOWN);
   lv_subject_init_string(&link_subject, link_buf, link_prev_buf, sizeof(link_buf),
                          link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
   struct ScreenChrome {
@@ -6381,20 +6370,14 @@ extern "C" void app_main(void) {
   });
   rtps_comms_on_battery([](const rammp::BatteryState &battery) {
     char text[sizeof(battery_buf)];
-    int32_t pct = kBatteryUnknown;
-    if (std::isfinite(battery.percentage)) {
-      pct = std::clamp<int32_t>(static_cast<int32_t>(std::lround(battery.percentage * 100.0f)), 0,
-                                100);
-      snprintf(text, sizeof(text), "%ld%%", static_cast<long>(pct));
-    } else if (std::isfinite(battery.voltage)) {
-      pct = kBatteryNoPercent;
-      snprintf(text, sizeof(text), "%.1f V", static_cast<double>(battery.voltage));
-    } else {
+    const std::optional<int32_t> pct =
+        hmi::format::battery_text(battery.percentage, battery.voltage, text);
+    if (!pct) {
       return; // nothing measured: leave it to the poll to show "--"
     }
     battery_rx_us = esp_timer_get_time();
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    battery_show(pct, text);
+    battery_show(*pct, text);
   });
   rtps_comms_on_motors(motors_receive); // no lvgl_mutex: see motors_receive
   if (!rtps_comms_start(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK)))) {

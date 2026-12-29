@@ -52,6 +52,33 @@ bool clock_plausible(const std::tm &t);
 void clock_text(const std::tm &t, char (&text)[8]);
 // main/main.cpp:985-987
 const char *link_text(NetLink link);
+// Stand-ins for the shared spec's messages: the fields the two functions below read.
+struct BatteryState {
+  float percentage;
+  float voltage;
+};
+enum class BoardState : uint8_t {
+  DISARMED = 0,
+  ARMED = 1,
+  SAFE_STOPPING = 2,
+  HOLDING = 3,
+  FAULT = 4,
+};
+struct MotorSummary {
+  uint8_t online;
+  BoardState state;
+  uint8_t fault_code;
+};
+// main.cpp's battery constants
+inline constexpr int32_t kBatteryNoPercent = -1;
+inline constexpr int32_t kBatteryUnknown = -2;
+inline constexpr int32_t kBatteryLowPercent = 20;
+
+// main.cpp, the battery message handler; false = it returned before showing anything
+bool battery_text(const BatteryState &battery, int32_t &pct_out, char (&text)[12]);
+bool battery_low(int32_t pct);
+// main.cpp, motor_state_name
+void motor_state_name(const MotorSummary &m, char *out, size_t out_size);
 // main/main.cpp:3758-3760 (diag_freq_observer: the live text)
 void diag_rate_text(int32_t rate, char *out, size_t out_size);
 

@@ -22,6 +22,8 @@ below show.
 | REQ-FMT-10 | RETIRED 2026-12-28. Was the About screen's texts, a screen this firmware does not have. | |
 | REQ-FMT-11 | RETIRED 2026-12-28. Was the Firmware update screen's texts, a screen this firmware does not have. | |
 | REQ-FMT-12 | Internet. The signal reads `N dBm`, or `--` with no RSSI. A network row's signal reads `N dBm`, with `open  ` in front when the network has no password. | FMT-109, FMT-110, FMT-115 |
+| REQ-FMT-14 | Battery. A finite percentage (0..1) reads `N%`, rounded and clamped to 0..100. Without one, a finite voltage reads `N.N V`. With neither, nothing is drawn. The level is low from 0 up to 20, without 20. | FMT-201, FMT-202 |
+| REQ-FMT-15 | Motor rows. The short name is `OFF` offline, else `DIS`, `ARM`, `STP`, `HLD`, `F` and the fault code, or `?` and the number of an unknown state. | FMT-203, FMT-204 |
 | REQ-FMT-13 | Each REQ-FMT-12 text is byte for byte what the code drew before the move, when it printed with fmt (espp's `format.hpp`), and each header's buffer size holds its longest text. | FMT-109, FMT-110, FMT-115, FMT-116 |
 
 Preconditions, the same as before the move. The old code has undefined behaviour outside them,
@@ -37,12 +39,15 @@ and no caller goes there:
 | `hmi_format/speed.hpp` | `speed_display_tenths`, `speed_text`, `MPH_PER_MPS`, `SPEED_MAX_TENTHS` |
 | `hmi_format/stepper.hpp` | `StepperSpec`, `stepper_format`, `seat_format`, `seat_reading_text`, `seat_range_text`, `VALUE_UNKNOWN` |
 | `hmi_format/topbar.hpp` | `clock_plausible`, `clock_text`, `Link`, `link_text` |
+| `hmi_format/battery.hpp` | `battery_text`, `battery_low`, `BATTERY_NO_PERCENT`, `BATTERY_UNKNOWN` |
+| `hmi_format/motor.hpp` | `MotorState`, `motor_state_text` |
 | `hmi_format/diag.hpp` | `diag_rate_text` |
 | `hmi_format/net.hpp` | `signal_text`, `net_row_signal_text` |
 
 Each formatter writes into a caller's `std::span<char>`. A `char[N]` converts to it, so
 `stepper_format(spec, raw, text)` fills `char text[24]`. `src/text_writer.hpp` fills the
-buffer the way `snprintf` does. There is no printf, no varargs and no allocation.
+buffer the way `snprintf` does. There is no printf, no varargs and no allocation, except that
+`battery_text` calls `snprintf` itself, for its `%.1f`.
 `net.hpp` names the buffer size that holds each longest text (`SIGNAL_TEXT_SIZE`, ...), so a
 caller that uses it never cuts.
 

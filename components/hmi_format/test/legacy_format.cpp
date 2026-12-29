@@ -120,6 +120,52 @@ void clock_text(const std::tm &t, char (&text)[8]) {
 // main/main.cpp:985-987
 const char *link_text(NetLink link) { return link == NetLink::WIFI ? "BT · WI-FI" : "BT · ETH"; }
 
+// main.cpp's battery message handler up to the lock; `return` with nothing measured -> false
+bool battery_text(const BatteryState &battery, int32_t &pct_out, char (&text)[12]) {
+  int32_t pct = kBatteryUnknown;
+  if (std::isfinite(battery.percentage)) {
+    pct =
+        std::clamp<int32_t>(static_cast<int32_t>(std::lround(battery.percentage * 100.0f)), 0, 100);
+    snprintf(text, sizeof(text), "%ld%%", static_cast<long>(pct));
+  } else if (std::isfinite(battery.voltage)) {
+    pct = kBatteryNoPercent;
+    snprintf(text, sizeof(text), "%.1f V", static_cast<double>(battery.voltage));
+  } else {
+    return false; // nothing measured: leave it to the poll to show "--"
+  }
+  pct_out = pct;
+  return true;
+}
+
+// main.cpp's battery_low, with the subject's value handed in
+bool battery_low(int32_t pct) { return pct >= 0 && pct < kBatteryLowPercent; }
+
+// main.cpp's motor_state_name, verbatim
+void motor_state_name(const MotorSummary &m, char *out, size_t out_size) {
+  if (m.online == 0) {
+    lv_snprintf(out, out_size, "OFF");
+    return;
+  }
+  switch (m.state) {
+  case BoardState::DISARMED:
+    lv_snprintf(out, out_size, "DIS");
+    return;
+  case BoardState::ARMED:
+    lv_snprintf(out, out_size, "ARM");
+    return;
+  case BoardState::SAFE_STOPPING:
+    lv_snprintf(out, out_size, "STP");
+    return;
+  case BoardState::HOLDING:
+    lv_snprintf(out, out_size, "HLD");
+    return;
+  case BoardState::FAULT:
+    lv_snprintf(out, out_size, "F%u", static_cast<unsigned>(m.fault_code));
+    return;
+  }
+  lv_snprintf(out, out_size, "?%u", static_cast<unsigned>(m.state));
+}
+
 // main/main.cpp:3758-3760; lv_label_set_text_fmt(label, ...) -> lv_snprintf(out, ...)
 void diag_rate_text(int32_t rate, char *out, size_t out_size) {
   lv_snprintf(out, out_size, "%d.%d Hz - Live", static_cast<int>(rate / 10),

@@ -18,12 +18,15 @@ REPO ?= $(abspath $(HERE)/../../..)
 COMP     := $(REPO)/components/hmi_format
 LVGL_DIR := $(REPO)/managed_components/lvgl__lvgl
 
-SRCS_UNDER_TEST := $(COMP)/src/diag.cpp \
+SRCS_UNDER_TEST := $(COMP)/src/battery.cpp \
+                   $(COMP)/src/diag.cpp \
+                   $(COMP)/src/motor.cpp \
                    $(COMP)/src/net.cpp \
                    $(COMP)/src/speed.cpp \
                    $(COMP)/src/stepper.cpp \
                    $(COMP)/src/topbar.cpp
 TEST_SRCS       := $(HERE)/test_hmi_format.cpp \
+                   $(HERE)/test_status.cpp \
                    $(HERE)/legacy_format.cpp \
                    $(HERE)/lvgl_host_shim.cpp \
                    $(HERE)/test_screens.cpp \
@@ -42,3 +45,6 @@ $(BIN): $(LVGL_PRINTF_OBJ)
 $(LVGL_PRINTF_OBJ): $(LVGL_DIR)/src/stdlib/builtin/lv_sprintf_builtin.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_UNITY) -DLV_CONF_SKIP -c $< -o $@
+
+# The oracle is the release's text, warnings and all: gcc cannot see that its "%ld%%" is clamped.
+$(OUT)/obj/$(patsubst /%,%,$(HERE))/legacy_format.cpp.o: CXX_WARN := $(WARN_FLAGS) -Wno-format-truncation
