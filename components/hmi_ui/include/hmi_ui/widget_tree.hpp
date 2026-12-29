@@ -28,6 +28,12 @@ void for_each_descendant(lv_obj_t *root, void (*visit)(lv_obj_t *obj, void *ctx)
 /// UI task.
 void set_focused_recursive(lv_obj_t *obj, bool focused);
 
+/// @brief LV_EVENT_FOCUSED and LV_EVENT_DEFOCUSED on a row: set_focused_recursive on it. Step
+///        buttons keep their DISABLED state through this: DISABLED and FOCUSED are different bits.
+/// @param e the event
+/// UI task (LVGL event).
+void row_focus_cb(lv_event_t *e);
+
 /// @brief Clears LV_OBJ_FLAG_CLICK_FOCUSABLE on every widget under `obj` (not `obj`), so a tap
 ///        on a label inside a button focuses nothing but the button.
 /// @param obj the button or row

@@ -68,10 +68,12 @@
 #include "hmi_ui/display_flip.hpp"
 #include "hmi_ui/fps_meter.hpp"
 #include "hmi_ui/link_state.hpp"
+#include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/overdraw.hpp"
 #include "hmi_ui/rtps_label_view.hpp"
 #include "hmi_ui/seat_view.hpp"
+#include "hmi_ui/settings_view.hpp"
 #include "hmi_ui/shared_subjects.hpp"
 #include "hmi_ui/status_band_view.hpp"
 #include "hmi_ui/topbar_view.hpp"
@@ -1089,7 +1091,7 @@ static HoldGesture unlock_button_gesture{
 
 // SettingsScreen, defined with its rows further down. The actuators
 // page comes after the settings_spec.h pages.
-static constexpr int32_t kActuatorsPage = SETTINGS_PAGE_COUNT;
+static constexpr int32_t kActuatorsPage = hmi::ui::SettingsView::ACTUATORS_PAGE;
 static void setting_page_open(int32_t page);
 static void settings_screen_ensure();
 static void actions_screen_ensure();
@@ -1920,70 +1922,8 @@ static hmi::ui::BenchPinView bench_pin{{
     .style_key = nav_style_pin_key,
 }};
 
-/////////////////////////////////////////////////////////////////////////////
-// SettingsScreen: pages of -/+ rows
-//
-// One screen for every setting that is a few numbers. A page is a title, a
-// line of instructions and some rows; each row is the export's
-// SettingRow component (Parameter1 is only the template, deleted at boot): short
-// label, label, value, and - / + buttons that grey out at the ends of the
-// range. Up/down move between rows, left/right step the focused one (holding
-// the stick repeats), and touch works on the buttons.
-//
-// Two kinds of page, which differ only in what a step does:
-//   settings   settings_spec.h. The step sets the row's subject, clamped to
-//              the range; whatever owns that subject applies and saves it.
-//   actuators  RAMMP_SEAT_AXIS_TABLE, reached through the PIN (DEBUG
-//              ACTUATORS). The HMI owns none of these values: a step publishes a
-//              SeatCommand, and a row's number changes only when MibStatus says
-//              so. That keeps a limit or an interlock one decision made in one
-//              place, instead of two boards disagreeing about where the seat is.
-//              Below the seat axes, one row per motor in the MIB's Motors list
-//              (see "Motor debug rows").
-//
-// Memory: the screen and its rows exist only while it is up - see "Screens
-// built on demand".
-/////////////////////////////////////////////////////////////////////////////
-
-// A row's fixed description, from either table.
+// SettingsScreen (hmi_ui/settings_view.hpp): the rows' subjects, and what applies them.
 using hmi::format::StepperSpec;
-
-// Everything needed to drive one row, so a key callback or an observer gets it
-// all from one user_data pointer.
-struct SettingRow {
-  StepperSpec spec;
-  lv_subject_t *value; // the row's whole truth; kValueUnknown until known
-  int index;           // position on the page; on the actuators page, the actuator id
-  lv_obj_t *row;       // the SettingRow root; what takes focus
-  lv_obj_t *value_label;
-  lv_obj_t *minus;
-  lv_obj_t *plus;
-};
-
-struct SettingPageText {
-  const char *title;
-  const char *instructions;
-};
-
-static constexpr SettingPageText kSettingPageText[] = {
-#define SETTINGS_PAGE_ROW(name_, title_, text_) {title_, text_},
-    SETTINGS_PAGE_TABLE(SETTINGS_PAGE_ROW)
-#undef SETTINGS_PAGE_ROW
-};
-static constexpr SettingPageText kActuatorsPageText{"DEBUG ACTUATORS",
-                                                    "Up/down to pick, left/right or -/+ to move."};
-
-struct SettingParam {
-  int page; // SETTINGS_PAGE_*
-  StepperSpec spec;
-};
-
-static constexpr SettingParam kSettingParams[] = {
-#define SETTINGS_PARAM_ROW(page_, name_, short_, label_, min_, max_, step_, dec_, unit_, dflt_)    \
-  {SETTINGS_PAGE_##page_, {short_, label_, min_, max_, step_, dec_, unit_}},
-    SETTINGS_PARAM_TABLE(SETTINGS_PARAM_ROW)
-#undef SETTINGS_PARAM_ROW
-};
 
 // The subject each settings parameter steps, in SETTINGS_PARAM_* order. Each
 // one's observer applies and saves it.
@@ -2003,70 +1943,15 @@ static lv_subject_t *const kSettingParamValue[] = {
     &network_subject,           // SETTINGS_PARAM_NETWORK
 };
 
-// What the named rows read, in SETTINGS_PARAM_* order; nullptr = a number.
-static constexpr const char *kThemeNames[] = {"Dark", "Day"};
-static constexpr const char *kOnOffNames[] = {"Off", "On"};
-static constexpr const char *kMirrorNames[] = {"Normal", "Mirror"};
-static constexpr const char *kSwapNames[] = {"Normal", "Swap"};
-static constexpr const char *kEStopPinNames[] = {"GPIO2", "GPIO47"};   // EStopPin order
-static constexpr const char *kEStopTypeNames[] = {"NO", "NC"};         // EStopType order
-static constexpr const char *kDriveStartNames[] = {"Stick", "Button"}; // kDriveStart* order
-// NetLink order. Not a UI Settings row: Internet Settings draws it as two buttons.
-static constexpr const char *kNetworkNames[] = {"Ethernet", "WiFi"};
 static_assert(static_cast<int>(EStopPin::GPIO47) == SETTINGS_ESTOP_PIN_MAX &&
                   static_cast<int>(EStopType::NC) == SETTINGS_ESTOP_TYPE_MAX,
               "the E-stop rows' range must match EStopPin and EStopType");
 static_assert(static_cast<int>(kDriveStartButton) == SETTINGS_DRIVE_START_MAX,
               "the Start driving row's range must match kDriveStart*");
-static const char *const *const kSettingParamNames[] = {
-    nullptr,          // SETTINGS_PARAM_BRIGHTNESS
-    kThemeNames,      // SETTINGS_PARAM_THEME
-    kOnOffNames,      // SETTINGS_PARAM_MENU_SLIDE
-    kOnOffNames,      // SETTINGS_PARAM_FLIP
-    nullptr,          // SETTINGS_PARAM_STICK_SENSITIVITY
-    kMirrorNames,     // SETTINGS_PARAM_STICK_INVERT_X
-    kMirrorNames,     // SETTINGS_PARAM_STICK_INVERT_Y
-    kSwapNames,       // SETTINGS_PARAM_STICK_SWAP
-    kOnOffNames,      // SETTINGS_PARAM_SOUNDS
-    kEStopPinNames,   // SETTINGS_PARAM_ESTOP_PIN
-    kEStopTypeNames,  // SETTINGS_PARAM_ESTOP_TYPE
-    kDriveStartNames, // SETTINGS_PARAM_DRIVE_START
-    kNetworkNames,    // SETTINGS_PARAM_NETWORK
-};
-static_assert(std::size(kSettingParamNames) == SETTINGS_PARAM_COUNT,
-              "every settings_spec.h parameter needs its names (or nullptr) here");
 static_assert(std::size(kSettingParamValue) == SETTINGS_PARAM_COUNT,
               "every settings_spec.h parameter needs its subject here");
 
-// The most motor rows the actuators page shows; a longer Motors list is cut here.
-static constexpr int kMotorRowsMax = 16;
-static constexpr int kSettingRowsMax =
-    std::max<int>(rammp::kSeatAxisCount + kMotorRowsMax, SETTINGS_PARAM_COUNT);
-static SettingRow setting_rows[kSettingRowsMax];
-static int setting_row_count; // rows on the page that is up; 0 while the screen is not
-static int setting_cursor;    // which row the joystick is on
-static lv_group_t *setting_group = nullptr;
-// Which page is up: a SETTINGS_PAGE_* or kActuatorsPage. A subject because the
-// warning panel depends on it.
-static lv_subject_t setting_page_subject;
-
 static constexpr uint8_t seat_axis_count = rammp::kSeatAxisCount; // actuators in the table
-
-// Motor debug rows: the motors come from the MIB's Motors message at run time, not
-// from a table compiled in here, so a motor added to or removed from the MIB's axis
-// table appears or goes without rebuilding the HMI. LVGL task only (motor_jog_poll_cb
-// applies each sample); the rows on screen are rebuilt when motor_list_version moves.
-struct MotorRowInfo {
-  uint8_t axis_id;
-  char state[8];  // the row's short name: "OFF", "ARM", "F2"...
-  char label[24]; // the row's label: "Drive L"
-};
-static MotorRowInfo motor_info[kMotorRowsMax];
-static int motor_info_count;
-static uint32_t motor_list_version; // +1 when the ids or labels change
-static uint32_t motor_rows_version; // what the rows on screen were built from
-// Each motor's position in tenths of a radian; kValueUnknown while it is offline.
-static lv_subject_t motor_position[kMotorRowsMax];
 
 // What a value reads before it is known - only ever an actuator the MCB has
 // not reported yet. Not zero: zero is a position an actuator can genuinely be
@@ -2074,14 +1959,6 @@ static lv_subject_t motor_position[kMotorRowsMax];
 // stay greyed while a row reads this, because commanding an actuator whose
 // position is unknown is exactly what the request/response arrangement avoids.
 static constexpr int32_t kValueUnknown = hmi::format::VALUE_UNKNOWN;
-
-// The rejection flash: which actuator was refused, and why. One subject rather
-// than two, because the pair is only ever meaningful together and a single
-// lv_subject_set_int cannot tear. -1 = nothing being flashed.
-static lv_subject_t actuator_reject_subject;
-static constexpr int32_t kActuatorRejectNone = -1;
-static constexpr uint32_t kActuatorRejectFlashMs = 900;
-static uint8_t actuator_reject_id(int32_t packed) { return static_cast<uint8_t>(packed & 0xFF); }
 
 static void set_display_flipped(bool on);
 
@@ -2128,52 +2005,6 @@ static void setting_store_observer(lv_observer_t *observer, lv_subject_t *subjec
   }
 }
 
-// The row's number. An observer rather than lv_label_bind_text because the
-// value is scaled: bind_text's format string is handed the raw integer.
-static void setting_value_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  const int32_t raw = lv_subject_get_int(subject);
-  if (raw == kValueUnknown) {
-    lv_label_set_text(lv_observer_get_target_obj(observer), "--");
-    return;
-  }
-  char text[24];
-  hmi::format::stepper_format(row->spec, raw, text);
-  lv_label_set_text(lv_observer_get_target_obj(observer), text);
-}
-
-// Greys each step button when its end of the range is reached, so the limit is
-// visible before the user leans on it. One observer setting both buttons
-// rather than two lv_obj_bind_state_if_* bindings: the unknown case has to
-// grey BOTH, and two bindings writing the same state would undo each other.
-static void setting_limits_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  const int32_t raw = lv_subject_get_int(subject);
-  const bool known = raw != kValueUnknown;
-  lv_obj_set_state(row->minus, LV_STATE_DISABLED, !known || raw <= row->spec.min_value);
-  lv_obj_set_state(row->plus, LV_STATE_DISABLED, !known || raw >= row->spec.max_value);
-}
-
-// The rejection flash: a red wash behind the refused row's number. The
-// BACKGROUND, not the text colour: the label's text colour is themed for both
-// DEFAULT and FOCUSED, so a red on DEFAULT would lose to the FOCUSED style on
-// the very row the user just pressed. Nothing themes this label's background.
-static void actuator_reject_observer(lv_observer_t *observer, lv_subject_t *subject) {
-  const auto *row = static_cast<const SettingRow *>(lv_observer_get_user_data(observer));
-  lv_obj_t *label = lv_observer_get_target_obj(observer);
-  const int32_t packed = lv_subject_get_int(subject);
-  const bool rejected = packed != kActuatorRejectNone && actuator_reject_id(packed) == row->index;
-  lv_obj_set_style_bg_color(label, lv_palette_main(LV_PALETTE_RED), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(label, rejected ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
-}
-
-static void actuator_reject_clear_cb(lv_timer_t *timer) {
-  lv_timer_pause(timer);
-  lv_subject_set_int(&actuator_reject_subject, kActuatorRejectNone);
-}
-
-static lv_timer_t *actuator_reject_timer = nullptr;
-
 // Seat values come from the MIB and nowhere else: a press publishes a request, and the
 // number on screen moves only when the next MibStatus says the seat moved. The wire
 // carries whole units, the screens raw integers, so each field is converted here.
@@ -2204,257 +2035,40 @@ static void seat_step(size_t row, int direction) {
   seat_request(spec.id, from + direction * spec.step);
 }
 
-// Puts the joystick cursor on `index`, clamped. Clamping rather than wrapping,
-// for the reason in grid_key_cb.
-static void setting_focus(int index) {
-  if (setting_row_count == 0) {
-    return;
-  }
-  setting_cursor = std::clamp(index, 0, setting_row_count - 1);
-  lv_group_focus_obj(setting_rows[setting_cursor].row);
-}
-
-// How long a joystick press shows on a step button. Comfortably shorter than
-// the 250 ms key repeat, so holding the stick reads as one blink per step.
-//
-// The pressed state has to be faked because nothing here is a real touch:
-// LVGL only sets it from an indev acting on the object itself, and the
-// joystick's indev is acting on the row. One timer and one button, rather than
-// a timer per press: a press ends the previous one early, and deleting the
-// rows only has to forget one pointer for no timer to outlive its button.
-static constexpr uint32_t kPressFlashMs = 120;
-static lv_timer_t *press_flash_timer = nullptr;
-static lv_obj_t *press_flash_button = nullptr;
-
-static void press_flash_end() {
-  if (press_flash_button != nullptr) {
-    lv_obj_remove_state(press_flash_button, LV_STATE_PRESSED);
-    press_flash_button = nullptr;
-  }
-  lv_timer_pause(press_flash_timer);
-}
-
-static void press_flash_cb(lv_timer_t *) { press_flash_end(); }
-
-static void press_flash(lv_obj_t *button) {
-  press_flash_end();
-  lv_obj_add_state(button, LV_STATE_PRESSED);
-  press_flash_button = button;
-  lv_timer_reset(press_flash_timer);
-  lv_timer_resume(press_flash_timer);
-}
-
-// Steps `row` one step in `direction`, and shows the press.
-//
-// The DISABLED check is not belt-and-braces: LVGL suppresses clicks on a
-// disabled object inside the indev, which covers touch, but the joystick path
-// reaches the button through lv_obj_send_event and never passes that check.
-static void setting_step(const SettingRow *row, int direction) {
-  lv_obj_t *button = direction < 0 ? row->minus : row->plus;
-  if (lv_obj_has_state(button, LV_STATE_DISABLED)) {
-    refusal_feedback(); // at its limit
-    return;
-  }
-  if (row->spec.locked_only && lv_subject_get_int(&locked_subject) == 0) {
-    refusal_feedback(); // not while driving
-    return;
-  }
-  const bool actuators = lv_subject_get_int(&setting_page_subject) == kActuatorsPage;
-  if (actuators && row->index >= seat_axis_count) {
-    return; // a motor row is hold-to-run: motor_jog_poll_cb sends while it is held
-  }
-  press_flash(button);
-  if (actuators) {
-    // A request: the value moves only when the MCB's state sample says so.
-    seat_step(static_cast<size_t>(row->index), direction < 0 ? -1 : 1);
-    return;
-  }
-  const int32_t now = lv_subject_get_int(row->value);
-  lv_subject_set_int(row->value, std::clamp(now + direction * row->spec.step, row->spec.min_value,
-                                            row->spec.max_value));
-}
-
-// Up/down walk the rows, left/right step the focused one. Holding the stick
-// repeats: lv_indev raises LV_EVENT_KEY again every long_press_repeat_time.
-static void setting_key_cb(lv_event_t *e) {
-  const auto *row = static_cast<const SettingRow *>(lv_event_get_user_data(e));
-  switch (lv_event_get_key(e)) {
-  case LV_KEY_LEFT:
-    setting_step(row, -1);
-    return;
-  case LV_KEY_RIGHT:
-    setting_step(row, +1);
-    return;
-  case LV_KEY_UP:
-    setting_focus(setting_cursor - 1);
-    return;
-  case LV_KEY_DOWN:
-    if (setting_cursor + 1 >= setting_row_count) {
-      nav_to_key(); // below the last row is the burger key
-      return;
-    }
-    setting_focus(setting_cursor + 1);
-    return;
-  default:
-    return;
-  }
-}
-
-// A tap on a step button. Moves the cursor to that row first, so touch and the
-// joystick never disagree about which row left/right would act on.
-static void setting_step_click_cb(lv_event_t *e) {
-  const auto *row = static_cast<const SettingRow *>(lv_event_get_user_data(e));
-  setting_focus(row->index);
-  setting_step(row, lv_event_get_target_obj(e) == row->minus ? -1 : +1);
-}
-
-// A tap on the row itself: focus, nothing else.
-static void setting_row_click_cb(lv_event_t *e) {
-  setting_focus(static_cast<const SettingRow *>(lv_event_get_user_data(e))->index);
-}
-
-// Registered for LV_EVENT_FOCUSED and LV_EVENT_DEFOCUSED on each row. The step
-// buttons keep their DISABLED state through this: DISABLED and FOCUSED are
-// different bits, and only setting_limits_observer writes the one.
-static void setting_focus_cb(lv_event_t *e) {
-  set_focused_recursive(lv_event_get_target_obj(e), lv_event_get_code(e) == LV_EVENT_FOCUSED);
-}
+static std::optional<rammp::Motors> motors_take();
+static void motor_rows_add();
+static constinit hmi::ui::SettingsView settings_view({
+    .nav = &nav_port,
+    .locked = &locked_subject,
+    .values = kSettingParamValue,
+    .seat_values = seat_axis_value,
+    .screen_ensure = settings_screen_ensure,
+    .seat_step = seat_step,
+    .add_motor_rows = motor_rows_add,
+    .refuse = refusal_feedback,
+});
+static constinit hmi::ui::MotorRows motor_rows({
+    .settings = &settings_view,
+    .take_sample = motors_take,
+    .held_key = [] { return joy_key.load(); },
+    .jog = [](uint8_t axis_id,
+              int8_t direction) { rtps_comms_publish_motor_jog(axis_id, direction); },
+});
+static void motor_rows_add() { motor_rows.add_rows(); }
+static void setting_page_open(int32_t page) { settings_view.open_page(page); }
 
 // ErrorBanner6. Raised only on a page that needs the MCB - the
 // actuators - and then exactly as on the drive and seat screens: while the
 // link is down or the MCB's state is not OK.
 static void setting_warning_observer(lv_observer_t *observer, lv_subject_t *) {
   lv_obj_t *panel = lv_observer_get_target_obj(observer);
-  if (lv_subject_get_int(&setting_page_subject) != kActuatorsPage || seat_ready()) {
+  if (lv_subject_get_int(settings_view.page()) != kActuatorsPage || seat_ready()) {
     banner_show(panel, false);
     return;
   }
   fill_drive_blocked_panel(panel, rammp::kHmiLinkLostTitle, rammp::kHmiMcbFaultTitle);
   banner_show(panel, true);
 }
-
-// Deleting a row takes its observers and events with it (all bound to the
-// object) and drops it from setting_group; the theme manager forgets it too.
-static void setting_rows_clear() {
-  press_flash_end(); // before its button goes
-  for (int i = 0; i < setting_row_count; i++) {
-    lv_obj_delete(setting_rows[i].row);
-  }
-  setting_row_count = 0;
-  setting_cursor = 0;
-}
-
-static void setting_row_add(const StepperSpec &spec, lv_subject_t *value, bool actuator) {
-  SettingRow &entry = setting_rows[setting_row_count];
-  entry.spec = spec;
-  entry.value = value;
-  entry.index = setting_row_count++;
-  entry.row = ui_SettingRow_create(ui_SpecificSettingsRows);
-  entry.value_label = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_VALUEBOX_VALUE);
-  entry.minus = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_MINUS);
-  entry.plus = ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_PLUS);
-
-  // Fixed for the life of the row - they come from a build-time table - so
-  // set once rather than driven through a subject.
-  lv_label_set_text(ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_HEAD_NAMES_SHORT),
-                    spec.short_name);
-  lv_label_set_text(ui_comp_get_child(entry.row, UI_COMP_SETTINGROW_HEAD_NAMES_LABEL), spec.label);
-
-  lv_subject_add_observer_obj(value, setting_value_observer, entry.value_label, &entry);
-  lv_subject_add_observer_obj(value, setting_limits_observer, entry.row, &entry);
-  if (actuator) {
-    lv_subject_add_observer_obj(&actuator_reject_subject, actuator_reject_observer,
-                                entry.value_label, &entry);
-  }
-
-  lv_group_add_obj(setting_group, entry.row);
-  lv_obj_add_event_cb(entry.row, setting_key_cb, LV_EVENT_KEY, &entry);
-  lv_obj_add_event_cb(entry.row, setting_row_click_cb, LV_EVENT_CLICKED, &entry);
-  lv_obj_add_event_cb(entry.row, setting_focus_cb, LV_EVENT_FOCUSED, nullptr);
-  lv_obj_add_event_cb(entry.row, setting_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
-  lv_obj_add_event_cb(entry.minus, setting_step_click_cb, LV_EVENT_CLICKED, &entry);
-  lv_obj_add_event_cb(entry.plus, setting_step_click_cb, LV_EVENT_CLICKED, &entry);
-
-  // SquareLine exports the state each object was previewed in, and the
-  // component was drawn focused throughout - so every row would come up
-  // focused at once. Clearing it leaves setting_focus_cb as its only writer.
-  set_focused_recursive(entry.row, false);
-  clear_click_focusable_recursive(entry.row);
-}
-
-// Fills the screen for `page` and shows it. LVGL task (a click handler).
-static void setting_page_open(int32_t page) {
-  settings_screen_ensure(); // built on demand: see "Screens built on demand"
-  setting_rows_clear();
-  const SettingPageText &text =
-      page == kActuatorsPage ? kActuatorsPageText : kSettingPageText[page];
-  lv_label_set_text(ui_SettingsTitle, text.title);
-  // text.instructions has nowhere to go yet: the spec-V2 body is a title and
-  // the rows, with no line between them. Phase 5 adds one when it lays this
-  // screen out properly.
-  if (page == kActuatorsPage) {
-    const auto &specs = rammp::kSeatAxes;
-    for (uint8_t i = 0; i < seat_axis_count; i++) {
-      setting_row_add({specs[i].short_name, specs[i].label, specs[i].min_value, specs[i].max_value,
-                       specs[i].step, specs[i].decimals, nullptr},
-                      &seat_axis_value[i], true);
-    }
-    // No range: a motor turns as far as it is jogged. Position in tenths of a rad, with no
-    // unit, like the seat rows: "0.00 rad" overflowed the value column and scrolled.
-    for (int i = 0; i < motor_info_count; i++) {
-      setting_row_add(
-          {motor_info[i].state, motor_info[i].label, INT32_MIN + 1, INT32_MAX, 1, 1, nullptr},
-          &motor_position[i], false);
-    }
-    motor_rows_version = motor_list_version;
-  } else {
-    for (int i = 0; i < SETTINGS_PARAM_COUNT; i++) {
-      if (kSettingParams[i].page == page) {
-        StepperSpec spec = kSettingParams[i].spec;
-        spec.names = kSettingParamNames[i];
-        // Remapping the stick changes which way a push drives the chair, so it
-        // is not done mid-drive.
-        // So is moving the e-stop: for a moment it is not watching either pin.
-        spec.locked_only = i == SETTINGS_PARAM_STICK_INVERT_X ||
-                           i == SETTINGS_PARAM_STICK_INVERT_Y || i == SETTINGS_PARAM_STICK_SWAP ||
-                           i == SETTINGS_PARAM_ESTOP_PIN || i == SETTINGS_PARAM_ESTOP_TYPE;
-        setting_row_add(spec, kSettingParamValue[i], false);
-      }
-    }
-  }
-  lv_subject_set_int(&setting_page_subject, page);
-  _ui_screen_change(&ui_SettingsScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
-                    &ui_SettingsScreen_screen_init);
-}
-
-/////////////////////////////////////////////////////////////////////////////
-// Motor debug rows (the actuators page, below the seat axes)
-//
-// One row per entry of the MIB's Motors message, in its order: the short name is
-// the board's state, the label the MIB's, the number its position. -/+ (or the
-// stick left/right on the focused row) is hold-to-run: while one is held,
-// motor_jog_poll_cb resends MotorJog every kMotorJogResendMs, and the MIB stops
-// the motor when they stop coming. The MIB picks the speed and refuses a jog
-// unless it is IDLE with the e-stop clear.
-/////////////////////////////////////////////////////////////////////////////
-
-static constexpr uint32_t kMotorJogResendMs = 100; // the spec: at least every 100 ms
-
-static void motor_state_name(const rammp::MotorSummary &m, std::span<char> out) {
-  hmi::format::motor_state_text(m.online != 0, static_cast<hmi::format::MotorState>(m.state),
-                                static_cast<uint8_t>(m.fault_code), out);
-}
-static_assert(static_cast<int>(hmi::format::MotorState::DISARMED) ==
-                      static_cast<int>(rammp::BoardState::DISARMED) &&
-                  static_cast<int>(hmi::format::MotorState::ARMED) ==
-                      static_cast<int>(rammp::BoardState::ARMED) &&
-                  static_cast<int>(hmi::format::MotorState::SAFE_STOPPING) ==
-                      static_cast<int>(rammp::BoardState::SAFE_STOPPING) &&
-                  static_cast<int>(hmi::format::MotorState::HOLDING) ==
-                      static_cast<int>(rammp::BoardState::HOLDING) &&
-                  static_cast<int>(hmi::format::MotorState::FAULT) ==
-                      static_cast<int>(rammp::BoardState::FAULT),
-              "hmi_format's MotorState must match the shared spec's BoardState");
 
 // The latest Motors sample, handed from the RTPS task to the LVGL task. Its own lock,
 // held only for the copy: an RTPS worker must never wait on lvgl_mutex. A screen build
@@ -2470,76 +2084,13 @@ static void motors_receive(const rammp::Motors &m) { // RTPS task
   motors_rx_new = true;
 }
 
-// A Motors sample. LVGL task: data and subjects only, the rows themselves are
-// rebuilt by the poll.
-static void motors_apply(const rammp::Motors &m) {
-  const int count = std::min<int>(static_cast<int>(m.motors.size()), kMotorRowsMax);
-  bool changed = count != motor_info_count;
-  for (int i = 0; i < count; i++) {
-    const rammp::MotorSummary &motor = m.motors[i];
-    MotorRowInfo &info = motor_info[i];
-    if (info.axis_id != motor.axis_id ||
-        strncmp(info.label, motor.label.c_str(), sizeof(info.label) - 1) != 0) {
-      changed = true;
-      info.axis_id = motor.axis_id;
-      lv_snprintf(info.label, sizeof(info.label), "%s", motor.label.c_str());
-    }
-    motor_state_name(motor, info.state);
-    lv_subject_set_int(&motor_position[i],
-                       motor.online != 0 ? static_cast<int32_t>(std::lround(motor.position * 10.0f))
-                                         : kValueUnknown);
+static std::optional<rammp::Motors> motors_take() { // UI task
+  std::lock_guard<std::mutex> lock(motors_rx_mutex);
+  if (!motors_rx_new) {
+    return std::nullopt;
   }
-  motor_info_count = count;
-  if (changed) {
-    motor_list_version++;
-  }
-}
-
-// LVGL task. Keeps the motor rows in step with the list, and sends the jog for the
-// one held, or a single stop when the hold ends.
-static void motor_jog_poll_cb(lv_timer_t *) {
-  static int held_axis = -1; // the axis being jogged; -1 = none
-  std::optional<rammp::Motors> sample;
-  {
-    std::lock_guard<std::mutex> lock(motors_rx_mutex);
-    if (motors_rx_new) {
-      sample = std::move(motors_rx);
-      motors_rx_new = false;
-    }
-  }
-  if (sample) {
-    motors_apply(*sample);
-  }
-  const bool up = lv_screen_active() == ui_SettingsScreen &&
-                  lv_subject_get_int(&setting_page_subject) == kActuatorsPage;
-  if (up && motor_rows_version != motor_list_version) {
-    setting_page_open(kActuatorsPage); // a motor came or went: the rows follow the list
-  }
-  int axis = -1;
-  int8_t direction = 0;
-  for (int i = seat_axis_count; up && i < setting_row_count && direction == 0; i++) {
-    const SettingRow &row = setting_rows[i];
-    const MotorRowInfo &info = motor_info[i - seat_axis_count];
-    lv_obj_t *name = ui_comp_get_child(row.row, UI_COMP_SETTINGROW_HEAD_NAMES_SHORT);
-    if (strcmp(lv_label_get_text(name), info.state) != 0) {
-      lv_label_set_text(name, info.state); // only on a change: a set redraws the row
-    }
-    const uint32_t key = setting_cursor == i ? joy_key.load() : 0;
-    const bool minus = !lv_obj_has_state(row.minus, LV_STATE_DISABLED) &&
-                       (lv_obj_has_state(row.minus, LV_STATE_PRESSED) || key == LV_KEY_LEFT);
-    const bool plus = !lv_obj_has_state(row.plus, LV_STATE_DISABLED) &&
-                      (lv_obj_has_state(row.plus, LV_STATE_PRESSED) || key == LV_KEY_RIGHT);
-    if (minus != plus) {
-      axis = info.axis_id;
-      direction = plus ? 1 : -1;
-    }
-  }
-  if (direction != 0) {
-    rtps_comms_publish_motor_jog(static_cast<uint8_t>(axis), direction);
-  } else if (held_axis >= 0) {
-    rtps_comms_publish_motor_jog(static_cast<uint8_t>(held_axis), 0); // let go: stop now
-  }
-  held_axis = axis;
+  motors_rx_new = false;
+  return std::move(motors_rx);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -2956,8 +2507,8 @@ static void diagnostics_open() {
     lv_subject_add_observer_obj(&rtps_blink_subject, diag_row_stale_observer, row, nullptr);
     lv_group_add_obj(diag_group, row);
     lv_obj_add_event_cb(row, diag_key_cb, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(row, setting_focus_cb, LV_EVENT_FOCUSED, nullptr);
-    lv_obj_add_event_cb(row, setting_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
+    lv_obj_add_event_cb(row, hmi::ui::row_focus_cb, LV_EVENT_FOCUSED, nullptr);
+    lv_obj_add_event_cb(row, hmi::ui::row_focus_cb, LV_EVENT_DEFOCUSED, nullptr);
     // Exported in its focused preview state, like the actuator rows; the
     // focus callbacks are left as the only writers of LV_STATE_FOCUSED.
     set_focused_recursive(row, false);
@@ -3625,8 +3176,7 @@ static void nav_enter_screen(const lv_obj_t *screen) {
     nav_use_group(rd_group, screen);
     bench_pin.focus(0);
   } else if (screen == ui_SettingsScreen) {
-    nav_use_group(setting_group, screen);
-    setting_focus(0);
+    settings_view.arrive(screen);
   } else if (screen == ui_SkunkWorksScreen) {
     nav_use_group(actions_group, screen);
     action_focus(0);
@@ -3751,7 +3301,7 @@ static void settings_screen_destroy_cb(void *) {
 }
 
 static void setting_screen_unloaded_cb(lv_event_t *) {
-  setting_rows_clear(); // rows first, so the press-flash timer forgets its button
+  settings_view.rows_clear(); // rows first, so the press-flash timer forgets its button
   lv_async_call(settings_screen_destroy_cb, nullptr);
 }
 
@@ -3780,7 +3330,7 @@ static void settings_screen_ensure() {
   bind_topbar_labels(ui_TopBar8);
   nav_attach_chrome(ui_MenuKey7, ui_MenuOverlay7, ui_DriveBand7);
   bind_to_drive_blocked_cause(ui_ErrorBanner6, setting_warning_observer);
-  lv_subject_add_observer_obj(&setting_page_subject, setting_warning_observer, ui_ErrorBanner6,
+  lv_subject_add_observer_obj(settings_view.page(), setting_warning_observer, ui_ErrorBanner6,
                               nullptr);
   lv_obj_add_event_cb(ui_SettingsScreen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, nullptr);
   lv_obj_add_event_cb(ui_SettingsScreen, setting_screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED,
@@ -4786,20 +4336,11 @@ extern "C" void app_main(void) {
   // (settings_screen_ensure). The seat values it steps are initialised further
   // up, with the seat screen that shares them.
 
-  lv_subject_init_int(&actuator_reject_subject, kActuatorRejectNone);
-  actuator_reject_timer =
-      lv_timer_create(actuator_reject_clear_cb, kActuatorRejectFlashMs, nullptr);
-  lv_timer_pause(actuator_reject_timer);
-  press_flash_timer = lv_timer_create(press_flash_cb, kPressFlashMs, nullptr);
-  lv_timer_pause(press_flash_timer);
-  setting_group = lv_group_create();
-  for (lv_subject_t &position : motor_position) {
-    lv_subject_init_int(&position, kValueUnknown);
-  }
-  lv_timer_create(motor_jog_poll_cb, kMotorJogResendMs, nullptr);
+  settings_view.init();
+  motor_rows.init();
 
   // Initialised before the screen's warning panel ever binds to it.
-  lv_subject_init_int(&setting_page_subject, SETTINGS_PAGE_UI);
+  lv_subject_init_int(settings_view.page(), SETTINGS_PAGE_UI);
 
   // SCREEN BRIGHTNESS no longer needs a button of its own: "UI Settings" in
   // the burger menu opens page 0, which is that page (setting_page_open(0) in

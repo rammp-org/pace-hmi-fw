@@ -40,7 +40,7 @@ void hmi::ui::for_each_descendant(lv_obj_t *root, void (*visit)(lv_obj_t *obj, v
 // LV_EVENT_DEFOCUSED to -, and lv_obj_event strips LV_STATE_FOCUSED on that
 // event, so a button inside a still-focused row dropped out of the focused
 // theme. Nothing inside a row should have a focus life of its own, so the flag
-// comes off every descendant and setting_focus_cb is left as the only writer
+// comes off every descendant and row_focus_cb is left as the only writer
 // of LV_STATE_FOCUSED in there. Descendants only: the row itself has to stay
 // click-focusable, because that is how a tap on it reaches its group.
 void hmi::ui::clear_click_focusable_recursive(lv_obj_t *obj) {
@@ -63,6 +63,10 @@ void hmi::ui::set_focused_recursive(lv_obj_t *obj, bool focused) {
   };
   set(obj, &focused);
   for_each_descendant(obj, set, &focused);
+}
+
+void hmi::ui::row_focus_cb(lv_event_t *e) {
+  set_focused_recursive(lv_event_get_target_obj(e), lv_event_get_code(e) == LV_EVENT_FOCUSED);
 }
 
 namespace {

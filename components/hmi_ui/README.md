@@ -9,6 +9,8 @@ and are tested on the host.
 | `hmi_ui/button_grid.hpp` | `ButtonGrid`: a page of buttons the joystick walks (the seat pages, the PIN pad). The walk is `grid_step` in `hmi_models` |
 | `hmi_ui/seat_view.hpp` | `SeatView`: the seat screen's function buttons and its adjustment page |
 | `hmi_ui/nav_port.hpp` | `NavPort`: what a view may ask of navigation |
+| `hmi_ui/settings_view.hpp` | `SettingsView`: the settings and actuators pages, and their -/+ rows |
+| `hmi_ui/motor_rows.hpp` | `MotorRows`: the actuators page's motor rows, and their hold-to-run jog |
 | `hmi_ui/bench_pin_view.hpp` | `BenchPinView`: the PIN screen in front of the bench tools. The entry is `PinModel` in `hmi_models` |
 | `hmi_ui/status_band_view.hpp` | `StatusBandView`: the DRIVE and STATE cells of every screen's band |
 | `hmi_ui/rtps_label_view.hpp` | `RtpsLabelView`: the top bar's RTPS label, its colour and its blink |
