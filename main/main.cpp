@@ -45,7 +45,6 @@
 #include "sample_ui_home.h"
 
 #include "button.hpp"
-#include "joystick.hpp"
 #include "keypad_input.hpp"
 #include "oneshot_adc.hpp"
 
@@ -97,6 +96,8 @@
 #include "rtps_comms.hpp"
 #include "selftest.hpp"
 #include "settings.hpp"
+#include "stick/button_edges.hpp"
+#include "stick/stick_pipeline.hpp"
 #include "storage.hpp"
 
 #include "esp_heap_caps.h"
@@ -277,10 +278,11 @@ static bool button_ends_mode() { return stick_takes_over.load() || push_assist.l
 // push_assist_poll does, on the LVGL task.
 static std::atomic<bool> push_assist_refused_input{false};
 
-// Whether the stick button's current press began in a mode it ends (button_ends_mode).
-// That press is spent on ending it: it still reaches the MIB, but it neither selects
-// nor counts as a hold, even once the MIB is back in IDLE, until it is let go. LVGL lock.
-static bool button_takes_over = false;
+// What each edge of the stick button means. A press that began in a mode it ends
+// (button_ends_mode) is spent on ending it: it still reaches the MIB, but it neither
+// selects nor counts as a hold, even once the MIB is back in IDLE, until it is let go.
+// LVGL lock.
+static constinit hmi::stick::ButtonEdges button_edges;
 // Which topic the stick moves the seat on right now (SeatControlScreen).
 // SeatControlScreen up, the menu shut and the MIB idle; NONE otherwise. Written by
 // nav_update_stick_gate like stick_drives, read by the ADC task.
@@ -372,57 +374,6 @@ static constinit hmi::ui::NavView nav_view({
                           hmi::ui::NavView::screen_name(screen));
         },
 });
-
-/////////////////////////////////////////////////////////////////////////////
-// Joystick mapping
-//
-// How far each axis travels is measured per unit (joystick_cal.cpp, the
-// CALIBRATE button on the JoystickTest screen). What is done with that travel
-// is fixed here.
-/////////////////////////////////////////////////////////////////////////////
-
-// X/Y are one circular gimbal, so their per-axis deadbands are 0 and the
-// deadzone lives on the vector radius instead. The APEM HF44S10 has a square
-// gate, but the output stays CIRCULAR: a corner reads ~(0.71, 0.71) rather
-// than (1, 1), so the MCB never sees a speed above 1.
-static constexpr float kStickCenterDeadzoneRadius = 0.10f;
-static constexpr float kStickRangeDeadzone = 0.05f;
-// Twist is a separate pot on its own axis, so it carries its own deadbands.
-static constexpr float kTwistCenterDeadbandMv = 60.0f;
-static constexpr float kTwistRangeDeadbandMv = 40.0f;
-
-// AXIS WIRING: the gimbal pots are cross-wired relative to the channel names.
-// ADC1_CH1 (GPIO17) is the HORIZONTAL axis and reads higher to the right, so
-// it feeds the joystick's X with no inversion. ADC1_CH0 (GPIO16) is the
-// VERTICAL axis and reads *lower* moving up, so it feeds Y with invert_output
-// — after which +Y is up, as the rest of the code assumes. Twist reads higher
-// clockwise. Fixed here so every consumer (UI bars, the keypad, RTPS)
-// sees correct axes without compensating itself; joystick_cal.cpp's step
-// prompts rely on the same directions.
-static espp::FloatRangeMapper::Config stick_horizontal_config(const JoystickCal &cal) {
-  const JoystickAxisCal &a = cal[JOY_HORIZONTAL];
-  return {.center = a.center_mv, .minimum = a.min_mv, .maximum = a.max_mv};
-}
-
-static espp::FloatRangeMapper::Config stick_vertical_config(const JoystickCal &cal) {
-  const JoystickAxisCal &a = cal[JOY_VERTICAL];
-  return {.center = a.center_mv, .minimum = a.min_mv, .maximum = a.max_mv, .invert_output = true};
-}
-
-static espp::FloatRangeMapper::Config stick_twist_config(const JoystickCal &cal) {
-  const JoystickAxisCal &a = cal[JOY_TWIST];
-  return {.center = a.center_mv,
-          .center_deadband = kTwistCenterDeadbandMv,
-          .minimum = a.min_mv,
-          .maximum = a.max_mv,
-          .range_deadband = kTwistRangeDeadbandMv};
-}
-
-static void stick_apply_cal(espp::Joystick &stick, const JoystickCal &cal) {
-  stick.set_calibration(stick_horizontal_config(cal), stick_vertical_config(cal),
-                        kStickCenterDeadzoneRadius, kStickRangeDeadzone);
-  stick.set_z_calibration(stick_twist_config(cal));
-}
 
 /////////////////////////////////////////////////////////////////////////////
 // TopBar RTPS indicator
@@ -651,12 +602,12 @@ static void bind_topbar_labels(lv_obj_t *bar) {
 //
 // "Select" -- the keypad's ENTER, which clicks whatever the joystick has
 // focused -- fires on RELEASE, and only for a press shorter than
-// kSelectMaxUs. The same button is held to stop driving and to start a
+// SELECT_MAX_US. The same button is held to stop driving and to start a
 // calibration, and a select on the press edge would have clicked the focused
 // control (on the Drive screen: opened the menu) at the start of every hold.
-// kSelectMaxUs is a hold's grace period, so a press short enough to select
+// SELECT_MAX_US is a hold's grace period, so a press short enough to select
 // never starts a hold filling, and one long enough to fill never selects.
-static constexpr int64_t kSelectMaxUs = 500 * 1000; // == hmi::ui::HOLD_GRACE_MS
+static_assert(hmi::stick::SELECT_MAX_US == int64_t{hmi::ui::HOLD_GRACE_MS} * 1000);
 static void stick_button_edge(bool active) {
   // lv_subject_set_int runs the observers synchronously on this task, and they
   // touch widgets, so this needs the LVGL lock
@@ -670,22 +621,15 @@ static void stick_button_edge(bool active) {
   joy_button_pressed.store(active);
 
   const int64_t now = esp_timer_get_time();
-  static int64_t pressed_at_us = 0;
-  if (active) {
-    pressed_at_us = now;
-    button_takes_over = button_ends_mode();
-    if (push_assist.load() && !drive_start_button.load()) {
-      push_assist_refused_input.store(true); // the stick ends it, not the button
-    }
-  } else if (!button_takes_over && now - pressed_at_us < kSelectMaxUs) {
+  const auto edge =
+      active ? button_edges.press(now, button_ends_mode()) : button_edges.release(now);
+  if (active && push_assist.load() && !drive_start_button.load()) {
+    push_assist_refused_input.store(true); // the stick ends it, not the button
+  }
+  if (edge.select) {
     select_key.store(true);
   }
-
-  // only the counter is debounced. espp's GPIO glitch filters are ns-scale and
-  // do nothing against millisecond-scale mechanical bounce.
-  static int64_t last_press_us = 0;
-  if (active && (now - last_press_us) > 30000) {
-    last_press_us = now;
+  if (edge.count) {
     lv_subject_set_int(joystick_view.count(), lv_subject_get_int(joystick_view.count()) + 1);
   }
 }
@@ -758,7 +702,7 @@ static bool joy_up_armed = true; // the stick held forward, the other way to dri
 // The stick's own button. Reads the level the button callback mirrors out, not
 // the edge-latched select_key: a hold gesture needs to know the button is still
 // down, and select_key is consumed by the first indev read after the press.
-static bool joy_button_held() { return joy_button_pressed.load() && !button_takes_over; }
+static bool joy_button_held() { return joy_button_pressed.load() && !button_edges.spent(); }
 
 // The stick held forward. joy_key is the Schmitt-triggered level the keypad reads,
 // so the thresholds (Stick sensitivity) stay in one place, a diagonal resolves to
@@ -1803,6 +1747,85 @@ static void init_cues(const hmi::feedback::Haptics::Config &haptics_config) {
   haptics = &motor;
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// The stick's cycle (components/stick) and the rest of this file
+/////////////////////////////////////////////////////////////////////////////
+static_assert(hmi::stick::SENSITIVITY_MIN == SETTINGS_STICK_SENSITIVITY_MIN &&
+              hmi::stick::SENSITIVITY_MAX == SETTINGS_STICK_SENSITIVITY_MAX);
+static_assert(static_cast<int>(hmi::stick::SeatTarget::NONE) == static_cast<int>(SeatStick::NONE) &&
+              static_cast<int>(hmi::stick::SeatTarget::SEAT) == static_cast<int>(SeatStick::SEAT) &&
+              static_cast<int>(hmi::stick::SeatTarget::SWIVEL) ==
+                  static_cast<int>(SeatStick::SWIVEL));
+
+static hmi::stick::CalibrationMv stick_calibration(const JoystickCal &cal) {
+  const auto axis = [&cal](size_t i) -> hmi::stick::AxisCalMv {
+    return {.min_mv = cal[i].min_mv, .center_mv = cal[i].center_mv, .max_mv = cal[i].max_mv};
+  };
+  return {
+      .horizontal = axis(JOY_HORIZONTAL), .vertical = axis(JOY_VERTICAL), .twist = axis(JOY_TWIST)};
+}
+
+// What StickPipeline::cycle reads and writes; each call is explained there. The stick task's.
+struct StickIo {
+  using Position = hmi::stick::Position;
+  espp::SimpleLowpassFilter &twist_lowpass;
+
+  static rammp::Buttons buttons(bool pressed) {
+    return pressed ? rammp::Buttons::JOYSTICK : rammp::Buttons::NONE;
+  }
+
+  std::optional<hmi::stick::CalibrationMv> take_new_calibration() {
+    const auto cal = joystick_cal_take_new();
+    return cal ? std::optional(stick_calibration(*cal)) : std::nullopt;
+  }
+  float smooth_twist_mv(float mv) { return twist_lowpass(mv); }
+  void note_raw_mv(float h, float v, float twist) { joystick_cal_note_raw(h, v, twist); }
+  bool calibrating() { return joystick_cal_running(); }
+  bool swap() { return stick_swap.load(); }
+  bool invert_x() { return stick_invert_x.load(); }
+  bool invert_y() { return stick_invert_y.load(); }
+  int sensitivity() { return stick_sensitivity.load(); }
+  bool ends_mode() { return stick_ends_mode(); }
+  bool push_assist() { return ::push_assist.load(); }
+  bool start_is_button() { return drive_start_button.load(); }
+  void refuse_push() { push_assist_refused_input.store(true); }
+  uint32_t key() { return joy_key.load(); }
+  uint32_t remote_key() { return ::remote_key.load(); }
+  void set_key(uint32_t key) { joy_key.store(key); }
+  void set_flick(uint32_t key) { joy_flick.store(key); }
+  // lv_subject_set_int runs the bar's observer callback synchronously,
+  // which touches the widget, so it needs the LVGL lock. Tried, not
+  // waited for: the UI holds it for a whole frame (a full redraw is
+  // ~100 ms, more with Flip screen), and the stick's path to the MCB
+  // must not queue behind a render. A busy UI just gets the bars
+  // one cycle later.
+  void show(const Position &p) {
+    std::unique_lock<std::recursive_mutex> lock(lvgl_mutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+      lv_subject_set_int(joystick_view.x(), static_cast<int32_t>(p.x * 100.0f));
+      lv_subject_set_int(joystick_view.y(), static_cast<int32_t>(p.y * 100.0f));
+      lv_subject_set_int(joystick_view.twist(), static_cast<int32_t>(p.twist * 100.0f));
+    }
+  }
+  void centred() { stick_wait_centre.store(false); }
+  bool button_pressed() { return joy_button_pressed.load(); }
+  void exit_push_assist() { push_assist_exit(); }
+  bool takes_over() { return stick_takes_over.load(); }
+  bool drives() { return stick_drives.load(); }
+  bool wait_centre() { return stick_wait_centre.load(); }
+  // Quiet no-op until RTPS is up and a subscriber is discovered.
+  bool publish(const Position &p, bool pressed) {
+    return rtps_comms_publish_adc(p.x, p.y, p.twist, buttons(pressed));
+  }
+  hmi::stick::SeatTarget seat_target() {
+    return static_cast<hmi::stick::SeatTarget>(stick_seat.load());
+  }
+  void publish_seat(hmi::stick::SeatTarget target, const Position &p, bool pressed) {
+    rtps_comms_publish_seat_stick(static_cast<SeatStick>(target), p.x, p.y, p.twist,
+                                  buttons(pressed));
+  }
+};
+
 extern "C" void app_main(void) {
   // First, so the LogScreen has everything printed from here on - including
   // what the tasks started below print.
@@ -2814,18 +2837,13 @@ extern "C" void app_main(void) {
   // in raw mV. Measured per unit by CALIBRATE on the JoystickTest screen and
   // kept in flash (joystick_cal.cpp); these ideal-divider values are only what
   // a unit that was never calibrated runs on, and WILL be off on real hardware.
-  // How the travel is mapped (deadzones, axis wiring) is under "Joystick
-  // mapping" at the top of this file.
+  // How the travel is mapped (deadzones, axis wiring) is in components/stick.
   static constexpr JoystickAxisCal kIdealAxis{
       .min_mv = 0.0f, .center_mv = 1650.0f, .max_mv = 3300.0f};
   const JoystickCal joystick_cal = joystick_cal_load({kIdealAxis, kIdealAxis, kIdealAxis});
-  static espp::Joystick stick({.x_calibration = stick_horizontal_config(joystick_cal),
-                               .y_calibration = stick_vertical_config(joystick_cal),
-                               .z_calibration = stick_twist_config(joystick_cal),
-                               .type = espp::Joystick::Type::CIRCULAR,
-                               .center_deadzone_radius = kStickCenterDeadzoneRadius,
-                               .range_deadzone = kStickRangeDeadzone,
-                               .log_level = espp::Logger::Verbosity::WARN});
+  static hmi::stick::StickPipeline stick(
+      stick_calibration(joystick_cal),
+      {.up = LV_KEY_UP, .down = LV_KEY_DOWN, .right = LV_KEY_RIGHT, .left = LV_KEY_LEFT});
 
   // customization knobs: sampling/LVGL/RTPS cadence, and how often the serial
   // line is printed. The log is divided down because 30 lines/s is the
@@ -2841,6 +2859,7 @@ extern "C" void app_main(void) {
   // add no lag. The 16 reads of a cycle take ~4 ms (p95 6 ms) of its 33 ms.
   static constexpr int kXyOversample = 4;
   static espp::SimpleLowpassFilter twist_lowpass({.time_constant = 0.08f});
+  static StickIo stick_io{twist_lowpass};
   // The mean of `count` fresh reads of one channel; empty if every read failed.
   auto read_mean_mv = [](espp::OneshotAdc &reader, const espp::AdcConfig &channel,
                          int count) -> std::optional<float> {
@@ -2858,7 +2877,7 @@ extern "C" void app_main(void) {
     return sum / static_cast<float>(reads);
   };
   auto adc_task_fn = [read_mean_mv](std::mutex &m, std::condition_variable &cv) {
-    // see the AXIS WIRING note at the calibrations: CH1 is horizontal, CH0 is
+    // see AXIS WIRING at hmi::stick::CalibrationMv: CH1 is horizontal, CH0 is
     // vertical
     auto vert_mv = read_mean_mv(xy_adc, vert_channel, kXyOversample);   // ADC1_CH0 (GPIO16)
     auto horiz_mv = read_mean_mv(xy_adc, horiz_channel, kXyOversample); // ADC1_CH1 (GPIO17)
@@ -2872,172 +2891,9 @@ extern "C" void app_main(void) {
       }
     }
 
-    bool adc_published = false;
-    if (vert_mv && horiz_mv && twist_mv) {
-      // A calibration run just finished: switch to it here, between two
-      // samples, on the task that owns the stick.
-      if (auto cal = joystick_cal_take_new()) {
-        stick_apply_cal(stick, *cal);
-      }
-      const float twist_smoothed = twist_lowpass(*twist_mv);
-      joystick_cal_note_raw(*horiz_mv, *vert_mv, twist_smoothed);
-      // While a calibration run owns the stick nothing downstream may act on
-      // it: the user is being told to push it to every end in turn.
-      const bool calibrating = joystick_cal_running();
-
-      // raw mV -> calibrated [-1,1] per axis: circular deadzone on the X/Y
-      // gimbal, twist mapped independently by its own range mapper. X is the
-      // horizontal channel, Y the vertical one (inverted, see "Joystick
-      // mapping").
-      stick.update(*horiz_mv, *vert_mv, twist_smoothed);
-      // The stick as mounted: UI Settings can swap its axes and mirror either
-      // one. Applied here, once, so the bars, the UI keys and the MCB all get
-      // the same stick. Swap first, then mirror, so "mirror left/right" always
-      // means the direction the user pushes, whatever the swap did.
-      float stick_x = stick.x();
-      float stick_y = stick.y();
-      if (stick_swap.load()) {
-        std::swap(stick_x, stick_y);
-      }
-      if (stick_invert_x.load()) {
-        stick_x = -stick_x;
-      }
-      if (stick_invert_y.load()) {
-        stick_y = -stick_y;
-      }
-
-      // Analog -> keypad level. Schmitt trigger (engage past kKeyEngage, release
-      // below kKeyRelease) so the boundary can't chatter; between the two
-      // thresholds the previous state holds. The direction is recomputed every
-      // cycle, so rolling the stick from one direction to another re-aims
-      // without needing to pass through center. The larger component wins, so a
-      // diagonal resolves to one direction rather than two.
-      //
-      // How far the stick must go to count as a key is the UI Settings stick
-      // sensitivity, 1..10. stick.x()/y() are rescaled past the circular dead
-      // zone -- 0 at its edge, 1 at the gate -- so the thresholds are fractions
-      // of the travel OUTSIDE it: level 1 engages at 0.30 (about 36% of the
-      // full throw), level 10 at 0.01, the moment the stick leaves the dead
-      // zone, and the default 9 at ~0.04 (about 14%; it was 0.06, and 0.20
-      // before that). Release is half the engage, so the key lets go on the
-      // way back rather than chattering at the boundary. The dead zone itself
-      // (kStickCenterDeadzoneRadius, shared with driving) is what keeps rest
-      // noise from engaging at any level.
-      const int level = std::clamp<int>(stick_sensitivity.load(), SETTINGS_STICK_SENSITIVITY_MIN,
-                                        SETTINGS_STICK_SENSITIVITY_MAX);
-      const float kKeyEngage = 0.30f - (level - 1) * (0.29f / 9.0f);
-      const float kKeyRelease = kKeyEngage * 0.5f;
-      {
-        static bool engaged = false;
-        static bool takes_over = false;
-        const bool was_engaged = engaged;
-        const float x = stick_x;
-        const float y = stick_y;
-        const float mag = std::max(std::abs(x), std::abs(y));
-        if (calibrating) {
-          engaged = false; // "hold LEFT" must not page the menus or exit
-        } else if (mag > kKeyEngage) {
-          engaged = true;
-        } else if (mag < kKeyRelease) {
-          engaged = false;
-        }
-        // Like the button: a push that began in a mode it ends (stick_ends_mode) is
-        // spent on ending it and moves no focus until the stick is let go.
-        if (!engaged) {
-          takes_over = false;
-        } else if (!was_engaged && stick_ends_mode()) {
-          takes_over = true;
-          if (push_assist.load() && drive_start_button.load()) {
-            push_assist_refused_input.store(true); // the button ends it, not the stick
-          }
-        }
-        const uint32_t was = joy_key.load();
-        if (remote_key.load() != 0) {
-          joy_key.store(remote_key.load());
-        } else if (!engaged || takes_over) {
-          joy_key.store(0);
-        } else if (std::abs(x) >= std::abs(y)) {
-          joy_key.store(x > 0 ? LV_KEY_RIGHT : LV_KEY_LEFT);
-        } else {
-          // +Y is up after the vertical axis's inversion, and up the list is prev
-          joy_key.store(y > 0 ? LV_KEY_UP : LV_KEY_DOWN);
-        }
-        // A fresh engage (or a re-aim) is latched for the keypad; see joy_flick.
-        if (const uint32_t now = joy_key.load(); now != 0 && now != was) {
-          joy_flick.store(now);
-        }
-      }
-      {
-        // lv_subject_set_int runs the bar's observer callback synchronously,
-        // which touches the widget, so it needs the LVGL lock. Tried, not
-        // waited for: the UI holds it for a whole frame (a full redraw is
-        // ~100 ms, more with Flip screen), and the stick's path to the MCB
-        // below must not queue behind a render. A busy UI just gets the bars
-        // one cycle later.
-        std::unique_lock<std::recursive_mutex> lock(lvgl_mutex, std::try_to_lock);
-        if (lock.owns_lock()) {
-          lv_subject_set_int(joystick_view.x(), static_cast<int32_t>(stick_x * 100.0f));
-          lv_subject_set_int(joystick_view.y(), static_cast<int32_t>(stick_y * 100.0f));
-          lv_subject_set_int(joystick_view.twist(), static_cast<int32_t>(stick.z() * 100.0f));
-        }
-      }
-
-      // send the MCB the same calibrated -1..+1 values the bars show (+Y
-      // forward, deadzones applied), so it needs no calibration of its own.
-      // Centred whenever the stick is doing something else: while a
-      // calibration run sweeps it, and whenever it is walking the UI rather
-      // than driving -- any screen but Drive, or Drive with the menu open
-      // (stick_drives). Drive stays ACTIVE across the menu and the other
-      // screens, as the spec draws it, so this is what keeps a push meant for
-      // the next row from moving the chair. The bars keep moving, to show the
-      // stick is being read. Quiet no-op until RTPS is up and a subscriber is
-      // discovered. In AUTONOMOUS the stick goes out whatever the screen, even
-      // mid-calibration: there it only ever stops the chair (stick_takes_over).
-      // And centred after a request to drive until the stick has come back to its
-      // dead zone (exactly 0 there), so a push still held from the Locked screen
-      // never becomes a drive (stick_wait_centre).
-      if (stick_x == 0.0f && stick_y == 0.0f) {
-        stick_wait_centre.store(false);
-      }
-      // PUSH_ASSIST ends on the input "Start driving" names: any stick movement out of
-      // its dead zones (every axis reads exactly 0 inside them), or the button. The MIB
-      // does not read the stick in push assist, so the HMI asks it to leave.
-      if (push_assist.load()) {
-        const bool moved = stick_x != 0.0f || stick_y != 0.0f || stick.z() != 0.0f;
-        if (drive_start_button.load() ? joy_button_pressed.load() : moved) {
-          push_assist_exit();
-        }
-      }
-      const bool neutral = !stick_takes_over.load() &&
-                           (calibrating || !stick_drives.load() || stick_wait_centre.load());
-      adc_published = rtps_comms_publish_adc(
-          neutral ? 0.0f : stick_x, neutral ? 0.0f : stick_y, neutral ? 0.0f : stick.z(),
-          joy_button_pressed.load() ? rammp::Buttons::JOYSTICK : rammp::Buttons::NONE);
-
-      // On SeatControlScreen the stick goes to the seat or the swivel instead, on
-      // that one's own topic, as it is. Only while it is up (stick_seat), then a
-      // centred stick kSeatStickStopSamples times, so the seat is told to stop
-      // rather than left to time out on a stream that just ended.
-      {
-        const rammp::Buttons buttons =
-            joy_button_pressed.load() ? rammp::Buttons::JOYSTICK : rammp::Buttons::NONE;
-        static constexpr int kSeatStickStopSamples = 10; // ~1/3 s at kAdcUpdatePeriod
-        static SeatStick moving = SeatStick::NONE;       // the topic last sent a live stick
-        static int stop_left = 0;
-        const SeatStick target = calibrating ? SeatStick::NONE : stick_seat.load();
-        if (target != SeatStick::NONE) {
-          if (moving != SeatStick::NONE && moving != target) {
-            rtps_comms_publish_seat_stick(moving, 0.0f, 0.0f, 0.0f, rammp::Buttons::NONE);
-          }
-          rtps_comms_publish_seat_stick(target, stick_x, stick_y, stick.z(), buttons);
-          moving = target;
-          stop_left = kSeatStickStopSamples;
-        } else if (stop_left > 0) {
-          rtps_comms_publish_seat_stick(moving, 0.0f, 0.0f, 0.0f, rammp::Buttons::NONE);
-          stop_left--;
-        }
-      }
-    }
+    // The stick's maths, the key, and what goes out to the MCB (components/stick).
+    const bool adc_published = stick.cycle(
+        stick_io, {.horizontal_mv = horiz_mv, .vertical_mv = vert_mv, .twist_mv = twist_mv});
     // Every cycle, valid or not: the self test measures the loop's cadence and
     // how often a read fails, as well as the values. A no-op unless a run is
     // capturing. X is the horizontal channel, as everywhere above.

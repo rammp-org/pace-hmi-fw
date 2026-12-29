@@ -3,7 +3,7 @@
   "files": {
     "components/feedback/src/click_sound.cpp": {
       "lines": 100.0,
-      "branches": 86.67
+      "branches": 96.3
     },
     "components/fw_core/TOTAL": {
       "lines": 98.6,
@@ -51,19 +51,31 @@
     },
     "components/joystick_cal/src/cal_record.cpp": {
       "lines": 94.34,
-      "branches": 73.75
+      "branches": 98.33
     },
     "components/joystick_cal/src/cal_run.cpp": {
       "lines": 98.66,
-      "branches": 93.55
+      "branches": 95.87
     },
     "components/settings/src/settings.cpp": {
       "lines": 97.92,
-      "branches": 67.86
+      "branches": 100.0
+    },
+    "components/stick/include/stick/button_edges.hpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "components/stick/include/stick/stick_pipeline.hpp": {
+      "lines": 100.0,
+      "branches": 100.0
+    },
+    "components/stick/src/stick_pipeline.cpp": {
+      "lines": 100.0,
+      "branches": 100.0
     },
     "main/joystick_cal.cpp": {
       "lines": 96.18,
-      "branches": 62.88
+      "branches": 87.37
     }
   }
 }
