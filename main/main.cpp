@@ -18,7 +18,6 @@
 #include <mutex>
 #include <optional>
 #include <stdlib.h>
-#include <sys/time.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -42,9 +41,9 @@
 
 #include "button.hpp"
 #include "keypad_input.hpp"
-#include "oneshot_adc.hpp"
 
 #include "actions_spec.h"
+#include "board_init.hpp"
 #include "boot_logo.h"
 #include "drive_session/drive_session.hpp"
 #include "health.hpp"
@@ -95,7 +94,9 @@
 #include "settings.hpp"
 #include "stick/button_edges.hpp"
 #include "stick/stick_pipeline.hpp"
+#include "stick_adc.hpp"
 #include "storage.hpp"
+#include "wall_clock.hpp"
 
 #include "esp_heap_caps.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -565,51 +566,11 @@ static void brightness_step() {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-// TopBar clock
-//
-// The MIB sends Unix time plus its UTC offset in every MibStatus. It sets the
-// system clock and the RTC, so the time keeps running through a lost link, and
-// across a reboot without the MIB. Clock1 on every TopBar shows the system
-// clock. No TZ is set, so the system clock simply holds the local wall time the
-// MIB reported and nothing converts again.
+// TopBar
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr int64_t kClockMaxDriftS = 2; // disagree by more and the MCB wins
-static std::atomic<bool> clock_valid{false};
-
-// Any task.
-static void clock_set(const std::tm &local) {
-  std::tm copy = local;
-  const timeval tv{.tv_sec = mktime(&copy), .tv_usec = 0};
-  settimeofday(&tv, nullptr);
-  clock_valid = true;
-}
-
-// RTPS receive task.
-static void clock_note_mcb_time(const rammp::MibStatus &status) {
-  if (status.epoch_s <= 0) {
-    return; // 0: the MCB does not know the time
-  }
-  // epoch_s is UTC; the TopBar shows the wall clock where the chair is, so the
-  // MIB's own offset comes off the wire with it. TZ is unset, which makes
-  // localtime_r and mktime the identity, so the system clock holds local time.
-  const time_t mcb =
-      static_cast<time_t>(status.epoch_s + static_cast<int64_t>(status.utc_offset_min) * 60);
-  std::tm t{};
-  if (localtime_r(&mcb, &t) == nullptr || !hmi::format::clock_plausible(t)) {
-    return;
-  }
-  if (clock_valid && std::llabs(static_cast<int64_t>(mcb - time(nullptr))) <= kClockMaxDriftS) {
-    return;
-  }
-  clock_set(t);
-  static espp::Logger clock_logger({.tag = "clock", .level = espp::Logger::Verbosity::INFO});
-  if (espp::M5StackTab5::get().set_rtc_time(t)) {
-    clock_logger.info("set from the MCB: {:%Y-%m-%d %H:%M:%S}", t);
-  } else {
-    clock_logger.warn("set from the MCB, but the RTC write failed");
-  }
-}
+// The time, from the RTC and then the MIB; shown on every TopBar.
+static constinit WallClock wall_clock;
 
 // The TopBar's link label: what RTPS runs over. The design's "BT · WI-FI" is only
 // a placeholder; it is set from the setting before rtps_comms_start, then from the
@@ -620,7 +581,7 @@ static const char *link_text(NetLink link) {
 }
 
 // One instance of each serves every TopBar; bound from app_main and the screens built on demand.
-static constinit hmi::ui::TopBarView topbar_view({.clock_valid = &clock_valid});
+static constinit hmi::ui::TopBarView topbar_view({.clock_valid = wall_clock.valid()});
 static constinit hmi::ui::BatteryView battery_view({.now_us = esp_timer_get_time});
 
 static void bind_topbar_labels(lv_obj_t *bar) {
@@ -1531,71 +1492,12 @@ struct StickIo {
   }
 };
 
-extern "C" void app_main(void) {
-  // First, so the LogScreen has everything printed from here on - including
-  // what the tasks started below print.
-  log_capture_start();
-  health_boot(); // why the chip reset, and the boot count
-  espp::Logger logger({.tag = "M5Stack Tab5 Example", .level = espp::Logger::Verbosity::INFO});
-  logger.info("Starting example!");
-
-  //! [m5stack tab5 example]
+// The IO expanders, the panel, and LVGL drawing into it. False if the board cannot go on.
+// `direct_render`: whether LVGL draws into the panel's own buffers, for the self test.
+static bool init_display(espp::Logger &logger, bool &direct_render) {
   espp::M5StackTab5 &tab5 = espp::M5StackTab5::get();
-  logger.info("Running on M5Stack Tab5");
-
-  // first let's get the internal i2c bus and probe for all devices on the bus
-  logger.info("Probing internal I2C bus...");
-  auto &i2c = tab5.internal_i2c();
-  std::vector<uint8_t> found_addresses;
-  // 0x08..0x77 only: the rest are reserved, and a glitched ACK there once put
-  // 0x01 in this list, which the self test then reported as a lost device.
-  for (uint8_t address = 0x08; address <= 0x77; address++) {
-    if (i2c.probe_device(address)) {
-      found_addresses.push_back(address);
-    }
-  }
-  logger.info("Found devices at addresses: {::#02x}", found_addresses);
-
-  // DRV2605 haptic motor driver, armed with the 1 s waveform the HAPTIC TEST
-  // settings row plays (the button is wired up after ui_init() below).
-  init_cues({.i2c = i2c, .boot_log = logger});
-
-  // DA7280 haptic driver bring-up test (raw register read, no driver yet)
-  hmi::feedback::test_da7280(logger, i2c, found_addresses);
-
-  // DA7280 driver functional test (Da7280 driver class, DRO mode)
-  hmi::feedback::test_da7280_functional(logger, i2c);
-
-  // Initialize the IO expanders
-  logger.info("Initializing IO expanders...");
-  if (!tab5.initialize_io_expanders()) {
-    logger.error("Failed to initialize IO expanders!");
-    return;
-  }
-
-  // EXT5V_EN (0x43 P2) is asserted by the expander's default output mask; read it
-  // back to confirm the M5-Bus / 2.54-10P / HY2.0-4P 5V rail is live
-  auto ext_5v = tab5.get_io_expander_output(0x43, 2);
-  logger.info("EXT_5V_EN: {}", ext_5v ? (*ext_5v ? "enabled" : "DISABLED") : "read failed");
-
-  logger.info("Initializing lcd...");
-  // initialize the LCD
-  if (!tab5.initialize_lcd()) {
-    logger.error("Failed to initialize LCD!");
-    return;
-  }
-
-  // Query LCD controller
-  const char *controller_name = tab5.get_display_controller_name();
-  logger.info(controller_name);
-
-  // initialize the display with full-screen draw buffers (the vendored BSP in
-  // components/m5stack-tab5 allocates them in PSRAM)
-  logger.info("Initializing display...");
-  auto pixel_buffer_size = tab5.display_width() * tab5.display_height();
-  if (!tab5.initialize_display(pixel_buffer_size)) {
-    logger.error("Failed to initialize display!");
-    return;
+  if (!board_init_panel(logger)) {
+    return false;
   }
 
   // Switch LVGL to DIRECT render mode over the panel's own frame buffers. The
@@ -1604,7 +1506,6 @@ extern "C" void app_main(void) {
   // as real frame buffers (tracking dirty areas across both) so a flush is a
   // vsync-gated flip (see DisplayFlip) rather than a copy. DIRECT requires
   // rotation 0, which is what this panel runs at.
-  bool direct_render = false; // reported by the self test
   {
     void *fb0 = nullptr;
     void *fb1 = nullptr;
@@ -1636,94 +1537,29 @@ extern "C" void app_main(void) {
     fps_meter.attach(lv_display_get_default());
     logger.info("FPS instrumentation enabled (stress={})", kFpsStress);
   }
+  return true;
+}
 
-  auto touch_callback = [&](const auto &touch) {
-    // NOTE: since we're directly using the touchpad data, and not using the
-    // TouchpadInput + LVGL, we'll need to ensure the touchpad data is
-    // converted into proper screen coordinates instead of simply using the
-    // raw values.
-    static auto previous_touchpad_data = tab5.touchpad_convert(touch);
-    auto touchpad_data = tab5.touchpad_convert(touch);
-    if (touchpad_data != previous_touchpad_data) {
-      logger.debug("Touch: {}", touchpad_data);
-      previous_touchpad_data = touchpad_data;
+// The IMU, the SD card, the clock and the battery monitor. False if the board cannot go on.
+static bool init_sensors(espp::Logger &logger) {
+  return board_init_imu_and_sdcard(logger) && wall_clock.start(logger) &&
+         board_init_battery(logger);
+}
 
-      // play a click sound only on the press transition (release + re-touch
-      // required before it plays again)
-      static bool was_pressed = false;
-      bool is_pressed = touchpad_data.num_touch_points > 0;
-      if (is_pressed && !was_pressed) {
-        play_click();
-      }
-      was_pressed = is_pressed;
-    }
-  };
-
-  logger.info("Initializing IMU...");
-  // initialize the IMU
-  if (!tab5.initialize_imu()) {
-    logger.error("Failed to initialize IMU!");
-    return;
-  }
-
-  // initialize the uSD card
-  using SdCardConfig = espp::M5StackTab5::SdCardConfig;
-  SdCardConfig sdcard_config{};
-  if (!tab5.initialize_sdcard(sdcard_config)) {
-    logger.warn("Failed to initialize uSD card, there may not be a uSD card inserted!");
-  } else {
-    uint32_t size_mb = 0;
-    uint32_t free_mb = 0;
-    if (tab5.get_sd_card_info(&size_mb, &free_mb)) {
-      logger.info("uSD card size: {} MB, free space: {} MB", size_mb, free_mb);
-    } else {
-      logger.warn("Failed to get uSD card info");
-    }
-  }
-
-  logger.info("Initializing RTC...");
-  // initialize the RTC
-  if (!tab5.initialize_rtc()) {
-    logger.error("Failed to initialize RTC!");
-    return;
-  }
-
-  auto current_time = std::tm{};
-  if (!tab5.get_rtc_time(current_time)) {
-    logger.error("Failed to get RTC time");
-    return;
-  }
-
-  // The RTC holds the MCB's local time (see "TopBar clock"). One that lost
-  // power reads a date long gone; the clock then shows --:-- until the MCB
-  // sends the time.
-  if (hmi::format::clock_plausible(current_time)) {
-    clock_set(current_time);
-    logger.info("RTC time {:%Y-%m-%d %H:%M:%S}", current_time);
-  } else {
-    logger.warn("RTC not set ({:%Y-%m-%d}); the clock waits for the MCB", current_time);
-  }
-
-  logger.info("Initializing battery management...");
-  // initialize battery monitoring
-  if (!tab5.initialize_battery_monitoring()) {
-    logger.error("Failed to initialize battery monitoring!");
-    return;
-  }
-
-  // enable charging
-  tab5.set_charging_enabled(true);
-
+// The codec, and the board's own button (brightness). False if the board cannot go on.
+// `logger` must outlive the button.
+static bool init_sound_and_button(espp::Logger &logger) {
+  espp::M5StackTab5 &tab5 = espp::M5StackTab5::get();
   logger.info("Initializing sound...");
   // initialize the sound
   if (!tab5.initialize_audio()) {
     logger.error("Failed to initialize sound!");
-    return;
+    return false;
   }
 
   // Brightness control with button
   logger.info("Initializing button...");
-  auto button_callback = [&](const auto &state) {
+  auto button_callback = [&logger](const auto &state) {
     logger.info("Button state: {}", state.active);
     if (state.active) {
       brightness_step();
@@ -1732,9 +1568,13 @@ extern "C" void app_main(void) {
   if (!tab5.initialize_button(button_callback)) {
     logger.warn("Failed to initialize button");
   }
+  return true;
+}
 
+// Builds the SquareLine UI. Returns LVGL's own first screen, which it hides.
+static lv_obj_t *load_ui(espp::Logger &logger) {
   logger.info("Setting up LVGL UI...");
-  static lv_obj_t *const hidden_screen = lv_screen_active(); // LVGL's own first screen
+  lv_obj_t *const hidden_screen = lv_screen_active();
 
   // Load the SquareLine Studio UI. This creates every screen and makes
   // ui_BootScreen the active one.
@@ -1786,7 +1626,11 @@ extern "C" void app_main(void) {
   if (kFpsInstrument) {
     lv_screen_load(ui_DriveScreen);
   }
+  return hidden_screen;
+}
 
+// The saved settings, each applied as its subject gets its observer.
+static void init_settings() {
   // Saved settings (settings.cpp). The theme goes on before anything is drawn
   // (the boot overdraw pass further down runs after it, as it must: a theme
   // switch re-adds the fills that pass removes). The backlight is applied as
@@ -1831,7 +1675,10 @@ extern "C" void app_main(void) {
                             reinterpret_cast<void *>(static_cast<intptr_t>(param)));
   }
   brightness_view.start_save_timer(kBrightnessSaveDelayMs);
+}
 
+// The subjects the status readouts follow, at what is honest before the MIB has spoken.
+static void init_status() {
   joystick_view.init_bars();
 
   // MCB status labels. The joystick is a slave: until the MCB says otherwise
@@ -1865,6 +1712,34 @@ extern "C" void app_main(void) {
   // BenchMotorsScreen is destroyed a few lines after ui_init, so none of them is here.
   battery_view.init();
   topbar_view.init(link_text(static_cast<NetLink>(settings_get(SETTINGS_PARAM_NETWORK))));
+}
+
+// Why driving or a menu row was refused, on the screens that can say it.
+static void bind_banners() {
+  // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
+  // taking any observer already on it with it, and bind_mcb_lost_panel below watches
+  // this one so the drive screen can show a refused exit.
+  refusal_view.init();
+
+  refusal_view.bind_lost_panel(ui_ErrorBanner4); // DriveScreen
+  refusal_view.bind_lost_panel(ui_ErrorBanner1); // SeatScreen
+  // Initialised before the bind: the panel's observer reads it on its first
+  // run. LockedScreen's banner, because a refused unlock is what it reports
+  // (RefusalView::poll).
+  refusal_view.bind_refused_panel(ui_ErrorBanner2); // LockedScreen
+  // A refusal from the menu (Seat Functions, no MCB) can happen on any screen,
+  // so the screens whose banner has no other job say it too. Diagnostics and
+  // Skunk Works keep theirs down on purpose; Drive, Seat and Settings have
+  // their own causes to show.
+  refusal_view.bind_refused_panel(ui_ErrorBanner5);  // LogScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner10); // JoystickScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner11); // BenchGateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner9);  // UpdateScreen
+  refusal_view.bind_refused_panel(ui_ErrorBanner12); // InternetScreen
+}
+
+// Each screen's chrome and banners, and the poll that keeps them current.
+static void bind_screens() {
   struct ScreenChrome {
     lv_obj_t *bar;
     lv_obj_t *band;
@@ -1895,26 +1770,7 @@ extern "C" void app_main(void) {
   topbar_view.start_clock();
   battery_view.start_poll();
   drive_band.bind();
-  // Before the panels that observe it. lv_subject_init_int memzeroes the subject,
-  // taking any observer already on it with it, and bind_mcb_lost_panel below watches
-  // this one so the drive screen can show a refused exit.
-  refusal_view.init();
-
-  refusal_view.bind_lost_panel(ui_ErrorBanner4); // DriveScreen
-  refusal_view.bind_lost_panel(ui_ErrorBanner1); // SeatScreen
-  // Initialised before the bind: the panel's observer reads it on its first
-  // run. LockedScreen's banner, because a refused unlock is what it reports
-  // (RefusalView::poll).
-  refusal_view.bind_refused_panel(ui_ErrorBanner2); // LockedScreen
-  // A refusal from the menu (Seat Functions, no MCB) can happen on any screen,
-  // so the screens whose banner has no other job say it too. Diagnostics and
-  // Skunk Works keep theirs down on purpose; Drive, Seat and Settings have
-  // their own causes to show.
-  refusal_view.bind_refused_panel(ui_ErrorBanner5);  // LogScreen
-  refusal_view.bind_refused_panel(ui_ErrorBanner10); // JoystickScreen
-  refusal_view.bind_refused_panel(ui_ErrorBanner11); // BenchGateScreen
-  refusal_view.bind_refused_panel(ui_ErrorBanner9);  // UpdateScreen
-  refusal_view.bind_refused_panel(ui_ErrorBanner12); // InternetScreen
+  bind_banners();
   // Diagnostics readings, and whether they are live: before the poll timer
   // that keeps the latter current, and before any RTPS sample can land.
   diagnostics_view.init_subjects();
@@ -1934,7 +1790,42 @@ extern "C" void app_main(void) {
                           haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
                           play_click();
                         }});
+}
 
+// The stick as LVGL sees it: at most one arrow key held, and the button as Enter.
+// On the LVGL task, under its lock.
+static void read_stick_keys(bool *up, bool *down, bool *left, bool *right, bool *enter,
+                            bool *escape) {
+  // While the self-test overlay is up it owns the stick: nothing reaches
+  // the screens behind it, and the stick button closes it once the run
+  // has finished. This read runs on the LVGL task, under its lock.
+  if (selftest_ui_visible()) {
+    *left = *right = *up = *down = *enter = *escape = false;
+    if (select_key.exchange(false)) {
+      selftest_ui_dismiss();
+    }
+    return;
+  }
+  uint32_t key = joy_key.load(); // held, so LVGL can repeat it
+  const uint32_t flick = joy_flick.exchange(0);
+  if (key == 0) {
+    key = flick; // pressed for this one read, released on the next
+  }
+  *left = key == LV_KEY_LEFT;
+  *right = key == LV_KEY_RIGHT;
+  *up = key == LV_KEY_UP;
+  *down = key == LV_KEY_DOWN;
+  *enter = select_key.exchange(false); // one-shot
+  *escape = false;
+  if (*enter) {
+    // The stick button's select, heard like a finger landing on the
+    // screen (the touch callback clicks on the press).
+    play_click();
+  }
+}
+
+// The stick button, the e-stop switch, and the stick as a keypad.
+static void init_inputs(espp::Logger &logger) {
   joystick_view.init_button();
 
   // GPIO48, pulled up and shorted to ground on press (board-wide convention),
@@ -1970,39 +1861,14 @@ extern "C" void app_main(void) {
   // latch the ADC task fills, so one flick of the stick = one PRESSED cycle =
   // one LV_EVENT_KEY. Touch keeps working; indevs coexist.
   logger.info("Adding joystick keypad input device...");
-  static espp::KeypadInput joystick_keypad(
-      {.read = [](bool *up, bool *down, bool *left, bool *right, bool *enter, bool *escape) {
-        // While the self-test overlay is up it owns the stick: nothing reaches
-        // the screens behind it, and the stick button closes it once the run
-        // has finished. This read runs on the LVGL task, under its lock.
-        if (selftest_ui_visible()) {
-          *left = *right = *up = *down = *enter = *escape = false;
-          if (select_key.exchange(false)) {
-            selftest_ui_dismiss();
-          }
-          return;
-        }
-        uint32_t key = joy_key.load(); // held, so LVGL can repeat it
-        const uint32_t flick = joy_flick.exchange(0);
-        if (key == 0) {
-          key = flick; // pressed for this one read, released on the next
-        }
-        *left = key == LV_KEY_LEFT;
-        *right = key == LV_KEY_RIGHT;
-        *up = key == LV_KEY_UP;
-        *down = key == LV_KEY_DOWN;
-        *enter = select_key.exchange(false); // one-shot
-        *escape = false;
-        if (*enter) {
-          // The stick button's select, heard like a finger landing on the
-          // screen (the touch callback clicks on the press).
-          play_click();
-        }
-      }});
+  static espp::KeypadInput joystick_keypad({.read = read_stick_keys});
   nav_view.init(joystick_keypad.get_input_device());
 
   lock_view.init();
+}
 
+// The push-and-hold gestures, and what shows them filling.
+static void init_gestures() {
   // The three push-and-hold gestures, polled by one shared timer — only the
   // gesture whose applies() is true on the current screen can be filling at any
   // moment. The subjects carry the fill, which is how HoldEngine tells a hold
@@ -2022,7 +1888,10 @@ extern "C" void app_main(void) {
   lv_obj_bind_flag_if_eq(ui_CalibrateFill, &calibrate_gesture.progress, LV_OBJ_FLAG_HIDDEN, 0);
   lv_obj_set_clickable(ui_CalibrateFill, false);
   lv_timer_create(hold_poll_cb, hmi::ui::HOLD_POLL_MS, nullptr);
+}
 
+// The screens with something of their own to set up.
+static void init_screens() {
   // LogScreen: TextArea1 shows the serial output log_capture has kept. Its
   // ErrorBanner5 is left for menu refusals only: a link-lost
   // banner would cover the log at exactly the moment someone wants to read it.
@@ -2066,7 +1935,10 @@ extern "C" void app_main(void) {
 
   // Remove the redundant nested background fills (see hmi_ui/overdraw.hpp).
   strip_all_overdraw();
+}
 
+// Leaves the boot logo for the Locked screen once everything behind it is wired.
+static void start_boot_timer() {
   // Leave the boot logo. Spec V1 did this with a screen-change event set in
   // SquareLine; firmware owns it now, because the honest moment to leave is
   // when everything behind the first screen is wired -- which is here, not a
@@ -2083,7 +1955,10 @@ extern "C" void app_main(void) {
       },
       kBootHoldMs, nullptr);
   lv_timer_set_repeat_count(boot_done, 1);
+}
 
+// What the self test measures through.
+static void init_selftest(const std::vector<uint8_t> &found_addresses, bool direct_render) {
   // The self test's checks and their limits are in selftest_spec.h;
   // selftest.cpp measures them. Started from the "Self test" Skunk Works slot,
   // or by a PC over RTPS (scripts/rtps_selftest.py) — which is why this comes
@@ -2141,7 +2016,10 @@ extern "C" void app_main(void) {
                                     cal[JOY_TWIST].center_mv};
       },
   });
+}
 
+// What outlives the screens that are built on demand.
+static void init_on_demand_screens() {
   bench_pin.init();
 
   // SettingsScreen: what outlives the screen, which is built on demand
@@ -2178,68 +2056,95 @@ extern "C" void app_main(void) {
     lv_obj_set_style_text_font(perf_label, &lv_font_montserrat_48, 0);
     lv_obj_set_style_pad_all(perf_label, 10, 0); // grow the backing box to match
   }
+}
 
+// Touch, with its click. False if the board cannot go on. `logger` must outlive it.
+static bool init_touch(espp::Logger &logger) {
+  espp::M5StackTab5 &tab5 = espp::M5StackTab5::get();
+  auto touch_callback = [&tab5, &logger](const auto &touch) {
+    // NOTE: since we're directly using the touchpad data, and not using the
+    // TouchpadInput + LVGL, we'll need to ensure the touchpad data is
+    // converted into proper screen coordinates instead of simply using the
+    // raw values.
+    static auto previous_touchpad_data = tab5.touchpad_convert(touch);
+    auto touchpad_data = tab5.touchpad_convert(touch);
+    if (touchpad_data != previous_touchpad_data) {
+      logger.debug("Touch: {}", touchpad_data);
+      previous_touchpad_data = touchpad_data;
+
+      // play a click sound only on the press transition (release + re-touch
+      // required before it plays again)
+      static bool was_pressed = false;
+      bool is_pressed = touchpad_data.num_touch_points > 0;
+      if (is_pressed && !was_pressed) {
+        play_click();
+      }
+      was_pressed = is_pressed;
+    }
+  };
   logger.info("Initializing touch...");
   if (!tab5.initialize_touch(touch_callback)) {
     logger.error("Failed to initialize touch!");
-    return;
+    return false;
   }
   if (auto touchpad = tab5.touchpad_input()) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
     display_flip.wrap_touch(touchpad->get_touchpad_input_device());
   }
+  return true;
+}
 
-  // start a simple thread to do the lv_task_handler every 8ms — the refresh
-  // timer runs at 16ms (60 fps), polling at twice that rate keeps its firing
-  // jitter well under a frame
-  logger.info("Starting LVGL task...");
-  espp::Task lv_task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
-                        // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
-                        // wall clock, which the MCB's time moves (see "TopBar clock"), and
-                        // wait_until on a wall clock that steps back sleeps out the whole step
-                        // - the screen froze for as long as the clock went back.
-                        auto start_time = std::chrono::steady_clock::now();
-                        {
-                          std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-                          if (kFpsStress) {
-                            lv_obj_invalidate(lv_screen_active());
-                          }
-                          lv_task_handler();
-                        }
-                        if (kFpsInstrument) {
-                          fps_meter.report_if_due();
-                        }
-                        std::unique_lock<std::mutex> lock(m);
-                        // Always yield at least one tick: once a render cycle exceeds 8 ms
-                        // the deadline is already past and wait_until returns without
-                        // yielding, which pins core 1 at priority 20 and starves IDLE1.
-                        const auto deadline =
-                            std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
-                        cv.wait_until(lock, deadline, []() { return false; });
-                        return false;
-                      },
-                      .task_config = {
-                          .name = "lv_task",
-                          // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
-                          // never used). The stack is internal DMA-capable RAM, which RTPS
-                          // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
-                          // failed to allocate and the board boot-looped. mem.stk_lvgl
-                          // guards the headroom.
-                          .stack_size_bytes = 16 * 1024,
-                          .priority = 20,
-                          .core_id = 1,
-                      }});
-  if (!lv_task.start()) {
-    logger.error("Failed to start LVGL task!");
-    return;
-  }
+// Start a simple thread to do the lv_task_handler every 8ms — the refresh
+// timer runs at 16ms (60 fps), polling at twice that rate keeps its firing
+// jitter well under a frame
+static espp::Task make_lvgl_task() {
+  return espp::Task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
+                       // steady_clock, never high_resolution_clock: on ESP-IDF that one is the
+                       // wall clock, which the MCB's time moves (see "TopBar clock"), and
+                       // wait_until on a wall clock that steps back sleeps out the whole step
+                       // - the screen froze for as long as the clock went back.
+                       auto start_time = std::chrono::steady_clock::now();
+                       {
+                         std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+                         if (kFpsStress) {
+                           lv_obj_invalidate(lv_screen_active());
+                         }
+                         lv_task_handler();
+                       }
+                       if (kFpsInstrument) {
+                         fps_meter.report_if_due();
+                       }
+                       std::unique_lock<std::mutex> lock(m);
+                       // Always yield at least one tick: once a render cycle exceeds 8 ms
+                       // the deadline is already past and wait_until returns without
+                       // yielding, which pins core 1 at priority 20 and starves IDLE1.
+                       const auto deadline =
+                           std::max(start_time + 8ms, std::chrono::steady_clock::now() + 1ms);
+                       cv.wait_until(lock, deadline, []() { return false; });
+                       return false;
+                     },
+                     .task_config = {
+                         .name = "lv_task",
+                         // Measured peak ~6 KB (self test mem.stk_lvgl: 26964 B of 32 KB
+                         // never used). The stack is internal DMA-capable RAM, which RTPS
+                         // start-up runs dry on: at 32 KB the W5500 driver's bounce buffer
+                         // failed to allocate and the board boot-looped. mem.stk_lvgl
+                         // guards the headroom.
+                         .stack_size_bytes = 16 * 1024,
+                         .priority = 20,
+                         .core_id = 1,
+                     }});
+}
 
+// The click sound, and the volume. False if the board cannot go on.
+static bool init_click(espp::Logger &logger) {
+  espp::M5StackTab5 &tab5 = espp::M5StackTab5::get();
   // load the audio file (wav file bundled in memory)
   size_t wav_size = 0;
   size_t wav_sample_rate = 0;
   if (!load_audio(wav_size, wav_sample_rate)) {
     logger.error("Failed to load audio file!");
-    return;
+    return false;
   }
   logger.info("Loaded {} bytes of audio", wav_size);
 
@@ -2251,65 +2156,47 @@ extern "C" void app_main(void) {
   tab5.volume(60.0f);
 
   // (brightness is the saved setting, applied by brightness_view.init)
+  return true;
+}
 
-  // Keeps the accelerometer's and the battery monitor's last readings fresh for the self
-  // test, which reads them without touching the bus.
-  logger.info("Starting data display task...");
-  espp::Task sensor_task({.callback = [](std::mutex &m, std::condition_variable &cv) -> bool {
-                            {
-                              std::unique_lock<std::mutex> lock(m);
-                              cv.wait_for(lock, 20ms);
-                            }
-                            static auto &board = espp::M5StackTab5::get();
-                            static auto imu = board.imu();
-                            board.read_battery_status();
-                            const int64_t now = esp_timer_get_time();
-                            static int64_t last = now;
-                            const float dt = static_cast<float>(now - last) / 1'000'000.0f;
-                            last = now;
-                            std::error_code ec;
-                            if (!imu->update(dt, ec)) {
-                              return false; // the last reading stays
-                            }
-                            // Keeps LVGL's refresh timer awake: it pauses when nothing has
-                            // changed, and wakes on a phase of its own. The example's page did
-                            // this by redrawing itself, hidden, and every timing in the UI was
-                            // measured with it.
-                            std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-                            lv_obj_mark_layout_as_dirty(hidden_screen);
-                            return false;
-                          },
-                          .task_config = {
-                              .name = "Data Display Task",
-                              .stack_size_bytes = 6 * 1024,
-                              .priority = 10,
-                              .core_id = 1,
-                          }});
-  sensor_task.start();
+// Keeps the accelerometer's and the battery monitor's last readings fresh for the self
+// test, which reads them without touching the bus.
+static espp::Task make_sensor_task(lv_obj_t *hidden_screen) {
+  return espp::Task(
+      {.callback = [hidden_screen](std::mutex &m, std::condition_variable &cv) -> bool {
+         {
+           std::unique_lock<std::mutex> lock(m);
+           cv.wait_for(lock, 20ms);
+         }
+         static auto &board = espp::M5StackTab5::get();
+         static auto imu = board.imu();
+         board.read_battery_status();
+         const int64_t now = esp_timer_get_time();
+         static int64_t last = now;
+         const float dt = static_cast<float>(now - last) / 1'000'000.0f;
+         last = now;
+         std::error_code ec;
+         if (!imu->update(dt, ec)) {
+           return false; // the last reading stays
+         }
+         // Keeps LVGL's refresh timer awake: it pauses when nothing has
+         // changed, and wakes on a phase of its own. The example's page did
+         // this by redrawing itself, hidden, and every timing in the UI was
+         // measured with it.
+         std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+         lv_obj_mark_layout_as_dirty(hidden_screen);
+         return false;
+       },
+       .task_config = {
+           .name = "Data Display Task",
+           .stack_size_bytes = 6 * 1024,
+           .priority = 10,
+           .core_id = 1,
+       }});
+}
 
-  // guards the joystick range-mapping math (center/range deadbands, circular
-  // clamp, and that twist stays independent of the X/Y gimbal). Asserts, so it
-  // aborts loudly on a regression; compiles to nothing under NDEBUG.
-  espp::joystick_selftest();
-
-  // X/Y: ADC1_CH0/CH1 = GPIO16/GPIO17 on the M5-Bus header.
-  // Twist: ADC2_CH3 = GPIO52 on the M5-Bus (the W5500 INT moved to GPIO4 to
-  // free it — analog inputs can't be re-routed through the GPIO matrix).
-  // Every axis is read oneshot, by the stick task itself, each cycle (issue #40).
-  // X/Y used to come from espp's ContinuousAdc: a background task at priority 5
-  // fills a cache that get_mv() returns with no age check, so a starved or
-  // stalled task left the stick publishing its last value (centred) for good.
-  // A oneshot read is fresh or fails; a failed read publishes nothing, and the
-  // MIB stops the chair on a silent stick.
-  static const espp::AdcConfig vert_channel{
-      .unit = ADC_UNIT_1, .channel = ADC_CHANNEL_0, .attenuation = ADC_ATTEN_DB_12};
-  static const espp::AdcConfig horiz_channel{
-      .unit = ADC_UNIT_1, .channel = ADC_CHANNEL_1, .attenuation = ADC_ATTEN_DB_12};
-  static const espp::AdcConfig twist_channel{
-      .unit = ADC_UNIT_2, .channel = ADC_CHANNEL_3, .attenuation = ADC_ATTEN_DB_12};
-  static espp::OneshotAdc xy_adc({.unit = ADC_UNIT_1, .channels = {vert_channel, horiz_channel}});
-  static espp::OneshotAdc twist_adc({.unit = ADC_UNIT_2, .channels = {twist_channel}});
-
+// What this unit's stick was calibrated to, or the ideal until it is.
+static hmi::stick::CalibrationMv saved_stick_calibration() {
   // Joystick calibration: where each axis rests and the two ends of its travel,
   // in raw mV. Measured per unit by CALIBRATE on the JoystickTest screen and
   // kept in flash (joystick_cal.cpp); these ideal-divider values are only what
@@ -2317,66 +2204,47 @@ extern "C" void app_main(void) {
   // How the travel is mapped (deadzones, axis wiring) is in components/stick.
   static constexpr JoystickAxisCal kIdealAxis{
       .min_mv = 0.0f, .center_mv = 1650.0f, .max_mv = 3300.0f};
-  const JoystickCal joystick_cal = joystick_cal_load({kIdealAxis, kIdealAxis, kIdealAxis});
+  return stick_calibration(joystick_cal_load({kIdealAxis, kIdealAxis, kIdealAxis}));
+}
+
+// The pots, or in a bench build what the remote UI channel puts in their place.
+static hmi::stick::RawReadsMv read_stick(StickAdc &adc) {
+  hmi::stick::RawReadsMv mv = adc.read();
+  if constexpr (kBenchStickInject) {
+    if (const auto injected = remote_ui_stick()) {
+      mv.horizontal_mv = injected->horizontal;
+      mv.vertical_mv = injected->vertical;
+      mv.twist_mv = injected->twist;
+    }
+  }
+  return mv;
+}
+
+// The stick's task: the ADC reads and the 33 ms schedule round StickPipeline::cycle.
+static espp::Task make_stick_task() {
+  static StickAdc stick_adc; // first: before the calibration is read
   static hmi::stick::StickPipeline stick(
-      stick_calibration(joystick_cal),
+      saved_stick_calibration(),
       {.up = LV_KEY_UP, .down = LV_KEY_DOWN, .right = LV_KEY_RIGHT, .left = LV_KEY_LEFT});
 
   // customization knobs: sampling/LVGL/RTPS cadence, and how often the serial
   // line is printed. The log is divided down because 30 lines/s is the
   // console-flood pattern that starved LVGL once before.
   static constexpr auto kAdcUpdatePeriod = 33ms; // 30 Hz: ADC read, LVGL bars, RTPS publish
-  // Twist is the noisy axis (~50 mV peak-to-peak at rest, where X/Y read ~1
-  // mV): each cycle averages this many oneshot reads of it, which costs no
-  // lag, then lowpasses the result to iron out what is left. 80 ms is short
+  // Irons out what noise StickAdc's averaging leaves on twist. 80 ms is short
   // enough that the chair does not feel late to turn.
-  static constexpr int kTwistOversample = 8;
-  // X/Y averaged over 4 oneshot reads move ~10 mV peak to peak at rest (16 mV
-  // worst, bench 2026-12-04), well inside the centre deadzone (~150 mV), and
-  // add no lag. The 16 reads of a cycle take ~4 ms (p95 6 ms) of its 33 ms.
-  static constexpr int kXyOversample = 4;
   static espp::SimpleLowpassFilter twist_lowpass({.time_constant = 0.08f});
   static StickIo stick_io{twist_lowpass};
-  // The mean of `count` fresh reads of one channel; empty if every read failed.
-  auto read_mean_mv = [](espp::OneshotAdc &reader, const espp::AdcConfig &channel,
-                         int count) -> std::optional<float> {
-    float sum = 0.0f;
-    int reads = 0;
-    for (int i = 0; i < count; ++i) {
-      if (auto mv = reader.read_mv(channel)) {
-        sum += static_cast<float>(*mv);
-        ++reads;
-      }
-    }
-    if (reads == 0) {
-      return {};
-    }
-    return sum / static_cast<float>(reads);
-  };
-  auto adc_task_fn = [read_mean_mv](std::mutex &m, std::condition_variable &cv) {
-    // see AXIS WIRING at hmi::stick::CalibrationMv: CH1 is horizontal, CH0 is
-    // vertical
-    auto vert_mv = read_mean_mv(xy_adc, vert_channel, kXyOversample);   // ADC1_CH0 (GPIO16)
-    auto horiz_mv = read_mean_mv(xy_adc, horiz_channel, kXyOversample); // ADC1_CH1 (GPIO17)
-    // twist pot on ADC2 (GPIO52), averaged (kTwistOversample) then lowpassed
-    auto twist_mv = read_mean_mv(twist_adc, twist_channel, kTwistOversample);
-    if constexpr (kBenchStickInject) {
-      if (const auto injected = remote_ui_stick()) {
-        horiz_mv = injected->horizontal;
-        vert_mv = injected->vertical;
-        twist_mv = injected->twist;
-      }
-    }
-
+  auto adc_task_fn = [](std::mutex &m, std::condition_variable &cv) {
+    const hmi::stick::RawReadsMv mv = read_stick(stick_adc);
     // The stick's maths, the key, and what goes out to the MCB (components/stick).
-    const bool adc_published = stick.cycle(
-        stick_io, {.horizontal_mv = horiz_mv, .vertical_mv = vert_mv, .twist_mv = twist_mv});
+    const bool adc_published = stick.cycle(stick_io, mv);
     // Every cycle, valid or not: the self test measures the loop's cadence and
     // how often a read fails, as well as the values. A no-op unless a run is
     // capturing. X is the horizontal channel, as everywhere above.
-    selftest_note_adc(vert_mv && horiz_mv && twist_mv, horiz_mv.value_or(0.0f),
-                      vert_mv.value_or(0.0f), twist_mv.value_or(0.0f), adc_published,
-                      joy_button_pressed.load());
+    selftest_note_adc(mv.vertical_mv && mv.horizontal_mv && mv.twist_mv,
+                      mv.horizontal_mv.value_or(0.0f), mv.vertical_mv.value_or(0.0f),
+                      mv.twist_mv.value_or(0.0f), adc_published, joy_button_pressed.load());
 
     // NOTE: sleeping in this way allows the sleep to exit early when the
     // task is being stopped / destroyed. A fixed schedule (deadline += period),
@@ -2406,12 +2274,43 @@ extern "C" void app_main(void) {
   // the MIB stops a driven chair on a stick stream that late. Equal, not above: the
   // scheduler shares the cores between equals, so this takes its ~4 ms a cycle without
   // pre-empting the display or the e-stop heartbeat (21).
-  auto adc_task =
-      espp::Task({.callback = adc_task_fn,
-                  .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 20},
-                  .log_level = espp::Logger::Verbosity::INFO});
-  adc_task.start();
+  return espp::Task(
+      {.callback = adc_task_fn,
+       .task_config = {.name = "Read ADC", .stack_size_bytes = 8 * 1024, .priority = 20},
+       .log_level = espp::Logger::Verbosity::INFO});
+}
 
+// MCB status -> the two DriveBand labels. Runs on the RTPS receive task,
+// so it only writes subjects — and takes the LVGL lock to do it, because
+// lv_subject_set_int runs the observers synchronously on this task and they
+// touch widgets.
+static void show_mib_status(const rammp::MibStatus &status) {
+  wall_clock.note_mib_time(status); // no LVGL: sets the system clock and the RTC
+  // Before the state subject, whose observers may ask the MIB to drive: by then a
+  // MIB that has left AUTONOMOUS no longer gets the stick.
+  stick_takes_over.store(status.system_state == rammp::MibSystemState::AUTONOMOUS);
+  push_assist.store(status.system_state == rammp::MibSystemState::PUSH_ASSIST);
+  std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
+  lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
+  // What the MIB is actually driving with: the three profile buttons highlight from
+  // this, so they follow the chair even when something else changed it.
+  drive_band.set_profile(status.active_profile);
+  // m/s on the wire, mph on the dial: the shared spec carries the real
+  // quantity and the unit on the label is ours to pick.
+  drive_band.set_speed_tenths(hmi::format::speed_display_tenths(status.speed));
+  // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
+  // stays empty: the MIB sends one wording, and the state label is where it belongs.
+  lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
+  // The message's default, "No error", is the MIB not saying why: the banners take
+  // an empty error_message as that and fall back to their own wording.
+  static const std::string kNoError = rammp::MibStatus{}.error_message;
+  refusal_view.set_error(status.error_message == kNoError ? "" : status.error_message.c_str(),
+                         status.error_footer.c_str());
+  seat_apply_state(status.current_seat_state);
+}
+
+// What arrives over RTPS and where it goes, then the network itself.
+static void start_rtps(espp::Logger &logger) {
   // bring up W5500 Ethernet + RTPS last so a missing cable / module can't
   // delay the HMI; on failure the UI keeps running without comms
   logger.info("Starting RTPS comms...");
@@ -2420,35 +2319,8 @@ extern "C" void app_main(void) {
   // backlight directly (no LVGL), so it's safe from the RTPS receive task.
   rtps_comms_on_brightness(
       [](float percent) { brightness_set(static_cast<int>(std::lround(percent))); });
-  // MCB status -> the two DriveBand labels. Runs on the RTPS receive task,
-  // so it only writes subjects — and takes the LVGL lock to do it, because
-  // lv_subject_set_int runs the observers synchronously on this task and they
-  // touch widgets.
   // RTPS handlers run on the RTPS task: subjects only, under the LVGL lock.
-  rtps_comms_on_mib_status([](const rammp::MibStatus &status) {
-    clock_note_mcb_time(status); // no LVGL: sets the system clock and the RTC
-    // Before the state subject, whose observers may ask the MIB to drive: by then a
-    // MIB that has left AUTONOMOUS no longer gets the stick.
-    stick_takes_over.store(status.system_state == rammp::MibSystemState::AUTONOMOUS);
-    push_assist.store(status.system_state == rammp::MibSystemState::PUSH_ASSIST);
-    std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
-    lv_subject_set_int(&mib_state_subject, static_cast<int32_t>(status.system_state));
-    // What the MIB is actually driving with: the three profile buttons highlight from
-    // this, so they follow the chair even when something else changed it.
-    drive_band.set_profile(status.active_profile);
-    // m/s on the wire, mph on the dial: the shared spec carries the real
-    // quantity and the unit on the label is ours to pick.
-    drive_band.set_speed_tenths(hmi::format::speed_display_tenths(status.speed));
-    // copy_string cuts each text to its subject's buffer (RAMMP_*_LEN). drive_text_subject
-    // stays empty: the MIB sends one wording, and the state label is where it belongs.
-    lv_subject_copy_string(&state_text_subject, status.status_text.c_str());
-    // The message's default, "No error", is the MIB not saying why: the banners take
-    // an empty error_message as that and fall back to their own wording.
-    static const std::string kNoError = rammp::MibStatus{}.error_message;
-    refusal_view.set_error(status.error_message == kNoError ? "" : status.error_message.c_str(),
-                           status.error_footer.c_str());
-    seat_apply_state(status.current_seat_state);
-  });
+  rtps_comms_on_mib_status(show_mib_status);
   rtps_comms_on_diagnostics([](const rammp::Diagnostics &diag) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
     diagnostics_view.apply(diag);
@@ -2474,7 +2346,10 @@ extern "C" void app_main(void) {
     std::lock_guard<std::recursive_mutex> lock(lvgl_mutex);
     topbar_view.set_link(link_text(rtps_comms_net_link()));
   }
+}
 
+// The remote UI debug channel.
+static void start_remote_ui() {
   // The remote UI debug channel (CONFIG_HMI_REMOTE_UI, off by default). Last,
   // because it drives everything above it: input goes into the same latches the
   // ADC task and the GPIO48 callback write, so what a script exercises is the
@@ -2490,6 +2365,90 @@ extern "C" void app_main(void) {
       .set_button = [](bool down) { stick_button_edge(down); },
       .screen_name = [] { return hmi::ui::NavView::screen_name(lv_screen_active()); },
   });
+}
+
+// The two haptic drivers.
+static void init_haptics(espp::Logger &logger, const std::vector<uint8_t> &found_addresses) {
+  auto &i2c = espp::M5StackTab5::get().internal_i2c();
+
+  // DRV2605 haptic motor driver, armed with the 1 s waveform the HAPTIC TEST
+  // settings row plays (the button is wired up after ui_init() below).
+  init_cues({.i2c = i2c, .boot_log = logger});
+
+  // DA7280 haptic driver bring-up test (raw register read, no driver yet)
+  hmi::feedback::test_da7280(logger, i2c, found_addresses);
+
+  // DA7280 driver functional test (Da7280 driver class, DRO mode)
+  hmi::feedback::test_da7280_functional(logger, i2c);
+}
+
+// Everything on the screens, in the order it depends on. Returns LVGL's own first screen.
+static lv_obj_t *init_ui(espp::Logger &logger, const std::vector<uint8_t> &found_addresses,
+                         bool direct_render) {
+  lv_obj_t *const hidden_screen = load_ui(logger);
+  init_settings();
+  init_status();
+  bind_screens();
+  init_inputs(logger);
+  init_gestures();
+  init_screens();
+  start_boot_timer();
+  // Before start_rtps: selftest_init registers the self test's RTPS handlers.
+  init_selftest(found_addresses, direct_render);
+  init_on_demand_screens();
+  return hidden_screen;
+}
+
+extern "C" void app_main(void) {
+  // First, so the LogScreen has everything printed from here on - including
+  // what the tasks started below print.
+  log_capture_start();
+  health_boot(); // why the chip reset, and the boot count
+  espp::Logger logger({.tag = "M5Stack Tab5 Example", .level = espp::Logger::Verbosity::INFO});
+  logger.info("Starting example!");
+
+  //! [m5stack tab5 example]
+  logger.info("Running on M5Stack Tab5");
+
+  const std::vector<uint8_t> found_addresses = probe_internal_i2c(logger);
+  init_haptics(logger, found_addresses);
+
+  bool direct_render = false;
+  if (!init_display(logger, direct_render) || !init_sensors(logger) ||
+      !init_sound_and_button(logger)) {
+    return;
+  }
+
+  lv_obj_t *const hidden_screen = init_ui(logger, found_addresses, direct_render);
+  if (!init_touch(logger)) {
+    return;
+  }
+
+  logger.info("Starting LVGL task...");
+  espp::Task lv_task = make_lvgl_task();
+  if (!lv_task.start()) {
+    logger.error("Failed to start LVGL task!");
+    return;
+  }
+
+  if (!init_click(logger)) {
+    return;
+  }
+
+  logger.info("Starting data display task...");
+  espp::Task sensor_task = make_sensor_task(hidden_screen);
+  sensor_task.start();
+
+  // guards the joystick range-mapping math (center/range deadbands, circular
+  // clamp, and that twist stays independent of the X/Y gimbal). Asserts, so it
+  // aborts loudly on a regression; compiles to nothing under NDEBUG.
+  espp::joystick_selftest();
+
+  espp::Task stick_task = make_stick_task();
+  stick_task.start();
+
+  start_rtps(logger);
+  start_remote_ui();
 
   // loop forever
   while (true) {

@@ -1,8 +1,6 @@
 {
   "metrics": {
-    "app_main_lines": {
-      "main/main.cpp": 589
-    },
+    "app_main_lines": {},
     "assert": {
       "components/joystick/src/joystick.cpp": 17,
       "main/main.cpp": 1
@@ -13,13 +11,11 @@
     "esp_error_check": {},
     "esp_timer_create": {},
     "fn_over_120": {
-      "main/main.cpp": 1,
       "main/remote_ui.cpp": 1
     },
     "fn_over_60": {
       "components/joystick/src/joystick.cpp": 1,
       "components/service_link/src/service_link.cpp": 1,
-      "main/main.cpp": 1,
       "main/remote_ui.cpp": 1,
       "main/selftest.cpp": 2
     },
@@ -36,7 +32,7 @@
       "main/remote_ui.hpp": 1
     },
     "lines": {
-      "main/main.cpp": 1589,
+      "main/main.cpp": 1566,
       "main/selftest.cpp": 1045
     },
     "locks": {
@@ -75,7 +71,7 @@
       "main/remote_ui.cpp": 5
     },
     "static_state": {
-      "main/main.cpp": 22,
+      "main/main.cpp": 20,
       "main/remote_ui.cpp": 2
     },
     "std_thread": {
