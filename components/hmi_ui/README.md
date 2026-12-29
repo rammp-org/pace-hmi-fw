@@ -13,6 +13,8 @@ and are tested on the host.
 | `hmi_ui/motor_rows.hpp` | `MotorRows`: the actuators page's motor rows, and their hold-to-run jog |
 | `hmi_ui/actions_view.hpp` | `ActionsView`: Skunk Works, a grid of one-press actions |
 | `hmi_ui/diagnostics_view.hpp` | `DiagnosticsView`: the MIB's live readings, and marking them stale |
+| `hmi_ui/hold_gesture.hpp` | `HoldGesture`, `HoldEngine`: hold an input until it fills, and something happens |
+| `hmi_ui/lock_view.hpp` | `LockView`: the padlock and the ring round it |
 | `hmi_ui/bench_pin_view.hpp` | `BenchPinView`: the PIN screen in front of the bench tools. The entry is `PinModel` in `hmi_models` |
 | `hmi_ui/status_band_view.hpp` | `StatusBandView`: the DRIVE and STATE cells of every screen's band |
 | `hmi_ui/rtps_label_view.hpp` | `RtpsLabelView`: the top bar's RTPS label, its colour and its blink |

@@ -69,7 +69,9 @@
 #include "hmi_ui/diagnostics_view.hpp"
 #include "hmi_ui/display_flip.hpp"
 #include "hmi_ui/fps_meter.hpp"
+#include "hmi_ui/hold_gesture.hpp"
 #include "hmi_ui/link_state.hpp"
+#include "hmi_ui/lock_view.hpp"
 #include "hmi_ui/motor_rows.hpp"
 #include "hmi_ui/nav_port.hpp"
 #include "hmi_ui/overdraw.hpp"
@@ -736,7 +738,7 @@ static void bind_topbar_labels(lv_obj_t *bar) {
 // control (on the Drive screen: opened the menu) at the start of every hold.
 // kSelectMaxUs is a hold's grace period, so a press short enough to select
 // never starts a hold filling, and one long enough to fill never selects.
-static constexpr int64_t kSelectMaxUs = 500 * 1000; // == kBarGraceMs
+static constexpr int64_t kSelectMaxUs = 500 * 1000; // == hmi::ui::HOLD_GRACE_MS
 static void stick_button_edge(bool active) {
   // lv_subject_set_int runs the observers synchronously on this task, and they
   // touch widgets, so this needs the LVGL lock
@@ -789,7 +791,7 @@ static void init_cues(const hmi::feedback::Haptics::Config &haptics_config);
 /////////////////////////////////////////////////////////////////////////////
 // Push-and-hold gestures
 //
-// Three places in the HMI ask the user to hold an input for kHoldMs before
+// Three places in the HMI ask the user to hold an input for HOLD_MS before
 // something happens:
 //
 //   LockedScreen   stick forward   enters driving mode  -> DriveScreen
@@ -820,19 +822,10 @@ static void init_cues(const hmi::feedback::Haptics::Config &haptics_config);
 // nothing moves: the stick only drives from Drive (stick_drives).
 /////////////////////////////////////////////////////////////////////////////
 
-static constexpr uint32_t kHoldMs = 1000; // hold time to fill a gesture widget
-// Dead time before a hold starts filling. The stick button doubles as select,
-// and a select is a press shorter than this (kSelectMaxUs), so a tap never
-// ticks a fill up and snaps it back.
-static constexpr uint32_t kBarGraceMs = 500;
-static constexpr int32_t kHoldMax = 100; // arc/bar range (LVGL's default)
 // Beat between the unlock landing and the Drive screen dissolving in, so the
 // unlocked padlock is legible rather than a flash.
 static constexpr uint32_t kUnlockAdvanceMs = 1000;
-// Poll cadence for the inputs. Matched to the ADC task's 33 ms period: joy_key
-// cannot change faster than that, so a shorter period would only burn LVGL task
-// time re-reading the same value.
-static constexpr uint32_t kHoldPollMs = 33;
+using hmi::ui::HoldGesture;
 
 // Whether each input is currently released, and so free to start a new hold.
 //
@@ -843,82 +836,6 @@ static constexpr uint32_t kHoldPollMs = 33;
 // roll on into the Drive screen's exit hold, which watches the same button.
 static bool joy_button_armed = true;
 static bool joy_up_armed = true; // the stick held forward, the other way to drive
-
-// progress and holding carry default member initializers rather than being
-// spelled out at each definition below: the three gestures differ only in the
-// four fields that follow, and -Wmissing-field-initializers is happy with a
-// defaulted member but not with an omitted one.
-struct HoldGesture {
-  lv_subject_t progress{}; // 0..kHoldMax; the arc/bar is bound to this
-  bool *armed;             // the input's "released since the last completion"
-  bool (*is_held)();       // is the input held right now (sampled on LVGL task)
-  bool (*applies)();       // is this gesture live on the current screen/page
-  void (*completed)();     // what a full hold does
-  uint32_t grace_ms = 0;   // dead time before the widget starts filling
-  bool holding = false;    // edge detector for is_held && applies
-};
-
-static void hold_anim_exec_cb(void *var, int32_t value) {
-  lv_subject_set_int(&static_cast<HoldGesture *>(var)->progress, value);
-}
-
-// Cancels any in-flight fill and empties the widget. The gesture doubles as the
-// animation's `var`, so it is also the handle lv_anim_delete matches on.
-static void hold_reset(HoldGesture *g) {
-  lv_anim_delete(g, hold_anim_exec_cb);
-  lv_subject_set_int(&g->progress, 0);
-}
-
-static void hold_anim_completed_cb(lv_anim_t *a) {
-  auto *g = static_cast<HoldGesture *>(lv_anim_get_user_data(a));
-  // Disarm before running the action: `completed` navigates, and the input is
-  // still held at this instant, so whatever gesture watches that input on the
-  // far side must not read the same unbroken hold as a fresh one.
-  *g->armed = false;
-  g->holding = false;
-  // Deleting the animation from inside its own completed_cb (via hold_reset) is
-  // safe and expected: lv_anim.c removes it from the list before calling us,
-  // and anim_timer explicitly re-reads the list afterwards.
-  hold_reset(g);
-  // Confirmation feedback, the same for all three. Both calls are non-blocking
-  // - one short I2C burst, and one xStreamBufferSend with a zero timeout - so
-  // neither holds the LVGL task for the duration of the effect it starts.
-  haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
-  play_click();
-  g->completed();
-}
-
-// Runs on the LVGL task rather than the ADC/button tasks that produce the
-// inputs: everything here is LVGL state, and this way each animation is created
-// and destroyed on the task that runs it.
-static void hold_poll(HoldGesture *g) {
-  const bool held = g->is_held();
-  if (!held) {
-    *g->armed = true;
-  }
-  const bool hold = held && *g->armed && g->applies();
-  if (hold == g->holding) {
-    return;
-  }
-  g->holding = hold;
-  if (!hold) {
-    hold_reset(g);
-    return;
-  }
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, g);
-  lv_anim_set_user_data(&a, g);
-  lv_anim_set_exec_cb(&a, hold_anim_exec_cb);
-  lv_anim_set_values(&a, 0, kHoldMax);
-  lv_anim_set_duration(&a, kHoldMs);
-  // The delay holds act_time negative, so the exec callback does not run and the
-  // widget stays empty until it elapses. Completion lands at grace + duration,
-  // which is what a gesture with a grace period costs in total.
-  lv_anim_set_delay(&a, g->grace_ms);
-  lv_anim_set_completed_cb(&a, hold_anim_completed_cb);
-  lv_anim_start(&a);
-}
 
 // The stick's own button. Reads the level the button callback mirrors out, not
 // the edge-latched select_key: a hold gesture needs to know the button is still
@@ -956,9 +873,6 @@ static bool drive_start_held() { return drive_start_stick() ? joy_up_held() : jo
 // hold) or not (a fault, the link), and drive_screen_follow_state brings the
 // Locked screen back with the reason on its banner.
 
-static constexpr int32_t kShackleRisePx = 30; // spec 01b: 103 px -> 133 px, bottom fixed
-static constexpr uint32_t kRingSpinMs = 900;  // one turn of the waiting arc
-static constexpr int32_t kRingWaitArc = 25;   // how much of the ring goes round
 static constexpr uint32_t kUnlockDissolveMs = 280;
 
 // One-shot, armed by the unlock and cancelled by a re-lock that beats it. Held
@@ -966,53 +880,13 @@ static constexpr uint32_t kUnlockDissolveMs = 280;
 // window would otherwise be immediately undone by the advance it left running.
 static lv_timer_t *unlock_advance_timer = nullptr;
 
-// Asked the MIB to drive, no answer yet: the ring is going round.
-static bool lock_waiting = false;
-// The shackle's resting geometry, read from the export at wiring time.
-static int32_t shackle_rest_y = 0;
-static int32_t shackle_rest_h = 0;
+static constinit hmi::ui::LockView lock_view({.locked = &locked_subject});
 
 // The Drive screen, dissolving in one second after the unlock landed.
 static void unlock_advance_cb(lv_timer_t *) {
   unlock_advance_timer = nullptr; // repeat_count 1: LVGL deletes it after this
   _ui_screen_change(&ui_DriveScreen, LV_SCREEN_LOAD_ANIM_FADE_ON, kUnlockDissolveMs, 0,
                     &ui_DriveScreen_screen_init);
-}
-
-static void ring_spin_cb(void *ring, int32_t angle) {
-  lv_arc_set_rotation(static_cast<lv_obj_t *>(ring), angle);
-}
-
-// The ring and the padlock back at rest: empty, shackle down.
-static void lock_visual_rest() {
-  lock_waiting = false;
-  lv_anim_delete(ui_LockRing, ring_spin_cb);
-  lv_arc_set_rotation(ui_LockRing, 270);
-  lv_arc_set_value(ui_LockRing, 0);
-  lv_obj_set_y(ui_Shackle, shackle_rest_y);
-  lv_obj_set_height(ui_Shackle, shackle_rest_h);
-}
-
-// Asked the MIB and waiting: a quarter of the ring goes round until it answers.
-static void lock_visual_wait() {
-  lock_waiting = true;
-  lv_arc_set_value(ui_LockRing, kRingWaitArc);
-  lv_anim_t a;
-  lv_anim_init(&a);
-  lv_anim_set_var(&a, ui_LockRing);
-  lv_anim_set_exec_cb(&a, ring_spin_cb);
-  lv_anim_set_values(&a, 270, 270 + 360);
-  lv_anim_set_duration(&a, kRingSpinMs);
-  lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-  lv_anim_start(&a);
-}
-
-// While nothing else is showing, the ring follows the hold (stick or button:
-// only the one "Start driving" picks ever fills).
-static void lock_ring_hold_observer(lv_observer_t *, lv_subject_t *subject) {
-  if (!lock_waiting && lv_subject_get_int(&locked_subject) != 0) {
-    lv_arc_set_value(ui_LockRing, lv_subject_get_int(subject));
-  }
 }
 
 // Locks or unlocks the HMI. Callers must hold lvgl_mutex: writing a subject runs
@@ -1030,7 +904,7 @@ static void set_locked(bool locked) {
     unlock_advance_timer = nullptr;
   }
   if (locked) {
-    lock_visual_rest();
+    lock_view.rest();
     _ui_screen_change(&ui_LockedScreen, LV_SCREEN_LOAD_ANIM_NONE, 0, 0,
                       &ui_LockedScreen_screen_init);
   } else {
@@ -1051,7 +925,7 @@ static void lock_open();
 // (entry_refusal_poll), rather than a ring that fills for a second and then
 // says no.
 static bool unlock_applies() {
-  return lv_subject_get_int(&locked_subject) != 0 && !lock_waiting &&
+  return lv_subject_get_int(&locked_subject) != 0 && !lock_view.waiting() &&
          lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr && mcb_ready();
 }
 
@@ -1063,7 +937,7 @@ static HoldGesture unlock_stick_gesture{
     .is_held = joy_up_held,
     .applies = [] { return drive_start_stick() && unlock_applies(); },
     .completed = [] { activate_drive(); },
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 // Or the stick button: the same hold that leaves driving on Drive (and so the
@@ -1075,7 +949,7 @@ static HoldGesture unlock_button_gesture{
     .completed = [] { activate_drive(); },
     // The button doubles as select (a tap opens the menu from the key), so a
     // tap must not tick the ring.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -1481,7 +1355,7 @@ static void entry_refused_show(int32_t which, uint32_t show_ms);
 static void entry_refusal_poll() {
   // Holding the stick forward (or the button, per "Start driving") on the Locked
   // screen is the unlock gesture, so a hold there with the MCB not ready is a
-  // refused attempt to drive. A hold, not a press: under kBarGraceMs the button
+  // refused attempt to drive. A hold, not a press: under hmi::ui::HOLD_GRACE_MS the button
   // is a tap, which only selects, and the stick a flick, which only moves focus.
   // Once per press, timed here rather than read off the armed flags, which the
   // gestures own and which cannot tell a fresh press from a held one.
@@ -1495,7 +1369,7 @@ static void entry_refusal_poll() {
     pressed_at_us = now;
   }
   const bool pushed = pressed_at_us != 0 && !refused_this_press &&
-                      now - pressed_at_us >= static_cast<int64_t>(kBarGraceMs) * 1000;
+                      now - pressed_at_us >= static_cast<int64_t>(hmi::ui::HOLD_GRACE_MS) * 1000;
 
   const bool attempt = lv_screen_active() == ui_LockedScreen && nav_menu_open == nullptr &&
                        lv_subject_get_int(&locked_subject) != 0;
@@ -1691,8 +1565,8 @@ static void drive_screen_follow_state() {
   }
   // Asked, and the answer window has passed without ENABLED: the refusal is on
   // the banner (drive_wait_poll), so the ring stops going round.
-  if (locked && lock_waiting && drive_wait_warn_us == 0) {
-    lock_visual_rest();
+  if (locked && lock_view.waiting() && drive_wait_warn_us == 0) {
+    lock_view.rest();
   }
 }
 
@@ -1746,32 +1620,27 @@ static void drive_request_enter() {
 // answers (drive_screen_follow_state opens the lock on ENABLED, and stops the
 // ring if the answer window passes without one).
 static void activate_drive() {
-  if (lv_subject_get_int(&locked_subject) == 0 || lock_waiting) {
+  if (lv_subject_get_int(&locked_subject) == 0 || lock_view.waiting()) {
     return; // already driving, or already asked
   }
   if (!mcb_ready()) {
-    lock_visual_rest();
+    lock_view.rest();
     entry_refused_show(kRefusedDrive, kDriveRefusedShowMs);
     refusal_feedback();
     return;
   }
   // Before the request: from here the stick drives only once it has been let go.
   stick_wait_centre.store(true);
-  lock_visual_wait();
+  lock_view.wait();
   drive_request_enter();
 }
 
 // The MIB said ENABLED: spec 01b, a hard cut. The ring closes, the shackle rises
-// kShackleRisePx with its bottom edge where it was, and
+// with its bottom edge where it was, and
 // set_locked(false) flips the band to ACTIVE and starts the one-second hold
 // before Drive dissolves in.
 static void lock_open() {
-  lock_waiting = false;
-  lv_anim_delete(ui_LockRing, ring_spin_cb);
-  lv_arc_set_rotation(ui_LockRing, 270);
-  lv_arc_set_value(ui_LockRing, kHoldMax);
-  lv_obj_set_y(ui_Shackle, shackle_rest_y - kShackleRisePx);
-  lv_obj_set_height(ui_Shackle, shackle_rest_h + kShackleRisePx);
+  lock_view.open();
   haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
   set_locked(false);
 }
@@ -1804,7 +1673,7 @@ static HoldGesture drive_exit_gesture{
     .completed = [] { drive_exit_ask(false); },
     // The button doubles as select, so a tap would visibly tick the bar and
     // snap back without this.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 // Seat and Swivel on the seat screen: SeatControlScreen. Defined with
@@ -1825,25 +1694,9 @@ static bool seat_control_returning = false;
 // gesture's own cadence -- rather than tracked from the button's press events,
 // so there is no event to miss and nothing to keep in step. Both inputs feed
 // the one gesture and share its grace and fill time.
-static bool calibrate_touch_held() {
-  if (ui_CalibrateButton == nullptr || lv_screen_active() != ui_JoystickScreen) {
-    return false;
-  }
-  for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev != nullptr;
-       indev = lv_indev_get_next(indev)) {
-    if (lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER ||
-        lv_indev_get_state(indev) != LV_INDEV_STATE_PRESSED) {
-      continue;
-    }
-    lv_point_t point;
-    lv_indev_get_point(indev, &point);
-    if (lv_indev_search_obj(lv_screen_active(), &point) == ui_CalibrateButton) {
-      return true;
-    }
-  }
-  return false;
+static bool calibrate_held() {
+  return joy_button_held() || hmi::ui::touch_held_on(ui_JoystickScreen, ui_CalibrateButton);
 }
-static bool calibrate_held() { return joy_button_held() || calibrate_touch_held(); }
 
 // Its own "let go first" flag, not joy_button_armed: that one is shared with
 // drive_exit_gesture, whose poll sees the stick button up while a FINGER holds
@@ -1857,7 +1710,7 @@ static HoldGesture calibrate_gesture{
     .applies = [] { return lv_screen_active() == ui_JoystickScreen && nav_menu_open == nullptr; },
     .completed = [] { joystick_cal_toggle(); },
     // The button doubles as select, so a tap must not tick the fill.
-    .grace_ms = kBarGraceMs,
+    .grace_ms = hmi::ui::HOLD_GRACE_MS,
 };
 
 // Three gestures, the first in two flavours. Everything else that used to be one
@@ -1870,24 +1723,17 @@ static HoldGesture *const kHoldGestures[] = {
     &calibrate_gesture,
 };
 
-static void hold_poll_cb(lv_timer_t *) {
-  // The self-test overlay owns the stick while it is up (see the keypad read in
-  // app_main). Cancel anything mid-fill rather than let it complete - and
-  // navigate - behind the overlay.
-  if (selftest_ui_visible()) {
-    for (HoldGesture *g : kHoldGestures) {
-      if (g->holding) {
-        g->holding = false;
-        hold_reset(g);
-      }
-    }
-    return;
-  }
-  entry_refusal_poll();
-  for (HoldGesture *g : kHoldGestures) {
-    hold_poll(g);
-  }
-}
+static constinit hmi::ui::HoldEngine hold_engine({
+    .confirm =
+        [] {
+          haptic_play(espp::Drv2605::Waveform::STRONG_CLICK, 1);
+          play_click();
+        },
+    .overlay_up = selftest_ui_visible,
+    .before_poll = entry_refusal_poll,
+});
+
+static void hold_poll_cb(lv_timer_t *) { hold_engine.poll_all(kHoldGestures); }
 
 // SeatScreen (hmi_ui/seat_view.hpp). The seat values and the path that asks the MIB to move
 // one are defined with the settings rows further down.
@@ -3798,7 +3644,7 @@ extern "C" void app_main(void) {
   joystick_indev = joystick_keypad.get_input_device();
   // The fallback group, for the screens whose content nothing focuses: Drive,
   // Update and Boot. It holds nothing, so the stick's LVGL half is idle there
-  // while hold_poll still reads the same latch for the exit hold.
+  // while HoldEngine still reads the same latch for the exit hold.
   joystick_group = lv_group_create();
   // The burger menu's rows. Filled per overlay when the menu opens, because
   // every screen carries its own instance of all seven.
@@ -3836,16 +3682,11 @@ extern "C" void app_main(void) {
   lv_indev_set_long_press_time(joystick_keypad.get_input_device(), 500);
   lv_indev_set_long_press_repeat_time(joystick_keypad.get_input_device(), 250);
 
-  // Where the shackle sits at rest, so the 01b rise can be undone exactly.
-  lv_obj_update_layout(ui_Shackle);
-  shackle_rest_y = lv_obj_get_y(ui_Shackle);
-  shackle_rest_h = lv_obj_get_height(ui_Shackle);
-  lv_arc_set_range(ui_LockRing, 0, kHoldMax);
-  lv_obj_set_clickable(ui_LockRing, false);
+  lock_view.init();
 
   // The three push-and-hold gestures, polled by one shared timer — only the
   // gesture whose applies() is true on the current screen can be filling at any
-  // moment. The subjects carry the fill, which is how hold_poll tells a hold
+  // moment. The subjects carry the fill, which is how HoldEngine tells a hold
   // from a tap and what the ring and Calibrate's meter are bound to.
   lv_subject_init_int(&unlock_stick_gesture.progress, 0);
   lv_subject_init_int(&unlock_button_gesture.progress, 0);
@@ -3853,15 +3694,15 @@ extern "C" void app_main(void) {
   lv_subject_init_int(&calibrate_gesture.progress, 0);
   // The ring round the padlock fills with the stick or the button hold.
   for (HoldGesture *g : {&unlock_stick_gesture, &unlock_button_gesture}) {
-    lv_subject_add_observer_obj(&g->progress, lock_ring_hold_observer, ui_LockRing, nullptr);
+    lock_view.bind_hold(&g->progress);
   }
   // Calibrate's meter shows the hold filling, and is out of sight while it is
   // empty. Held by touch or by the stick button, it is the same fill.
-  lv_bar_set_range(ui_CalibrateFill, 0, kHoldMax);
+  lv_bar_set_range(ui_CalibrateFill, 0, hmi::ui::HOLD_MAX);
   lv_bar_bind_value(ui_CalibrateFill, &calibrate_gesture.progress);
   lv_obj_bind_flag_if_eq(ui_CalibrateFill, &calibrate_gesture.progress, LV_OBJ_FLAG_HIDDEN, 0);
   lv_obj_set_clickable(ui_CalibrateFill, false);
-  lv_timer_create(hold_poll_cb, kHoldPollMs, nullptr);
+  lv_timer_create(hold_poll_cb, hmi::ui::HOLD_POLL_MS, nullptr);
 
   // LogScreen: TextArea1 shows the serial output log_capture has kept. Its
   // ErrorBanner5 is left for menu refusals only: a link-lost
