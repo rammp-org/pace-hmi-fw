@@ -1,0 +1,15 @@
+# L1 host app for components/feedback (cases FBK-001..FBK-010 in test_click_sound.cpp): the
+# click sound and the refusal's timing, against the release's own code (legacy_sound.cpp).
+# spec-deviation(TS-UNIT-01): host-native g++, not the IDF linux target (owner, 2026-10-06).
+- id: L1-FBK
+  title: click sound and refusal timing against the release's code
+  level: L1
+  path: components/feedback/test
+  requirements: [REQ-FBK-01, REQ-FBK-02, REQ-FBK-03, REQ-FBK-04]
+  resources: [host]
+  timeout_s: 300
+  expected_s: 20
+  repeat: 1
+  pass_threshold: 1
+  safety: false
+  artifact: test
