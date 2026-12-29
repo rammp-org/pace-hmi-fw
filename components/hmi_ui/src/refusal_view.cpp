@@ -329,7 +329,7 @@ void hmi::ui::RefusalView::timer_cb(lv_timer_t *timer) {
 
 // The timer is shared and a refused exit stays up for less time than a refused entry, so the
 // period is set on every raise, not once.
-void hmi::ui::RefusalView::raise(Refused which, uint32_t show_ms) {
+void hmi::ui::RefusalView::raise_banner(Refused which, uint32_t show_ms) {
   lv_subject_set_int(&refused_, static_cast<int32_t>(which));
   lv_timer_set_period(timer_, show_ms);
   lv_timer_reset(timer_);
@@ -361,7 +361,7 @@ void hmi::ui::RefusalView::poll() {
     // Through the helper, so this always gets its own dwell back after a refusal
     // that asked for a shorter one.
     refused_this_press_ = true;
-    raise(page);
+    raise_banner(page);
     // Distinct from the STRONG_CLICK a completed hold gives, so a refusal can
     // be felt as well as read.
     config_.refuse();
