@@ -1,0 +1,107 @@
+name: L0
+
+# Static checks that need no toolchain, the host tests, and the bench build variant
+# (TESTING_SPEC TS-LVL: L0 on every PR; CS-LAY-09: every build variant built).
+# push as well as pull_request: see the note in build.yml.
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+env:
+  IDF_TARGET: 'esp32p4'
+  IDF_VERSION: 'v6.0'
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+      with:
+        # Full history: ratchet.py check re-verifies transfer grants against their base commit.
+        fetch-depth: 0
+        # scripts/rammp_rtps.py (used by parity.py) reads the shared spec headers
+        submodules: recursive
+
+    - name: Install Python packages
+      run: python3 -m pip install --quiet pyyaml pre-commit numpy pillow
+
+    - name: Ratchet (legacy counts may only fall; new files start clean)
+      run: |
+        python3 tools/l0/ratchet.py selftest
+        python3 tools/l0/ratchet.py check
+
+    - name: Include boundary (no include of another component's src/)
+      run: |
+        python3 tools/l0/include_boundary.py selftest
+        python3 tools/l0/include_boundary.py check
+
+    - name: Coverage gate self test
+      run: python3 tools/l0/coverage_gate.py selftest
+
+    # CS-FMT-01: the repo's pre-commit hooks (clang-format 14.0.6) on every file.
+    - name: Pre-commit (all files)
+      run: pre-commit run --all-files --show-diff-on-failure
+
+    - name: UI contract (SquareLine export vs what main.cpp assumes)
+      run: python3 scripts/ui_contract.py
+
+    - name: Test manifest and requirement IDs (TS-DEF-02, TS-COV-01)
+      run: |
+        python3 tests/run.py selftest --matrix
+        python3 tests/run.py check
+
+    - name: Parity comparison self test (tools/bench/parity.py)
+      run: python3 tools/bench/parity.py selftest
+
+    # The bench image accepts stick input from the network, so none of this may ship
+    # (CS-LAY-09).
+    - name: Release defaults keep debug features off
+      run: |
+        ! grep -Eq '^CONFIG_HMI_REMOTE_UI=y' sdkconfig.defaults
+        ! grep -Eq '^CONFIG_HMI_BENCH_STICK_INJECT=y' sdkconfig.defaults
+
+  host-tests:
+    # tests/run.py --coverage runs the same cases as a plain run, with gcov on; then the
+    # coverage ratchet. The tests need headers the component manager fetches in a reconfigure.
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Host tests
+      uses: espressif/esp-idf-ci-action@v1
+      with:
+        esp_idf_version: ${{ env.IDF_VERSION }}
+        path: "."
+        target: ${{ env.IDF_TARGET }}
+        command: >-
+          idf.py reconfigure
+          && pip install --quiet pyyaml
+          && python3 tests/run.py run --all --seed 1 -j 2 --coverage
+          && python3 tools/l0/coverage_gate.py check
+
+  bench-build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Build the bench variant
+      uses: espressif/esp-idf-ci-action@v1
+      with:
+        esp_idf_version: ${{ env.IDF_VERSION }}
+        path: "."
+        target: ${{ env.IDF_TARGET }}
+        command: >-
+          idf.py -B build_bench -D SDKCONFIG=build_bench/sdkconfig
+          -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;ci/sdkconfig.bench" build
+          && grep -q "^#define CONFIG_HMI_BENCH_STICK_INJECT 1" build_bench/config/sdkconfig.h
