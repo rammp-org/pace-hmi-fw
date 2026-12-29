@@ -8,7 +8,6 @@
       "main/main.cpp": 1
     },
     "c_cast": {
-      "main/hmi_rtps_spec.hpp": 28,
       "main/lv_mem_psram.c": 1,
       "main/sample_ui_home.c": 2,
       "main/sample_ui_seat_adjustment.c": 3
@@ -71,7 +70,6 @@
     },
     "mutable_globals": {
       "main/health.cpp": 1,
-      "main/hmi_rtps_spec.hpp": 5,
       "main/hmi_service_link.cpp": 1,
       "main/internet_ui.cpp": 11,
       "main/joystick_cal.cpp": 15,
@@ -106,8 +104,7 @@
       "main/remote_ui.cpp": 1
     },
     "typedef": {
-      "components/joystick/include/joystick.hpp": 2,
-      "main/hmi_rtps_spec.hpp": 5
+      "components/joystick/include/joystick.hpp": 2
     },
     "vtaskdelay": {
       "main/selftest.cpp": 6
